@@ -90,6 +90,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
             o.grammar = v == "on";
         }
+        else if (a == "--more-samplers") {
+            const std::string v = next("--more-samplers");
+            if (v != "on" && v != "off") { basalt::log::error("basalt", "--more-samplers: on or off"); return 2; }
+            o.more_samplers = v == "on";
+        }
         else if (a == "--kv-pool") {
             const std::string v = next("--kv-pool");
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--kv-pool: on or off"); return 2; }
@@ -158,6 +163,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
         basalt::log::error("basalt", "--batch %d: %s batches at most %d slots", o.batch, adapter->arch(), adapter->max_slots());
+        return 2;
+    }
+    if (!o.kv_pool && o.batch <= 1) {
+        basalt::log::error("basalt", "--kv-pool off takes --batch 2 or more; with one slot leave it out (the default pool "
+                                     "backs the slot's KV as its conversation grows)");
         return 2;
     }
     if (!o.lossy.empty()) {

@@ -1065,7 +1065,14 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
         shape.given.add(pname.strip())
-        end, keep = param_close(rest, final=True, name=pname.strip(), shape=shape)
+        prop = props.get(pname)
+        keep_reopen = prop is None or _text_kinds(prop)[0]
+        # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
+        # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
+        # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
+        end, keep = param_close(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None,
+                                shape=shape)
+        end = end if end < len(rest) else -1
         value = rest[:end + (len(PARAM_END) if keep else 0)] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""
         if value.startswith("\n"):
@@ -1443,7 +1450,10 @@ class OutputParser(CodeTracker):
                     self.sp += safe
                 return out
             elif self.ss == "raw":
-                end, keep = param_close(rest, final=final, name=self.spname, shape=self.sshape)
+                prop = self.sdeclared.get(self.spname)
+                keep_reopen = prop is None or _text_kinds(prop)[0]
+                end, keep = param_close(rest, final=final, name=self.spname if keep_reopen else None,
+                                        shape=self.sshape) if PARAM_END in rest else (-1, False)
                 if end < 0:
                     return out
                 value = rest[:end + (len(PARAM_END) if keep else 0)]
