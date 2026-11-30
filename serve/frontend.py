@@ -839,86 +839,80 @@ FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+_PARAM_MARK = re.compile(r"<parameter=[^<>\s]+>|</parameter>")
 
 
-def _full_close_end(text: str, at: int) -> int:
-    """For the `</parameter>` at `at`: the index just past the `</function>` and `</tool_call>` that follow it
-    (whitespace between), or -1 when the three are not all there."""
-    s = text[at + len(PARAM_END):].lstrip()
-    if not s.startswith(FUNC_END):
-        return -1
-    s = s[len(FUNC_END):].lstrip()
-    return len(text) - len(s) + len(CALL_END) if s.startswith(CALL_END) else -1
+class CallShape:
+    """The parameters a call may still write: the names its function declares (not known without a schema) and the
+    names written so far."""
+
+    def __init__(self, tool: dict | None = None):
+        self.declared = set(_tool_properties(tool)) or None
+        self.given: set[str] = set()
+
+    def follows(self, name: str) -> bool:
+        """A parameter of that name may come next."""
+        return name not in self.given and (self.declared is None or name in self.declared)
 
 
-def _closes_again(rest: str, final: bool) -> bool | None:
-    """The output after a whole `</parameter></function></tool_call>`: True when it reaches another whole close
-    before any `<tool_call>` opens. The first close was then text inside the value: a string that holds the three
-    tags on their own lines, whose real end comes later. False for a real end (output that ends, prose that never
-    closes, a next call that opens first); None while the output so far cannot tell."""
-    if not rest.strip():
-        return False if final else None
-    opener = rest.find(CALL_START)
-    at = rest.find(PARAM_END)
-    while at >= 0 and (opener < 0 or at < opener):
-        if _full_close_end(rest, at) >= 0:
-            return True
-        at = rest.find(PARAM_END, at + 1)
-    return False if final or opener >= 0 else None
+def param_close(text: str, final: bool = False, name: str | None = None,
+                shape: CallShape | None = None) -> tuple[int, bool]:
+    """Find the closing tag that ends a parameter's value: the first one the call's structure follows (another
+    parameter or the function's end), with quoted calls and a reopened parameter kept inside the value.
+    -> (at, keep). at -1: none yet; -2: a candidate awaiting more output. keep: the tag is the value's own last text.
 
-
-def _param_end_info(text: str, final: bool = False, name: str | None = None) -> tuple[int, bool]:
-    """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
-    </tool_call>, or </parameter>) or final=True."""
+    A value may quote a parameter (`<parameter=limit>25</parameter>`); the tag that closes the quoted one is the
+    value's. A model then often leaves out the real one and writes the structure straight after it: there the value
+    ends with the quoted tag (keep), when that tag does not start a line as a real one does. Where what follows a
+    quoted parameter's tag is not the call's own structure, the quoted text goes on: a parameter the function does
+    not declare or has already (`shape`), a function end the call's end does not follow.
+    `final` falls back to the first structural close."""
     at = text.find(PARAM_END)
     fallback = -1
+    depth, counted = 0, 0       # quoted parameters open before `at`; how far the marks were counted
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip()
-        candidate = -1
-        wait_tags = False
+        for m in _PARAM_MARK.finditer(text, counted, at):
+            depth = depth + 1 if m.group().startswith(PARAM_START) else max(0, depth - 1)
+        counted = at
+        kind = ""               # "wait": undecided; "ok": the call's structure; "odd": structure it cannot take
         if after.startswith(PARAM_START):
             gt = after.find(">")
             if gt < 0:
-                candidate = at if final else -2
+                kind = "wait"
             elif name is None or after[len(PARAM_START):gt].strip() != name:
-                candidate = at
+                kind = "ok" if shape is None or shape.follows(after[len(PARAM_START):gt].strip()) else "odd"
         elif after.startswith(FUNC_END):
-            end = _full_close_end(text, at)
-            if end >= 0:
-                again = _closes_again(text[end:], final)
-                if again is None:
-                    candidate = -2
-                    wait_tags = True
-                else:
-                    candidate = -1 if again else at
-            else:
-                tail = after[len(FUNC_END):].lstrip()
-                # the </tool_call> may still be arriving: what follows it decides
-                candidate = -2 if not final and (not tail or CALL_END.startswith(tail)) else at
+            kind = "ok"
+            tail = after[len(FUNC_END):].lstrip()
+            if depth > 0 and not tail.startswith(CALL_END):
+                # the function's end after a quoted parameter may be quoted as well: the call's own is the one the
+                # call's end follows
+                kind = "odd" if tail and not CALL_END.startswith(tail) else "ok" if final else "wait"
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
-            candidate = at if final else -2
-        if candidate != -1:
-            if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
-                return candidate, wait_tags
-            if fallback < 0:
-                fallback = at
+            kind = "wait"
+        if kind:
+            if len(_QUOTED_OPEN.findall(text, 0, at)) > text.count(FUNC_END, 0, at):
+                fallback = at if fallback < 0 else fallback
+            elif kind == "wait":
+                return (at, False) if final else (-2, False)
+            elif kind == "odd" and depth > 0:
+                fallback = at if fallback < 0 else fallback
+            else:
+                return at, depth > 0 and at > 0 and text[at - 1] != "\n"
         at = text.find(PARAM_END, at + 1)
     # An unclosed quoted function must not hide the enclosing call at end of output.
-    if final:
-        return fallback, False
-    return (-2, True) if fallback >= 0 else (-1, False)
+    return (fallback, False) if final else ((-2, False) if fallback >= 0 else (-1, False))
 
 
-def param_end(text: str, final: bool = False, name: str | None = None) -> int:
-    """Find a structural parameter close, keeping quoted calls, a reopened parameter and a quoted whole call close
-    inside its value. -1: none yet; -2: candidate awaiting more output. `final` falls back to the plain structural
-    close."""
-    return _param_end_info(text, final=final, name=name)[0]
+def param_end(text: str, final: bool = False, name: str | None = None, shape: CallShape | None = None) -> int:
+    """Where the tag found by param_close starts (-1, -2 as there)."""
+    return param_close(text, final, name, shape)[0]
 
 
-def call_end(text: str, final: bool = False) -> int:
+def call_end(text: str, final: bool = False, schemas: dict | None = None) -> int:
     """Where a call body ends: the `</tool_call>` after its own `</function>` (found via param_end); -1: incomplete.
-    A body not in the call format ends at the first `</tool_call>`."""
+    A body not in the call format ends at the first `</tool_call>`. `schemas`: the tools by name."""
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith("<function="):
@@ -926,6 +920,7 @@ def call_end(text: str, final: bool = False) -> int:
     gt = text.find(">", pos)
     if gt < 0:
         return -1
+    shape = CallShape((schemas or {}).get(text[pos + len("<function="):gt]))
     pos = gt + 1
     while True:
         rest = text[pos:]
@@ -935,7 +930,9 @@ def call_end(text: str, final: bool = False) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:], final=final, name=text[pos:gt].split("=", 1)[1].strip())
+            pname = text[pos:gt].split("=", 1)[1].strip()
+            shape.given.add(pname)
+            end = param_end(text[gt + 1:], final=final, name=pname, shape=shape)
             if end < 0:
                 return -1
             pos = gt + 1 + end + len(PARAM_END)
@@ -1041,7 +1038,12 @@ def _decode_param(value: str, schema) -> object:
     try:
         return json.loads(value)
     except ValueError:
-        return value
+        pass
+    # A declared boolean written the Python way (True / False) is the boolean, not the text.
+    t = schema.get("type") if isinstance(schema, dict) else None
+    if (t == "boolean" or (isinstance(t, list) and "boolean" in t)) and value.strip() in ("True", "False"):
+        return value.strip() == "True"
+    return value
 
 
 def _deref(root: dict, schema):
@@ -1117,19 +1119,22 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     name = body[len("<function="):body.index(">")]
     rest = body[body.index(">") + 1:]
     props = _tool_properties(schema)
+    shape = CallShape(schema)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
+        shape.given.add(pname.strip())
         prop = props.get(pname)
         keep_reopen = prop is None or _text_kinds(prop)[0]
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
-        end = param_end(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None)
+        end, keep = param_close(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None,
+                                shape=shape)
         end = end if end < len(rest) else -1
-        value = rest[:end] if end >= 0 else rest
+        value = rest[:end + (len(PARAM_END) if keep else 0)] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""
         if value.startswith("\n"):
             value = value[1:]
@@ -1398,13 +1403,7 @@ class OutputParser(CodeTracker):
 
     _call_parts: list[str] | None = None
     _call_has_end: bool = False
-    _call_check: bool = False
     _call_tail: str = ""
-    _call_open_tail: str = ""
-    _scan_tail: str | None = None
-    _param_has_end: bool = False
-    _param_wait_tags: bool = False
-    _param_tail: str = ""
 
     def _reset_scan(self):
         self.sp = 0                  # consumed part of self.buf (the call body)
@@ -1413,17 +1412,12 @@ class OutputParser(CodeTracker):
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sshape = CallShape()
         self.spname = ""
         self.svstart = 0
         self._call_parts = []
         self._call_has_end = False
-        self._call_check = False
         self._call_tail = ""
-        self._call_open_tail = ""
-        self._scan_tail = None
-        self._param_has_end = False
-        self._param_wait_tags = False
-        self._param_tail = ""
 
     @property
     def buf(self) -> str:
@@ -1439,29 +1433,18 @@ class OutputParser(CodeTracker):
             self._call_parts.clear()
         if self.state == "call":
             self._call_has_end = CALL_END in value
-            self._call_check = self._call_has_end
             self._call_tail = value[-(len(CALL_END) - 1):]
-            self._call_open_tail = value[-(len(CALL_START) - 1):]
-            self._scan_tail = None
-            rem = value[self.sp:]
-            self._param_has_end = PARAM_END in rem
-            self._param_wait_tags = False
-            self._param_tail = rem[-(len(PARAM_END) - 1):]
 
     def _scan(self, final: bool = False) -> list[Event]:
         """Advance the streaming view of the call body."""
-        if not final and self._param_wait_tags:
-            return []
         out = []
 
         def args(s):
             if s:
                 out.append(Event("tool_args", s, call=self.scall))
         while True:
-            if self.ss == "done":
-                return out
+            rest = self.buf[self.sp:]
             if self.ss == "name":
-                rest = self._scan_tail if self._scan_tail is not None else self.buf[self.sp:]
                 a = rest.find("<function=")
                 b = rest.find(">", a + 10) if a >= 0 else -1
                 if b < 0:
@@ -1469,18 +1452,14 @@ class OutputParser(CodeTracker):
                 name = rest[a + 10:b]
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
+                self.sshape = CallShape(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
                 self.ss = "between"
-                if self._scan_tail is not None:
-                    self._scan_tail = rest[b + 1:]
             elif self.ss == "between":
-                rest = self._scan_tail if self._scan_tail is not None else self.buf[self.sp:]
                 stripped = rest.lstrip()
                 self.sp += len(rest) - len(stripped)
-                if self._scan_tail is not None:
-                    self._scan_tail = stripped
                 if stripped.startswith("<parameter="):
                     b = stripped.find(">")
                     if b < 0:
@@ -1490,53 +1469,20 @@ class OutputParser(CodeTracker):
                     self.sfirst = False
                     self.sp += b + 1
                     self.spname = pname
-                    after_hdr = stripped[b + 1:]
+                    self.sshape.given.add(pname.strip())
                     text, null = _text_kinds(self.sdeclared.get(pname))
                     if text and not null:
                         args('"')
                         self.ss, self.sval_started = "str", False
-                        self._param_has_end = False
-                        self._param_wait_tags = False
-                        self._scan_tail = after_hdr
                     else:
                         self.ss = "raw"
-                        self._scan_tail = None
-                        self._param_has_end = PARAM_END in after_hdr
-                        self._param_wait_tags = False
-                        self._param_tail = after_hdr[-(len(PARAM_END) - 1):]
                 elif stripped.startswith("</function>"):
                     args("}")
                     self.sp += len("</function>")
                     self.ss = "done"
-                    self._scan_tail = None
-                    self._param_has_end = False
-                    self._param_wait_tags = False
-                    self._param_tail = ""
                 else:
                     return out          # a tag still arriving: wait
             elif self.ss == "str":
-                if not final and self._scan_tail is not None and not self._param_has_end:
-                    rest = self._scan_tail
-                    if not self.sval_started:
-                        if not rest:
-                            return out
-                        if rest[0] == "\n":          # the leading newline is not part of the value
-                            self.sp += 1
-                            rest = rest[1:]
-                        self.sval_started = True
-                        self.svstart = self.sp
-                    if PARAM_END not in rest:
-                        safe = len(rest) - self._hold(rest, (PARAM_END,))
-                        if safe > 0 and rest[safe - 1] == "\n":   # maybe the newline before </parameter>
-                            safe -= 1
-                        if safe > 0:
-                            args(json.dumps(rest[:safe])[1:-1])
-                            self.sp += safe
-                            rest = rest[safe:]
-                        self._scan_tail = rest
-                        return out
-                buf = self.buf
-                rest = buf[self.sp:]
                 if not self.sval_started:
                     if not rest:
                         return out
@@ -1545,19 +1491,16 @@ class OutputParser(CodeTracker):
                         rest = rest[1:]
                     self.sval_started = True
                     self.svstart = self.sp
-                end, wait_tags = (_param_end_info(buf[self.svstart:], final=final, name=self.spname)
-                                  if PARAM_END in rest else (-1, False))
+                end, keep = (param_close(self.buf[self.svstart:], final=final, name=self.spname, shape=self.sshape)
+                             if PARAM_END in rest else (-1, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
-                    value = rest[:end]
+                    value = rest[:end + (len(PARAM_END) if keep else 0)]
                     if value.endswith("\n"):
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
                     self.sp += end + len(PARAM_END)
                     self.ss = "between"
-                    self._param_has_end = False
-                    self._param_wait_tags = False
-                    self._scan_tail = buf[self.sp:]
                     continue
                 # an undecided </parameter> is held from its start
                 safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
@@ -1566,32 +1509,15 @@ class OutputParser(CodeTracker):
                 if safe > 0:
                     args(json.dumps(rest[:safe])[1:-1])
                     self.sp += safe
-                rem = buf[self.sp:]
-                self._param_has_end = PARAM_END in rem
-                self._param_wait_tags = bool(not final and end == -2 and wait_tags)
-                self._param_tail = rem[-(len(PARAM_END) - 1):]
-                self._scan_tail = None if self._param_has_end else rem
                 return out
             elif self.ss == "raw":
-                if not final and not self._param_has_end:
-                    return out
-                buf = self.buf
-                rest = buf[self.sp:]
                 prop = self.sdeclared.get(self.spname)
                 keep_reopen = prop is None or _text_kinds(prop)[0]
-                end, wait_tags = (_param_end_info(rest, final=final, name=self.spname if keep_reopen else None)
-                                  if PARAM_END in rest else (-1, False))
+                end, keep = param_close(rest, final=final, name=self.spname if keep_reopen else None,
+                                        shape=self.sshape) if PARAM_END in rest else (-1, False)
                 if end < 0:
-                    if not final:
-                        if end == -1:
-                            self._param_has_end = False
-                            self._param_wait_tags = False
-                            self._param_tail = rest[-(len(PARAM_END) - 1):]
-                        elif wait_tags:
-                            self._param_wait_tags = True
-                            self._param_tail = rest[-(len(PARAM_END) - 1):]
                     return out
-                value = rest[:end]
+                value = rest[:end + (len(PARAM_END) if keep else 0)]
                 if value.startswith("\n"):
                     value = value[1:]
                 if value.endswith("\n"):
@@ -1599,9 +1525,6 @@ class OutputParser(CodeTracker):
                 args(json.dumps(_decode_param(value, self.sdeclared.get(self.spname)), ensure_ascii=False))
                 self.sp += end + len(PARAM_END)
                 self.ss = "between"
-                self._param_has_end = False
-                self._param_wait_tags = False
-                self._scan_tail = buf[self.sp:]
             else:
                 return out
 
@@ -1656,36 +1579,22 @@ class OutputParser(CodeTracker):
     def feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.state == "call":
             if delta:
-                chunk_end = self._call_tail + delta
-                got_call_end = CALL_END in chunk_end
-                if got_call_end:
-                    self._call_has_end = True
-                    self._call_check = True
-                self._call_tail = chunk_end[-(len(CALL_END) - 1):]
-                chunk_open = self._call_open_tail + delta
-                got_call_start = CALL_START in chunk_open
-                if self._call_has_end and got_call_start:
-                    self._call_check = True
-                self._call_open_tail = chunk_open[-(len(CALL_START) - 1):]
-                self._call_parts.append(delta)
-                if self.stream_tools:
-                    if self._param_wait_tags:
-                        pchunk = self._param_tail + delta
-                        got_param_end = PARAM_END in pchunk
-                        self._param_tail = pchunk[-(len(PARAM_END) - 1):]
-                        if got_param_end or got_call_end or got_call_start:
-                            self._param_wait_tags = False
-                    elif self.ss == "raw":
-                        if not self._param_has_end:
-                            pchunk = self._param_tail + delta
-                            if PARAM_END in pchunk:
-                                self._param_has_end = True
-                            self._param_tail = pchunk[-(len(PARAM_END) - 1):]
-                    elif self._scan_tail is not None:
-                        self._scan_tail += delta
-                if not self.stream_tools and not final and not self._call_check:
-                    return []
-            elif not self.stream_tools and not final and not self._call_check:
+                if not self._call_has_end:
+                    chunk = self._call_tail + delta
+                    if CALL_END in chunk:
+                        self._call_has_end = True
+                    else:
+                        self._call_tail = chunk[-(len(CALL_END) - 1):]
+                if not self.stream_tools and not final:
+                    self._call_parts.append(delta)
+                    if not self._call_has_end:
+                        return []
+                else:
+                    if self._call_parts:
+                        self._buf += "".join(self._call_parts)
+                        self._call_parts.clear()
+                    self._buf += delta
+            elif not self.stream_tools and not final and not self._call_has_end:
                 return []
         else:
             if self._call_parts:
@@ -1748,22 +1657,12 @@ class OutputParser(CodeTracker):
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_has_end = CALL_END in self._buf
-                self._call_check = self._call_has_end
                 self._call_tail = self._buf[-(len(CALL_END) - 1):]
-                self._call_open_tail = self._buf[-(len(CALL_START) - 1):]
-                self._scan_tail = self._buf
             else:
-                i = call_end(self.buf, final=final) if self._call_has_end and (final or self._call_check) else -1
-                if i < 0 and not final:
-                    self._call_check = False
+                i = call_end(self.buf, final=final, schemas=self.schemas) if self._call_has_end else -1
                 if self.stream_tools:
                     if i >= 0:
-                        # scan only the call, closed: its </tool_call> tells a quoted close inside a value
-                        whole = self.buf
-                        self._buf = whole[:i + len(CALL_END)]
-                        self._scan_tail = None
-                        self._param_has_end = True
-                        self._param_wait_tags = False
+                        whole, self._buf = self.buf, self.buf[:i]     # scan only the body, which is whole
                         out += self._scan(final=True)
                         out += self._close_scan()
                         self._buf = whole

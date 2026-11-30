@@ -224,12 +224,17 @@ private:
     alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
     // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
     alignas(64) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+    /// How a parked worker waits for the next batch (--exp umwait=N, where the processor has WAITPKG): 0 pauses at full
+    /// clock; 2 waits in C0.2 and 1 in C0.1, light sleeps the core leaves when the host writes `epoch_`'s line.
+    int umwait_ = 0;
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;
