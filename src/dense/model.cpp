@@ -539,12 +539,20 @@ bool Model::ensure_chunk(std::string& err) {
     const Geometry& gg = g;
     // the full chunk first; a single card short of memory (a 24 GB card holding every routed expert) reads the prompt in
     // smaller chunks instead of refusing it. The layer and prompt splits size their hand-offs by kChunk: they keep it.
+    // A chunk that fits but leaves the card nearly empty starves what comes after it (the decode windows' graph
+    // capture needs a few hundred MiB): a smaller one is taken while the free memory left is under kChunkHeadroom.
     int rows = kChunk;
-    while (!pre_arena.reserve(chunk_bytes(gg, (size_t) rows))) {
+    for (;;) {
+        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        size_t free_b = 0, total_b = 0;
+        if (fits && (split || prompt_split || rows <= kMinChunk || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                                                       free_b >= kChunkHeadroom)))
+            break;
         if (split || prompt_split || rows <= kMinChunk) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
         }
+        pre_arena.reserve(0);
         rows /= 2;
     }
     if (rows < kChunk)

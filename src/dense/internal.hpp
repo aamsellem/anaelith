@@ -28,6 +28,7 @@ constexpr int64_t kDraftVocab = 131072;   // vocabulary rows the block drafter's
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: a card short of memory reads fewer)
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to (anaelith: 24 GB cards with a GPU-resident MoE)
+constexpr size_t kChunkHeadroom = 384ull << 20;   // free memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
