@@ -3,6 +3,7 @@
 
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/kv_select.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -234,6 +235,9 @@ struct SessionState {
     void* far_host = nullptr;
     // the last window's rows per GDN layer, until its commit
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
+    // per attention layer, with K/V streaming and kv_select_config().blocks: its blocks' boxes and the session's selection
+    // scratch (shared by the layers); empty without
+    std::vector<kernels::KvSelect> sel;
     int32_t* n_keep = nullptr;                   // device
     float* logits = nullptr;                     // [kWindow][n_vocab]
     int32_t* picks = nullptr;                    // device [kWindow]
