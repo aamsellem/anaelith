@@ -13,7 +13,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int HD = 256;
-constexpr int kRowsScored = 4;   // a window's rows the blocks are scored against (its first, last and two between)
+constexpr int kRowGroup = 4;   // window rows whose queries sit in shared memory at once
 
 __device__ __forceinline__ float far_k(const KvFar& f, int64_t row, int d) {
     if (f.q8.k) return (float) f.q8.k[row * HD + d] * __half2float(__ushort_as_half(f.q8.ks[row * (HD / 64) + d / 64]));
@@ -57,45 +57,55 @@ __global__ void index_update_kernel(KvFar far, KvSelect s, int n_kv, int64_t pos
     s.kmax[o] = __half_as_ushort(__float2half_ru(mx));
 }
 
+// per window row and KV head, each far block's score: the best over the group's heads of q . mid + alpha |q| . rad
 __global__ void score_kernel(const float* __restrict__ q, int T, int n_head, int n_kv, int64_t at, KvSelect s,
                              const int32_t* pos_dev) {
-    extern __shared__ float qs[];   // [nv][HD]
+    extern __shared__ float qs[];   // [kRowGroup * G][HD]
     const int h = blockIdx.y, G = n_head / n_kv;
-    const int nr = min(T, kRowsScored), nv = nr * G;
-    for (int idx = threadIdx.x; idx < nv * HD; idx += blockDim.x) {
-        const int v = idx / HD, d = idx - v * HD, i = v / G, g = v - i * G;
-        const int t = nr > 1 ? i * (T - 1) / (nr - 1) : 0;
-        qs[idx] = q[((size_t) t * n_head + h * G + g) * HD + d];
-    }
-    __syncthreads();
     const int64_t nb = cand_blocks((int64_t) pos_dev[0], at, s);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    for (int64_t b = (int64_t) blockIdx.x * nw + warp; b < s.max_blocks; b += (int64_t) gridDim.x * nw) {
-        if (h == 0 && lane == 0) s.flag[b] = 0;
-        float best = -INFINITY;
-        if (b < nb) {
-            const size_t o = ((size_t) b * n_kv + h) * HD + lane * 8;
-            const uint4 mnw = *reinterpret_cast<const uint4*>(s.kmin + o), mxw = *reinterpret_cast<const uint4*>(s.kmax + o);
-            const __half* mnh = reinterpret_cast<const __half*>(&mnw);
-            const __half* mxh = reinterpret_cast<const __half*>(&mxw);
-            float mid[8], rad[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const float lo = __half2float(mnh[e]), up = __half2float(mxh[e]);
-                mid[e] = 0.5f * (lo + up);
-                rad[e] = 0.5f * (up - lo) * s.alpha;
-            }
-            for (int v = 0; v < nv; ++v) {
-                const float4* qv = reinterpret_cast<const float4*>(qs + v * HD + lane * 8);
-                const float4 a = qv[0], c = qv[1];
-                const float qq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
-                float acc = 0.0f;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) acc += qq[e] * mid[e] + fabsf(qq[e]) * rad[e];
-                best = fmaxf(best, warp_sum(acc));
-            }
+    for (int t0 = 0; t0 < T; t0 += kRowGroup) {
+        const int nr = min(kRowGroup, T - t0);
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < nr * G * HD; idx += blockDim.x) {
+            const int v = idx / HD, d = idx - v * HD, i = v / G, g = v - i * G;
+            qs[idx] = q[((size_t) (t0 + i) * n_head + h * G + g) * HD + d];
         }
-        if (lane == 0) s.score[(size_t) h * s.max_blocks + b] = best;
+        __syncthreads();
+        for (int64_t b = (int64_t) blockIdx.x * nw + warp; b < s.max_blocks; b += (int64_t) gridDim.x * nw) {
+            if (t0 == 0 && h == 0 && lane == 0) s.flag[b] = 0xffffffffu;
+            float best[kRowGroup];
+#pragma unroll
+            for (int i = 0; i < kRowGroup; ++i) best[i] = -INFINITY;
+            if (b < nb) {
+                const size_t o = ((size_t) b * n_kv + h) * HD + lane * 8;
+                const uint4 mnw = *reinterpret_cast<const uint4*>(s.kmin + o), mxw = *reinterpret_cast<const uint4*>(s.kmax + o);
+                const __half* mnh = reinterpret_cast<const __half*>(&mnw);
+                const __half* mxh = reinterpret_cast<const __half*>(&mxw);
+                float mid[8], rad[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float lo = __half2float(mnh[e]), up = __half2float(mxh[e]);
+                    mid[e] = 0.5f * (lo + up);
+                    rad[e] = 0.5f * (up - lo) * s.alpha;
+                }
+                for (int v = 0; v < nr * G; ++v) {
+                    const float4* qv = reinterpret_cast<const float4*>(qs + v * HD + lane * 8);
+                    const float4 x = qv[0], y = qv[1];
+                    const float qq[8] = {x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w};
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc += qq[e] * mid[e] + fabsf(qq[e]) * rad[e];
+                    acc = warp_sum(acc);
+                    const int i = v / G;
+#pragma unroll
+                    for (int k = 0; k < kRowGroup; ++k)
+                        if (k == i) best[k] = fmaxf(best[k], acc);
+                }
+            }
+            if (lane == 0)
+                for (int i = 0; i < nr; ++i) s.score[((size_t) (t0 + i) * n_kv + h) * s.max_blocks + b] = best[i];
+        }
     }
 }
 
@@ -104,16 +114,25 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+// A block's key: its score, or just under its predecessor's when that is higher (BasinKV's successor co-fetch: a line
+// whose key tokens end one block and whose value tokens start the next keeps both).
+__device__ __forceinline__ uint32_t block_key(const float* sc, int64_t b) {
+    const float own = sc[b];
+    if (b == 0) return order_key(own);
+    const float prev = nextafterf(sc[b - 1], -INFINITY);
+    return order_key(fmaxf(own, prev));
+}
+
 // per KV head: its `blocks` best scored blocks flagged (ties broken by arrival)
-__global__ void topk_kernel(KvSelect s, int64_t at, const int32_t* pos_dev) {
-    const int h = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+__global__ void topk_kernel(KvSelect s, int n_kv, int64_t at, const int32_t* pos_dev) {
+    const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
     const int64_t nb = cand_blocks((int64_t) pos_dev[0], at, s);
     const int k = s.blocks;
     if (nb <= k) {
-        for (int64_t b = tid; b < nb; b += nt) s.flag[b] = 1;
+        for (int64_t b = tid; b < nb; b += nt) atomicMin(&s.flag[b], (uint32_t) t);
         return;
     }
-    const float* sc = s.score + (size_t) h * s.max_blocks;
+    const float* sc = s.score + ((size_t) t * n_kv + h) * s.max_blocks;
     __shared__ int cnt, ties;
     uint32_t prefix = 0;
     for (int bit = 31; bit >= 0; --bit) {
@@ -121,7 +140,7 @@ __global__ void topk_kernel(KvSelect s, int64_t at, const int32_t* pos_dev) {
         if (tid == 0) cnt = 0;
         __syncthreads();
         int c = 0;
-        for (int64_t b = tid; b < nb; b += nt) c += order_key(sc[b]) >= cand;
+        for (int64_t b = tid; b < nb; b += nt) c += block_key(sc, b) >= cand;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
         if ((tid & 31) == 0 && c) atomicAdd(&cnt, c);
@@ -135,41 +154,52 @@ __global__ void topk_kernel(KvSelect s, int64_t at, const int32_t* pos_dev) {
     }
     __syncthreads();
     int c = 0;
-    for (int64_t b = tid; b < nb; b += nt) c += order_key(sc[b]) > prefix;
+    for (int64_t b = tid; b < nb; b += nt) c += block_key(sc, b) > prefix;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
     if ((tid & 31) == 0 && c) atomicAdd(&cnt, c);
     __syncthreads();
     const int need = k - cnt;
     for (int64_t b = tid; b < nb; b += nt) {
-        const uint32_t key = order_key(sc[b]);
-        if (key > prefix || (key == prefix && atomicAdd(&ties, 1) < need)) s.flag[b] = 1;
+        const uint32_t key = block_key(sc, b);
+        if (key > prefix || (key == prefix && atomicAdd(&ties, 1) < need)) atomicMin(&s.flag[b], (uint32_t) t);
     }
 }
 
-// the flagged blocks in order into s.list, their count and the window's first cell in the compact view
-__global__ void list_kernel(KvSelect s, int64_t at, const int32_t* pos_dev) {
+// the kept blocks into s.list, row 0's first, then row 1's new ones, ... up to s.list_cap; their count and the window's
+// first cell in the compact view
+__global__ void list_kernel(KvSelect s, int T, int64_t at, const int32_t* pos_dev) {
     __shared__ int part[1024];
+    __shared__ int filled;
     const int tid = threadIdx.x, nt = blockDim.x;
     const int64_t p = (int64_t) pos_dev[0];
     const int64_t loc0 = local_start(p, at, s);
     const int64_t nb = cand_blocks(p, at, s);
     const int64_t per = (nb + nt - 1) / nt, b0 = tid * per, b1 = min(b0 + per, nb);
-    int c = 0;
-    for (int64_t b = b0; b < b1; ++b) c += s.flag[b];
-    part[tid] = c;
-    __syncthreads();
-    for (int o = 1; o < nt; o <<= 1) {   // inclusive scan
-        const int v = tid >= o ? part[tid - o] : 0;
+    if (tid == 0) filled = 0;
+    for (int t = 0; t < T; ++t) {
         __syncthreads();
-        part[tid] += v;
+        const int base = filled;
+        if (base >= s.list_cap) break;
+        int c = 0;
+        for (int64_t b = b0; b < b1; ++b) c += s.flag[b] == (uint32_t) t;
+        part[tid] = c;
         __syncthreads();
+        for (int o = 1; o < nt; o <<= 1) {   // inclusive scan
+            const int v = tid >= o ? part[tid - o] : 0;
+            __syncthreads();
+            part[tid] += v;
+            __syncthreads();
+        }
+        int w = base + part[tid] - c;
+        for (int64_t b = b0; b < b1 && w < s.list_cap; ++b)
+            if (s.flag[b] == (uint32_t) t) s.list[w++] = (int32_t) b;
+        __syncthreads();
+        if (tid == nt - 1) filled = min(base + part[nt - 1], s.list_cap);
     }
-    int w = part[tid] - c;
-    for (int64_t b = b0; b < b1; ++b)
-        if (s.flag[b]) s.list[w++] = (int32_t) b;
-    if (tid == nt - 1) {
-        const int64_t count = part[nt - 1];
+    __syncthreads();
+    if (tid == 0) {
+        const int64_t count = filled;
         s.pos_eff[0] = (int32_t) (at + count * s.block + (p - loc0));
         s.pos_eff[1] = 0;
         s.pos_eff[2] = (int32_t) count;
@@ -239,16 +269,16 @@ void kv_select_gather(const float* q, int T, int n_head, int n_kv, const KvFar& 
         std::exit(1);
     }
     const int G = n_head / n_kv;
-    const size_t smem = (size_t) std::min(T, kRowsScored) * G * HD * sizeof(float);
-    if (smem > 48 * 1024) {
-        basalt::log::error("basalt", "kv_select_gather: %d query heads per KV head is too many", G);
+    const size_t smem = (size_t) kRowGroup * G * HD * sizeof(float);
+    if (smem > 48 * 1024 || T > s.max_rows) {
+        basalt::log::error("basalt", "kv_select_gather: %d query heads per KV head or %d rows is too many", G, T);
         std::exit(1);
     }
     const int nw = 8;
     const unsigned gx = (unsigned) std::max<int64_t>(1, std::min<int64_t>((s.max_blocks + nw - 1) / nw, 96));
     score_kernel<<<dim3(gx, (unsigned) n_kv), nw * 32, smem, st>>>(q, T, n_head, n_kv, far.at, s, pos_dev);
-    topk_kernel<<<(unsigned) n_kv, 1024, 0, st>>>(s, far.at, pos_dev);
-    list_kernel<<<1, 1024, 0, st>>>(s, far.at, pos_dev);
+    topk_kernel<<<dim3((unsigned) n_kv, (unsigned) T), 1024, 0, st>>>(s, n_kv, far.at, pos_dev);
+    list_kernel<<<1, 1024, 0, st>>>(s, T, far.at, pos_dev);
     gather_kernel<<<(unsigned) ((s.compact_rows + 3) / 4), 128, 0, st>>>(far, s, n_kv, T, pos_dev);
     check("kv_select_gather");
 }

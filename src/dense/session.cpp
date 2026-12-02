@@ -138,9 +138,11 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         base.local = c.local;
         base.alpha = c.alpha;
         base.max_blocks = kernels::kv_select_max_blocks(m.o.max_context, near_cells, c.block);
-        base.score = st.arena.take<float>((size_t) base.max_blocks * g.n_kv);
-        base.flag = st.arena.take<uint8_t>((size_t) base.max_blocks);
-        base.list = st.arena.take<int32_t>((size_t) g.n_kv * c.blocks);
+        base.max_rows = kWindow;
+        base.list_cap = kernels::kv_select_list_cap(g.n_kv, c.blocks);
+        base.score = st.arena.take<float>((size_t) base.max_blocks * g.n_kv * kWindow);
+        base.flag = st.arena.take<uint32_t>((size_t) base.max_blocks);
+        base.list = st.arena.take<int32_t>((size_t) base.list_cap);
         base.pos_eff = st.arena.take<int32_t>(4);
         base.compact_rows = kernels::kv_select_compact_rows(g.n_kv, c.blocks, c.block, c.local, kWindow);
         base.compact.at = near_cells;

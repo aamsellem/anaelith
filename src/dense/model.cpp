@@ -355,7 +355,8 @@ uint64_t kv_select_session_bytes(const Geometry& g, int64_t max_context, int kv,
     if (c.blocks <= 0 || at >= max_context || g.attn_layers() == 0) return 0;
     const uint64_t nb = (uint64_t) kernels::kv_select_max_blocks(max_context, at, c.block);
     const uint64_t rows = (uint64_t) kernels::kv_select_compact_rows(g.n_kv, c.blocks, c.block, c.local, kWindow);
-    return nb * g.n_kv * 4 + nb + (uint64_t) g.n_kv * c.blocks * 4 + 16 + rows * cell_bytes(g, kv) + 8 * 256;
+    return nb * g.n_kv * kWindow * 4 + nb * 4 + (uint64_t) kernels::kv_select_list_cap(g.n_kv, c.blocks) * 4 + 16 +
+           rows * cell_bytes(g, kv) + 8 * 256;
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
