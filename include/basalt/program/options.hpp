@@ -53,6 +53,12 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
+    /// with kv_resident: sparse reads of the streamed cells (blocks kept per KV head; 0 reads them all), cells per block,
+    /// newest cells always read, box radius weight
+    int kv_select = 0;
+    int kv_select_block = 32;
+    int kv_select_local = 1024;
+    float kv_select_alpha = 0.25f;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";

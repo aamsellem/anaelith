@@ -835,6 +835,10 @@ public:
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
+        else if (a == "--kv-select") o.kv_select = std::atoi(args.next("--kv-select"));
+        else if (a == "--kv-select-block") o.kv_select_block = std::atoi(args.next("--kv-select-block"));
+        else if (a == "--kv-select-local") o.kv_select_local = std::atoi(args.next("--kv-select-local"));
+        else if (a == "--kv-select-alpha") o.kv_select_alpha = (float) std::atof(args.next("--kv-select-alpha"));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
@@ -862,6 +866,18 @@ public:
                                (long long) o.kv_resident);
             return 2;
         }
+        if (o.kv_select < 0 || (o.kv_select > 0 && (o.kv_resident <= 0 || o.kv == "nvfp4" || o.kv == "k8v5"))) {
+            basalt::log::error("basalt qwen35", "--kv-select %d: blocks kept per KV head with --kv-resident and an fp16 or int8 cache",
+                               o.kv_select);
+            return 2;
+        }
+        if (o.kv_select > 0 && ((o.kv_select_block != 16 && o.kv_select_block != 32 && o.kv_select_block != 64) ||
+                                o.kv_select_local < o.kv_select_block || o.kv_select_alpha < 0.0f || o.kv_select_alpha > 1.0f)) {
+            basalt::log::error("basalt qwen35", "--kv-select-block 16, 32 or 64, --kv-select-local at least a block, "
+                                                "--kv-select-alpha 0 to 1");
+            return 2;
+        }
+        dense::kv_select_config() = {o.kv_select, o.kv_select_block, o.kv_select_local, o.kv_select_alpha};
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;

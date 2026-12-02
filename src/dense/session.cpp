@@ -129,6 +129,43 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         }
         st.kq.push_back(q8);
     }
+    // sparse reads of the streamed cells: per layer the blocks' boxes, per session the scratch the layers share
+    if (n_far > 0 && m.n_attn > 0 && kv_select_config().blocks > 0) {
+        const KvSelectConfig& c = kv_select_config();
+        kernels::KvSelect base;
+        base.block = c.block;
+        base.blocks = c.blocks;
+        base.local = c.local;
+        base.alpha = c.alpha;
+        base.max_blocks = kernels::kv_select_max_blocks(m.o.max_context, near_cells, c.block);
+        base.score = st.arena.take<float>((size_t) base.max_blocks * g.n_kv);
+        base.flag = st.arena.take<uint8_t>((size_t) base.max_blocks);
+        base.list = st.arena.take<int32_t>((size_t) g.n_kv * c.blocks);
+        base.pos_eff = st.arena.take<int32_t>(4);
+        base.compact_rows = kernels::kv_select_compact_rows(g.n_kv, c.blocks, c.block, c.local, kWindow);
+        base.compact.at = near_cells;
+        const size_t rv = (size_t) base.compact_rows * g.n_kv * g.head_dim;
+        if (m.o.kv_int8) {
+            base.compact.q8.k = st.arena.take<int8_t>(rv);
+            base.compact.q8.v = st.arena.take<int8_t>(rv);
+            base.compact.q8.ks = st.arena.take<uint16_t>(rv / 64);
+            base.compact.q8.vs = st.arena.take<uint16_t>(rv / 64);
+        } else {
+            base.compact.k = st.arena.take<uint16_t>(rv);
+            base.compact.v = st.arena.take<uint16_t>(rv);
+        }
+        const size_t box = (size_t) base.max_blocks * g.n_kv * g.head_dim;
+        for (int i = 0; i < m.n_attn; ++i) {
+            kernels::KvSelect s = base;
+            s.kmin = st.arena.take<uint16_t>(box);
+            s.kmax = st.arena.take<uint16_t>(box);
+            st.sel.push_back(s);
+        }
+        if (!st.sel.back().kmax || !base.pos_eff || !(m.o.kv_int8 ? (void*) base.compact.q8.vs : (void*) base.compact.v)) {
+            err = m.o.arch + ": the K/V selection's buffers do not fit the session's arena";
+            return false;
+        }
+    }
     if (mtp) {
         st.mtp_kc = st.arena.take<uint16_t>(cells);
         st.mtp_vc = st.arena.take<uint16_t>(cells);
@@ -815,6 +852,12 @@ public:
                 ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
             }
             if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
+            if (!mtp && !ls.sel.empty() && positions > f.at) {   // the restored far cells' boxes
+                const kernels::KvSelect& sel = ls.sel[j];
+                const int64_t n = positions - f.at;
+                kernels::kv_index_update(f, sel, g_.n_kv, f.at, (int) n, nullptr, (int) (n / sel.block + 2), ls.stream);
+                if (cudaStreamSynchronize(ls.stream) != cudaSuccess) return fail(m_.o.arch + ": rebuilding the K/V selection failed");
+            }
         }
         pend_T_ = 0;
         return {};
