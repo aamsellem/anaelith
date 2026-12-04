@@ -24,7 +24,8 @@ void Verifier::refresh_ar() {
     ar_off_ = off;
     basalt::log::info("basalt verify", "layers [%lld, %lld) %s", (long long) lb_,
                  (long long) (le_ < 0 ? g_->n_layers : le_),
-                 off ? "have experts out of VRAM: the doorbell graph runs the windows"
+                 off ? (dm_ != nullptr ? "have experts out of VRAM: the device-planned tail runs the windows"
+                                       : "have experts out of VRAM: the doorbell graph runs the windows")
                      : "are 100% VRAM resident again: the zero-doorbell graph");
 }
 

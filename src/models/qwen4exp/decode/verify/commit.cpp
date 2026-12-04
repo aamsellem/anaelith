@@ -57,8 +57,10 @@ bool Verifier::finisher_on() const {
            fin_blocks_ > 0;
 }
 
+// (a stage that started with every expert in VRAM commits every layer at once whichever graph runs its windows: its
+// commit graph is the zero-doorbell windows' too, and the two take turns as the elastic KV moves experts)
 bool Verifier::lazy_on() const {
-    return finisher_on() && !prof_on_ && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr;
+    return finisher_on() && !prof_on_ && dm_ != nullptr && !all_resident_ && gs_nk0_ == 0 && lz_s_ != nullptr;
 }
 
 // the stage's GDN layers after its first, the lazy ones

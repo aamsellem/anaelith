@@ -595,7 +595,10 @@ private:
     /// doorbell graph (exec_nr_ / the batch key's top bit).  refresh_ar() reads the host table before each window.
     bool ar_off_ = false;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
-    bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
+    bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }
+    /// The device-planned MoE tail runs this window: it exists and the zero-doorbell graph does not serve (a stage that
+    /// started with every expert in VRAM keeps the tail ready for the day the KV pushes experts out).
+    bool dm_use() const { return dm_ != nullptr && !ar_on(); }   // (a dense model has no experts to plan: its windows ring no layer)
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (zero-doorbell graph)
     bool device_plan_ = false;   // resident-only layers planned on the device
