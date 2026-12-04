@@ -8,6 +8,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -23,6 +24,8 @@ namespace basalt::core {
 namespace wg = basalt::kernels::wgemm;
 
 namespace {
+
+constexpr int kGgmlQ8_0 = 8;
 
 int num(const Json& m, const char* k, bool& ok) {
     const Json* v = m.get(k);
@@ -148,7 +151,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 }
 
 bool Dflash2Drafter::f8_on() { return exp_flag("df2_f8", 1) != 0; }
-int Dflash2Drafter::vocab_mode() { return (int) exp_flag("df2_vocab", 2); }
+int Dflash2Drafter::vocab_mode() { return (int) exp_flag("df2_vocab", 0); }
 
 int64_t Dflash2Drafter::subset_rows(const FileRange& dv, int mode) {
     if (mode <= 0 || dv.empty() || !dv.exists()) return 0;
@@ -165,7 +168,7 @@ int64_t Dflash2Drafter::subset_rows(const FileRange& dv, int mode) {
 }
 
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                                    const FileRange& draft_vocab) {
+                                    uint64_t head_bytes, const FileRange& draft_vocab) {
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
@@ -178,7 +181,11 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
         if (weights > 2 * gone) weights = weights - 2 * gone + codes + (64ull << 10) * (uint64_t) c.layers;
     }
     const int64_t rows = subset_rows(draft_vocab, vocab_mode());
-    const uint64_t head = rows > 0 ? (uint64_t) (rows + kCtxRows) * ((uint64_t) g.n_embd / 32 * 34 + 4) : 0;
+    uint64_t head = rows > 0 ? (uint64_t) (rows + kCtxRows) * ((uint64_t) g.n_embd / 32 * 34 + 4) : 0;
+    if (rows <= 0 && kernels::q80_screen_supported((int) g.n_embd)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
+        const int64_t hr = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
+        head = kernels::q80_screen_bytes((int) g.n_embd, hr) + kernels::q80_screen_topk_scratch_bytes(hr, c.block);
+    }
     return weights + head + rings + taps + (64ull << 20);
 }
 
@@ -434,6 +441,13 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         cudaDeviceSynchronize();
         basalt::log::info("basalt dflash2", "draft head over %lld of %lld tokens and %d context rows (%.1f MiB)",
                           (long long) n_sub_, (long long) n_vocab, kCtxRows, (double) (n_rows_ * rb_) / 1048576.0);
+    } else if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
+        screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
+        if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
+        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
+        return true;
     }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
@@ -718,6 +732,10 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         prof_mark(6, s);
         kernels::row_logprobs(logits_, D1, (int) n_rows_, picks_, c_.top_k, lp_, lp_scr_, s);
         kernels::row_logprobs_remap(lp_, D1, c_.top_k, dvmap_, s);
+    } else if (screen_ != nullptr) {
+        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
+                                 kernels::kLogprobStride, s);
+        prof_mark(6, s);
     } else {
         kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
         prof_mark(6, s);

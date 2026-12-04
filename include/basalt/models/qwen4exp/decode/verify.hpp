@@ -284,8 +284,14 @@ public:
     bool landed_need(uint32_t round, std::string& err);
     /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
+    /// hands it over (empty if none) to run elsewhere: the next `run` no longer sees it
+    std::function<void()> take_post_launch() {
+        std::function<void()> f = std::move(post_launch_);
+        post_launch_ = nullptr;
+        return f;
+    }
     /// runs it now if no window has since (a request ending)
-    void flush_post_launch() { if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); } }
+    void flush_post_launch() { if (auto f = take_post_launch()) f(); }
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
     /// entry of the window has been counted) and before the window's end is awaited.
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
@@ -332,6 +338,11 @@ public:
             slot_rope_off_[(size_t) slot] = offset;
         }
         if (next_) next_->set_slot_rope_offset(slot, offset);
+    }
+    /// The solo windows' offset into the same table (the bound slot's): their rows rotate by table rows `offset + cell`.
+    void set_solo_rope_offset(int32_t offset) {
+        solo_rope_off_ = offset;
+        if (next_) next_->set_solo_rope_offset(offset);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
@@ -507,6 +518,7 @@ private:
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
     std::vector<int32_t> slot_rope_off_;
+    int32_t solo_rope_off_ = 0;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;

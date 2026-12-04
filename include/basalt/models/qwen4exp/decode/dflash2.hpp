@@ -8,9 +8,10 @@
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
 // MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
 // sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
-// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head:
-// their top candidates and log probabilities, and the selector's rank-`rank` bilinear walk (candidate_path) picks one path
-// through them, each draft with its chance.
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (a Q8_0 head screens its
+// rows through a 2-bit copy and scores the near-best ones exactly, q80_screen_topk; the selector's softmax over a row's
+// candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
+// selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
 // Weights are the checkpoint's BF16 (window gemm); the head is the target's own.  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
@@ -49,14 +50,15 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the draft
-    /// head over `draft_vocab`'s rows when the pack has the list).
+    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, and the draft
+    /// head: over `draft_vocab`'s rows when vocab_mode asks for it and the pack has the list, else the 2-bit copy of a
+    /// Q8_0 head of `head_bytes`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               const FileRange& draft_vocab = FileRange());
+                               uint64_t head_bytes, const FileRange& draft_vocab = FileRange());
     /// The draft-path matrices rounded to E4M3 at load (default; --exp df2_f8=0 keeps the checkpoint's BF16).
     static bool f8_on();
-    /// The draft head's rows: 2 the draft vocabulary's base rows (default), 1 its whole list, 0 the target's whole head
-    /// (--exp df2_vocab=N).
+    /// The draft head's rows: 0 the target's whole head, screened through its 2-bit copy (default); 2 the draft
+    /// vocabulary's base rows and the context rows; 1 its whole list and the context rows (--exp df2_vocab=N).
     static int vocab_mode();
     /// The rows of `draft_vocab` a draft head of `mode` scores (0: none, the whole head), context rows not counted.
     static int64_t subset_rows(const FileRange& draft_vocab, int mode);
@@ -145,6 +147,7 @@ private:
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     void* hq_ = nullptr;
+    void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;

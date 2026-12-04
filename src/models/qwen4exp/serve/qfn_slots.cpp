@@ -33,7 +33,7 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    if (!mrope_host.empty() && !vis_set(b, {}, e)) return false;
+    if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
         basalt::core::SessionState& u = bslot_ss.empty() ? (k == 0 ? ss : stages[k - 1]->ss) : *bslot_ss[k][(size_t) b];
@@ -82,8 +82,9 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
-    if (kv_floor <= 0) return;
     std::string e;
+    if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    if (kv_floor <= 0) return;
     basalt::core::SessionState& u = slot_state(b);
     const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
     if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
@@ -184,7 +185,9 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
         std::memcpy(&n, head + 2 * sizeof(int32_t), sizeof n);
         std::vector<VisImg> imgs((size_t) std::clamp<int32_t>(n, 0, kVisMaxImages));
         if (!imgs.empty()) std::memcpy(imgs.data(), head + 3 * sizeof(int32_t), imgs.size() * sizeof(VisImg));
-        if (!vis_set(b, std::move(imgs), e)) return false;
+        // a picture's rows past `pos` are still to be read: the rows of the table; else the shift
+        const bool rows = std::any_of(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start + im.n > pos; });
+        if (!vis_set(b, std::move(imgs), rows, e)) return false;
     }
     basalt::core::ConversationStateSizes z;
     if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
@@ -286,9 +289,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
         const size_t had = imgs.size();
         imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
-        if (imgs.size() != had && !vis_set(b, std::move(imgs), e)) return 1;
+        if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return 1;
     }
-    const bool own_table = !mrope_host.empty() && vis_slot[(size_t) b].range != 0;
+    const bool own_table = vis_rope_offset(b) != 0;
+    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     struct Unselect {
         QfnEngine& x;
@@ -328,6 +332,14 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     if (self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
+        // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
+        // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
+        QfnRead back(*this, nullptr, nullptr, 0);
+        if (!back.finish(e)) {
+            sp.should_stop = nullptr;
+            read_no_split_ = false;
+            return 1;
+        }
         const bool wok = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
         sp.should_stop = nullptr;
         read_no_split_ = false;
