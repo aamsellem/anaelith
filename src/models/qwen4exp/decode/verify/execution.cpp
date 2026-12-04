@@ -131,9 +131,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
-    gs_split_ = dm_ != nullptr && gs_mixl_ != nullptr;
+    gs_split_ = dm_use() && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
-    if (dm_ != nullptr) {   // this window's residency, then the peer window ahead of CUDA0's
+    if (dm_use()) {   // this window's residency, then the peer window ahead of CUDA0's
         if (!dm_begin(err, &gm)) return false;
     }
     ms_host += ms_since(t0);

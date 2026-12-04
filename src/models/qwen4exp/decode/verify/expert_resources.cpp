@@ -72,7 +72,9 @@ bool Verifier::dm_init(std::string& err) {
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
     if (!lay.native) why = "the experts are not a native pack";
-    else if (all_resident_) why = "every expert is resident";
+    // (with every expert resident the zero-doorbell graph runs the windows; the tail is made all the same, for the
+    // windows after an elastic KV has pushed experts out of VRAM: --exp dm_after_ar=0 leaves those to the doorbell graph)
+    else if (all_resident_ && (ar_forced_ || exp_flag("dm_after_ar", 1) == 0)) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
