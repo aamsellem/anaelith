@@ -175,7 +175,22 @@ __global__ void __launch_bounds__(kThreads) merge_kernel(const float* __restrict
     merge_stage(logits, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
 }
 
+__global__ void remap_kernel(float* __restrict__ out, int top, const int32_t* __restrict__ map) {
+    int* o = reinterpret_cast<int*>(out + (size_t) blockIdx.x * kLogprobStride);
+    const int j = (int) threadIdx.x;
+    if (j < top) {
+        const int id = o[2 + 2 * j];
+        if (id >= 0) o[2 + 2 * j] = map[id];
+    }
+}
+
 }  // namespace
+
+void row_logprobs_remap(float* out, int n_rows, int top, const int32_t* map, void* stream) {
+    if (n_rows <= 0 || top <= 0) return;
+    top = top > kLogprobMaxTop ? kLogprobMaxTop : top;
+    remap_kernel<<<n_rows, kLogprobMaxTop, 0, (cudaStream_t) stream>>>(out, top, map);
+}
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
                   void* stream) {

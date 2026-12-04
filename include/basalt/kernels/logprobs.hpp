@@ -35,4 +35,8 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
                   void* stream);
 
+/// The candidate ids of rows 0..n_rows-1 of row_logprobs' `out` through `map` (a head over a token subset: its row ->
+/// the token id); an id of -1 stays. One launch.
+void row_logprobs_remap(float* out, int n_rows, int top, const int32_t* map, void* stream);
+
 }  // namespace basalt::kernels

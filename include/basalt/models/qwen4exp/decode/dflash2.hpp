@@ -22,7 +22,9 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -47,10 +49,26 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` places on the device for `sessions` ring sets (weights, rings, scratch).
-    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes);
+    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the draft
+    /// head over `draft_vocab`'s rows when the pack has the list).
+    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
+                               const FileRange& draft_vocab = FileRange());
+    /// The draft-path matrices rounded to E4M3 at load (default; --exp df2_f8=0 keeps the checkpoint's BF16).
+    static bool f8_on();
+    /// The draft head's rows: 2 the draft vocabulary's base rows (default), 1 its whole list, 0 the target's whole head
+    /// (--exp df2_vocab=N).
+    static int vocab_mode();
+    /// The rows of `draft_vocab` a draft head of `mode` scores (0: none, the whole head), context rows not counted.
+    static int64_t subset_rows(const FileRange& draft_vocab, int mode);
     /// Reads the section's weights to the current device and allocates `sessions` ring sets.
     bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// The pack's draft vocabulary (mtp/draft_vocab: token ids, the base rows first), for a head over that subset
+    /// (see vocab_mode); set before bind.
+    void set_draft_vocab(const FileRange& r) { draft_vocab_ = r; }
+    static constexpr int kCtxRows = 4096;
+    /// Tokens the text holds (a request's prompt): those the subset head lacks take a context row at the next draft, so
+    /// the drafter can propose them again.  Any thread.
+    void note_tokens(const int64_t* ids, int64_t n);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     bool on() const { return w_ != nullptr; }
@@ -83,7 +101,10 @@ public:
     int64_t rounds = 0;
 
 private:
+    // a draft-path matrix: E4M3 codes with a scale per row, rounded at load from the section's BF16 rows (f8_on), or those rows
+    struct Mat { const uint8_t* w = nullptr; const float* rs = nullptr; bool f8 = false; };
     struct Layer {
+        Mat mq, mk, mv, mo, mgate, mup, mdown, mconv_a, mconv_f;
         const uint16_t *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *gate = nullptr, *up = nullptr, *down = nullptr;
         const uint16_t *conv_a = nullptr, *conv_f = nullptr;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
@@ -91,6 +112,9 @@ private:
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
     void gemm(const uint16_t* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
+    void gemm(const Mat* m, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
+              const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
+    void prof_mark(int stage, cudaStream_t s);
     void* dev(size_t bytes, bool& ok);
 
     Dflash2Config c_;
@@ -127,6 +151,26 @@ private:
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
+    // the head over a token subset: its rows copied from the target's head, and each row's token id
+    FileRange draft_vocab_;
+    uint8_t* dhead_ = nullptr;
+    int32_t* dvmap_ = nullptr;
+    int64_t n_sub_ = 0, n_rows_ = 0, rb_ = 0;
+    // context rows after the subset's: a ring of kCtxRows head rows for tokens the subset lacks that the text holds (each
+    // window's own pick, a prompt's tokens); a free row repeats the subset's first token
+    std::vector<uint8_t> in_sub_;    // token id -> 1 when a row holds it
+    std::vector<int32_t> x_ids_;     // context row -> its token, -1 free
+    int64_t x_next_ = 0, x_added_ = 0;
+    int32_t* h_x_ = nullptr;         // pinned: a context row's token id on its way to the device
+    std::mutex x_mu_;
+    std::vector<int32_t> x_pend_;    // noted tokens waiting for the next draft
+    void ctx_add(const int32_t* t, int64_t n, cudaStream_t s);
+    // --exp df2_prof=1: the draft's stages timed with a sync after each (slows the draft; for study)
+    bool prof_ = false;
+    static constexpr int kProf = 8;
+    double prof_ms_[kProf] = {};
+    std::chrono::steady_clock::time_point prof_t_;
+    uint64_t f8_bytes_ = 0;
 };
 
 }  // namespace basalt::core
