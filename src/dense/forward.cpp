@@ -956,7 +956,7 @@ SegCaches seg_caches(SessionState& st, int ai) {
 void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, int rows, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
-    const int H = g.n_embd;
+    const int H = g.n_embd, AQ = g.n_head * g.head_dim;
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
