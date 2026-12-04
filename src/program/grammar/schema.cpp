@@ -622,7 +622,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                         // json_schema.cpp, a "properties" key (even {}) keeps it closed
         }
         if (extra && extra_raw) {
-            if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+            if (text_rule.empty()) text_rule = add_free_text(c, form);
             extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
