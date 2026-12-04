@@ -58,7 +58,7 @@ namespace {
 
 constexpr int kMaxDecodeWindow = 8;
 constexpr int kAttRows = 128;          ///< attention & dense-layer slice width (bounds attention scratch VRAM)
-constexpr int kMaxPromptChunk = 16384; ///< max prompt MoE chunk width (amortizes 512-expert PCIe streaming)
+constexpr int kMaxPromptChunk = 32768; ///< max prompt MoE chunk width (amortizes 512-expert PCIe streaming)
 constexpr int kHomePromptChunk = 8192; ///< prompt MMQ chunk guaranteed beside permanent VRAM homes (`homes_.main > 0`)
 constexpr int kRingRows = 8192;        ///< a prompt chunk this wide routes to ~all 512 experts, justifying ring preload
 constexpr int kRingMinExperts = 64;    ///< the smallest prompt expert ring worth opening (experts per layer slot)
@@ -86,7 +86,7 @@ constexpr int kTypeMXFP4 = 39;
 // A decode layer's host plan for the grouped expert kernel and every routed row's output pointer (the card's own
 // expert rows or the mapped host rows), put into a fixed device buffer with one put_words launch between the two
 // graphs of the layer (their contents change per window, their address never does).
-constexpr int kLookupK = core::ExpertTier::kMaxK;   // a window's distinct experts at most (its rows * k)
+constexpr int kLookupK = core::ExpertTier::kMaxWindow * 16;   // a window's distinct experts at most (its rows * k)
 static_assert(kMaxDecodeWindow <= core::ExpertTier::kMaxWindow,
               "a decode window fits the tier's per-expert row lists");
 
@@ -527,7 +527,8 @@ public:
     std::array<CardState, 2> cs_;
 
     void set_card(int to) {
-        if (!split_ || to == card_) return;
+        if (!split_) return;
+        if (to == card_) { cudaSetDevice(dev_); return; }
         ring_join();   // no ring thread may read this card's members while they rotate out
         CardState& k = cs_[(size_t) card_];
         CardState& g = cs_[(size_t) to];
@@ -712,7 +713,6 @@ public:
     }
     bool copy_drafts() const override { return max_window() > 1; }
     bool draft_pending_ = false;   ///< a drafter draft_begin runs between this session's two calls
-    bool draft_held_ = false;      ///< a draft batch already ran the chain for this session; last_draft_ holds it
 
     int window_limit(int64_t pos) const override {
         if (max_window() <= 1) return 0;
@@ -723,7 +723,6 @@ public:
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
-        draft_held_ = false;   // drafts a batch left unread belong to a past round
         EndCall end_call{*this};
         set_card(m_.head_card());   // the drafter runs beside the output head, on its stream and rows
         std::string err;
@@ -745,36 +744,13 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
         n = 0;
-        if (draft_held_) {   // a draft batch already ran this session's chain (without a need to prune on)
-            draft_held_ = false;
-        } else {
-            if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
-            draft_pending_ = false;
-            std::string err;
-            if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
-        }
+        if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
+        draft_pending_ = false;
+        std::string err;
+        if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
         n = std::min(max_n, last_draft_.n);
         std::copy(last_draft_.token, last_draft_.token + n, ids);
         std::copy(last_draft_.conf, last_draft_.conf + n, conf);
-        return {};
-    }
-
-    // The sessions share one drafter, which runs one draft at a time (its markov chain's staging is single-tenant):
-    // each peer's block runs and is read in turn, and its draft_end then takes the drafts held for it. A lone peer
-    // stays pending, so its draft_end can still prune the chain on the need.
-    model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
-                              int count) override {
-        if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
-        for (int i = 0; i < count; ++i) {
-            ErnieSession* s = dynamic_cast<ErnieSession*>(peers[i]);
-            if (!s) return {model::Status::Error, "ernie55: a draft batch of sessions of another model"};
-            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-            if (!s->draft_pending_) continue;   // this one declined (no room in its window)
-            std::string err;
-            if (!s->drafter_->draft_end(s->last_draft_, {}, err)) return {model::Status::Error, err};
-            s->draft_pending_ = false;
-            s->draft_held_ = true;
-        }
         return {};
     }
 
@@ -791,7 +767,6 @@ public:
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
                 draft_pending_ = false;
-                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -910,7 +885,6 @@ public:
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
                 draft_pending_ = false;
-                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -1134,7 +1108,6 @@ public:
         if (positions == 0) {
             if (drafter_) drafter_->reset(dwin_);
             draft_pending_ = false;
-            draft_held_ = false;
             return {};
         }
         if (kv.size() != (size_t) g_.n_layers)
@@ -1178,7 +1151,6 @@ public:
         }
         if (drafter_) drafter_->reset(dwin_);
         draft_pending_ = false;
-        draft_held_ = false;
         return {};
     }
 
@@ -1481,6 +1453,24 @@ private:
         } else {
             while (want < total && want < kMaxPromptChunk) want *= 2;
             want = std::min(want, kMaxPromptChunk);
+            // Cap `want` to what fits in free VRAM plus this card's lendable tier slots so a wide prompt on a tight
+            // card stays in partial lend at the largest width that fits instead of falling through to lend_all().
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const uint64_t floor_b = tier ? tier->free_floor() : 0;
+                uint64_t room = (uint64_t) free_b > floor_b ? (uint64_t) free_b - floor_b : 0;
+                if (tier)
+                    for (const core::ExpertTier::CardSlots& cs : tier->slots_by_card())
+                        if (cs.device == m_.device()) room += cs.bytes;
+                while (want > kMaxDecodeWindow * 2) {
+                    PromptBufs probe;
+                    uint64_t need = 0;
+                    std::string pe;
+                    make_prompt_bufs(probe, want, pe, &need);
+                    if (need + kMmqHeadroom <= room) break;
+                    want /= 2;
+                }
+            }
         }
 
         t_prompt_moe_ms_ = 0;
@@ -1500,8 +1490,15 @@ private:
                 uint64_t ring;   ///< ring bytes to leave room for beside the chunk
             };
             std::vector<Try> tries;
-            const uint64_t ring_need =
-                (!split_ && total >= kRingRows && want >= kRingRows) ? expert_ring_bytes(ring_target_cap()) : 0;
+            uint64_t want_need = 0;
+            if (!split_ && total >= kRingRows && want >= kRingRows) {
+                PromptBufs probe;
+                std::string pe;
+                make_prompt_bufs(probe, want, pe, &want_need);
+            }
+            const int rcap =
+                (!split_ && total >= kRingRows && want >= kRingRows) ? ring_target_cap(want_need + kMmqHeadroom) : 0;
+            const uint64_t ring_need = rcap > 0 ? expert_ring_bytes(rcap) : 0;
             tries.push_back({want, ring_need});
             if (ring_need > 0) tries.push_back({want, 0});   // the ring is what a long chunk pays for, R is not
             else
@@ -1562,7 +1559,9 @@ private:
     // it every layer's experts keep staging through stage_[2] as before.
     void open_prompt_ring(int total, int R) {
         if (split_ || ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier) return;
-        if (!ring_open(ring_target_cap(), /*allow_shrink=*/true)) cudaGetLastError();
+        const int cap = ring_target_cap();
+        if (cap <= 0) return;
+        if (!ring_open(cap, /*allow_shrink=*/true)) cudaGetLastError();
     }
 
     void release_prompt() {
@@ -1629,11 +1628,29 @@ private:
     }
     size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
 
-    // How many of one layer's experts this card needs: all non-peer experts on a lone card, or at most half of the
-    // non-peer RAM experts when PeerShare splits work across two cards (so this card never starves its peer).
-    int ring_target_cap() const {
+    // How many of one layer's experts this card needs in the prefill ring: on single-GPU, only the RAM-resident experts
+    // (plus slack for slots that `lend_bytes` will evict from VRAM), so high-VRAM cards do not evict warm resident
+    // experts just to hold redundant D2D copies in the ring; on PeerShare, at most half of the non-peer RAM experts
+    // so this card never starves its peer.
+    int ring_target_cap(uint64_t lend_bytes = 0) const {
         core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
-        if (!tier || !tier->share_for(0)) return g_.n_expert;
+        if (!tier) return g_.n_expert;
+        if (!tier->share_for(0)) {
+            int ram_only = 0;
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const core::ExpertTier::Source src = tier->locate(0, e);
+                if (!src.dev && src.pinned) ++ram_only;
+            }
+            const int n_moe = std::max(1, g_.n_layers - g_.n_dense);
+            const int extra =
+                (lend_bytes > 0 && stride_ > 0)
+                    ? (int) ((lend_bytes + (uint64_t) n_moe * stride_ - 1) / ((uint64_t) n_moe * stride_))
+                    : 0;
+            const int want = ram_only + extra;
+            if (want == 0) return 0;
+            const int rounded = ((want + kStageExperts - 1) / kStageExperts + 1) * kStageExperts;
+            return std::clamp(rounded, kRingMinExperts, g_.n_expert);
+        }
         int peer_res = 0;
         for (int e = 0; e < g_.n_expert; ++e)
             if (tier->locate(0, e).peer) ++peer_res;
@@ -2366,7 +2383,7 @@ private:
             cudaEventRecord(ring_done_[slot], stream_);   // the slot's ring bytes are read: it may be refilled
         }
 
-        // Flatten GPU-0 experts into slices of <= kLaunchRows so even a single super-hot expert at R=16384 never overruns
+        // Flatten GPU-0 experts into slices of <= kLaunchRows so even a single super-hot expert at wide chunks never overruns
         struct UsedSlice {
             int e;
             int32_t off;
@@ -2707,6 +2724,11 @@ private:
     // writes them.
     bool await_ids(std::string& err) {
         const volatile uint32_t* seq = h_words_;
+        if (*seq == seq_want_) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
         for (int s = 0; s < (1 << 22); ++s) {
             if (*seq == seq_want_) {
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -2797,11 +2819,12 @@ private:
         pend_.tier = tier;
         pend_.stream = stream_;
         core::PeerExperts* peer = tier->peer_for(moe_l);
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        tier->pump(moe_l, 2 + T);
         if (peer) {
             if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
             pend_.peer = peer;
         }
-        tier->pump(moe_l, 2 + T);   // what this layer leaves the bus of the promotions queued before it
         if (!await_ids(err)) return false;
         int32_t uniq[kLookupK];
         int uidx[kLookupK];   // a pair's distinct expert, -1 for a pair the routing dropped
@@ -3035,6 +3058,15 @@ private:
                 ok_ = ck(cudaGraphLaunch(*ex, s.stream_), "a decode window graph", err);
                 replayed_ = true;
                 return;
+            }
+            // Any pending decode join holds wait_word_mark open on stream_ until h_words_[1] is written:
+            // - if !jdispatched (e.g. file-spilled experts or !use_joiner_), nothing else will write h_words_[1];
+            // - if jdispatched, joiner_ calls cudaSetDevice() before writing h_words_[1], which can deadlock on
+            //   the CUDA driver lock held by cudaGraphInstantiateWithFlags() while the GPU waits in wait_word_mark.
+            // Joining before first-time capture (*ex == nullptr) eliminates both with zero steady-state replay cost.
+            if (s.pend_.on) {
+                ok_ = s.join_moe(err);
+                if (!ok_) return;
             }
             ok_ = ck(cudaStreamBeginCapture(s.stream_, cudaStreamCaptureModeRelaxed), "the graph capture", err);
             if (!ok_) return;
