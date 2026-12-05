@@ -28,6 +28,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
@@ -161,6 +162,12 @@ public:
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
+    bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
+    /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
+    bool capture_batch_rows(int R, std::string& err) {
+        refresh_ar();
+        return capture_batch(R, err) && capture_commit_batch(R, err);
+    }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -171,7 +178,9 @@ public:
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to `host` (basalt/kernels/logprobs.hpp). Valid after run().
-    bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host);
+    /// `bounded`: a screened head's rows outside its exact list stay at their upper bounds (no exact pass again), so
+    /// the log-sum-exp reads a little high: for an estimate, such as the draft rule's confidence of the target.
+    bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded = false);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
@@ -269,6 +278,9 @@ public:
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
     bool commit_defer(int n_keep, std::string& err);
     bool commit_flush(std::string& err);
+    /// --exp commit_early: a one-row window's commit graph goes out right behind the window, before its results are
+    /// read (its only row is always kept); the window's commit call then advances only the host's side.
+    bool commit_early(std::string& err);
     /// the residency tables uploaded now (between windows) rather than at the next run()
     bool dm_presync(std::string& err) { return dm_ == nullptr || dm_sync(err); }
     /// Work queued on `s` after this call starts only once the window stream has run everything queued on it so far (the
@@ -519,7 +531,9 @@ private:
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
     std::vector<int32_t> slot_rope_off_;
     int32_t solo_rope_off_ = 0;
-    bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
+    /// The sampled slots' rows of the last batch window.  `sync` false queues the sampling and leaves the wait to the caller
+    /// (the window's own wait covers it when it is queued before that wait).
+    bool sample_rows(int S, std::string& err, bool sync = true);
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
@@ -527,6 +541,10 @@ private:
     /// the commit, so the GDN kernels take slot identity as data.
     basalt::kernels::SegRow* h_segb_ = nullptr; basalt::kernels::SegRow* m_segb_ = nullptr;
     basalt::kernels::SegRow* segb_ = nullptr;
+    // each segment's first row alone (entries past the window's segments carry j = 1): the segment kernels launch one
+    // block row a segment instead of one a window row
+    basalt::kernels::SegRow* h_segf_ = nullptr; basalt::kernels::SegRow* m_segf_ = nullptr; basalt::kernels::SegRow* segf_ = nullptr;
+    int segf_cap_ = 0;
     /// The QSA chain's segment tables (qsa_seg.hpp): one entry per row and per segment, staged with the segment table;
     /// the per-layer, per-slot pointers are uploaded once.
     basalt::kernels::QsaSeg* h_qseg_ = nullptr; basalt::kernels::QsaSeg* m_qseg_ = nullptr;
@@ -543,6 +561,10 @@ private:
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
     bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err);
+    /// A zero-doorbell batch window's PLE rows are gathered after its graph is launched (the graph reads them behind the hand-off's
+    /// flag): stage_batch leaves their keys here and run_slot_segs gathers them before ar_handoff.
+    std::vector<uint32_t> ple_defer_keys_;
+    size_t ple_defer_n_ = 0;
     basalt::kernels::SamplerParams sampling_ = [] {
         basalt::kernels::SamplerParams s;
         s.greedy = true;
@@ -553,6 +575,11 @@ private:
     int hist_len_ = 0;
     int head_from_ = 0;
     int32_t* h_head_from_ = nullptr; int32_t* m_head_from_ = nullptr;
+    int32_t* h_pprev_ = nullptr; int32_t* m_pprev_ = nullptr;   ///< the window's two PLE predecessors (device gather)
+    /// --exp ple_dev: a solo window's PLE rows are hashed and decoded on the GPU from the RAM table (ple_dev.hpp)
+    const basalt::kernels::PleDev* ple_dev_ = nullptr;
+    bool ple_dev_tried_ = false;
+    void pick_ple_dev();
     bool head_sampling_ = true;          ///< set_head_sampling
     bool draft_probe_ = false;           ///< set_draft_probe
     std::vector<float> logit_bias_host_;
@@ -616,6 +643,7 @@ private:
     cudaStream_t sh_hi2_ = nullptr;  // its up projection's, beside the gate projection
     cudaEvent_t ev_sh2_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+    cudaEvent_t ev_rg_ = nullptr;   ///< the router's launch, which also dotted the shared expert's gate input
     cudaStream_t qs_[3] = {nullptr, nullptr, nullptr};   // a QSA layer's branches
     cudaEvent_t qev_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     cudaStream_t ring_hi_ = nullptr;   // the MoE ring's stream at the greatest priority
@@ -642,7 +670,8 @@ private:
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
-    int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
+    // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]
+    int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr;
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     int32_t* h_q_ = nullptr;     int32_t* m_q_ = nullptr;       // the probe's tokens: the window's drafts
@@ -662,6 +691,7 @@ private:
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
+    bool early_ = false;        ///< commit_early launched the last window's commit graph
     // The async commit's own stream, after an event on cs_.  The next window's first node (the finisher) takes what the
     // commit has not claimed and returns once it is complete; h_pend_ is the epoch whose begin kernel has run.
     cudaStream_t cm_ = nullptr;
@@ -669,8 +699,17 @@ private:
     basalt::kernels::CommitCtl* commit_ctl_ = nullptr;
     uint32_t* h_pend_ = nullptr; uint32_t* m_pend_ = nullptr;   // the epoch the commit's begin kernel last started
     uint32_t commit_epoch_ = 0;
+    // the one-row window's GDN layers whose mid chain writes them in place, per graph variant (exec_[1], exec_nr_[1]),
+    // by GDN index; in_place_run_: the variant the last window ran (-1: a wider window)
+    std::vector<uint8_t> in_place_[2];
+    int in_place_run_ = -1;
+    /// h_commit_ for a commit of `n_keep` rows of the last window, the epoch advanced.
+    void stage_commit(int n_keep);
+    bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
     int mid_max_t_ = 4;
+    bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
+    bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags
     // Lazy GDN layers (lazy_on): the commit graph and the finisher take only the first GDN layer; the later ones are
     // committed inside the next solo window, on lz_s_ from the previous layer's FFN read (that layer's own items and,
     // until the previous layer's combine has its CPU rows, later ones), joined before the layer's GDN kernels.  The
@@ -724,6 +763,9 @@ private:
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
+    uint16_t* xh16_ = nullptr;    // f16 activation rows for a wide window's tensor-core experts (tile_layer)
+    // the zero-doorbell graph's routed experts of layer l on tensor cores (kernels/moe_ffn.hpp's tiles): NVFP4 at 2048 x 512
+    bool tile_layer(int64_t l) const;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

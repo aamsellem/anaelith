@@ -14,11 +14,15 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
+    void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override { return 0; }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;
+    int window_rows_class(int rows) const override;
     bool measured_rounds() const override { return true; }
+    bool full_draft_windows() const override { return true; }
+    std::pair<int, int> routed_experts() const override;
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
@@ -104,6 +108,7 @@ private:
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
+    int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

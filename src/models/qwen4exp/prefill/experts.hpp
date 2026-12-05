@@ -15,6 +15,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
+#include <string>
 #include <future>
 
 namespace basalt::prefill {
