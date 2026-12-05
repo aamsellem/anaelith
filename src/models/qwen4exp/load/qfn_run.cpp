@@ -110,6 +110,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (const basalt::core::Json* di = model_file.meta().get("dense_i8"))
             if (const basalt::core::Json* t = di->get("tensors"))
                 for (const auto& kv : t->members) i8_names.insert(kv.first);
+        if (!i8_decode()) i8_names.clear();   // decode keeps the GGUF blocks (a pack built with --dense-i8 both)
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);

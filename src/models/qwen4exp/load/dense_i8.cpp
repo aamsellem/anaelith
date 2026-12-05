@@ -1,12 +1,19 @@
 // src/models/qwen4exp/load/dense_i8.cpp - see dense_i8.hpp.
 #include "dense_i8.hpp"
 
+#include <cstdlib>
+
 #include "basalt/core/loader.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 
 namespace basalt::models::qwen4exp {
+
+bool i8_decode() {
+    static const bool on = [] { const char* e = std::getenv("BASALT_I8_DECODE"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 
 bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
                     bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const {
@@ -44,7 +51,8 @@ bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable
         reads.add(sc);
         wt.set_i8(t.name, codes, scales);
         // decode reads the same copy as a native matrix of the int8-row form, the scales right after the codes
-        if (q8_1 != nullptr && basalt::core::NativeDense::projection_name(t.name) &&
+        // BASALT_I8_DECODE=0 with a pack that holds both forms: the prompt reads the int8 copy, decode keeps the GGUF blocks
+        if (i8_decode() && q8_1 != nullptr && basalt::core::NativeDense::projection_name(t.name) &&
             !wt.set_native(t.name, codes, basalt::kernels::kNativeI8Row, q8_1)) {
             err = "dense_i8: " + t.name + " also has GGUF blocks loaded";
             return false;
