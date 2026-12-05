@@ -19,6 +19,9 @@
 #include <climits>
 #include <cstring>
 #include <vector>
+#include <thread>
+#include <cmath>
+#include <algorithm>
 
 namespace basalt::core {
 namespace wg = basalt::kernels::wgemm;
@@ -45,10 +48,11 @@ std::vector<Shape> layer_shapes(const Dflash2Config& c, int64_t N) {
 }
 constexpr size_t kBigMats = 7;
 
-// The device bytes of a BF16 matrix in format f.
+// The device bytes of a BF16 matrix in format f (F8: its codes, then a scale per row).
 uint64_t mat_bytes(wg::Format f, int64_t rows, int64_t K) {
     return f == wg::Format::Nvfp4 ? kernels::nvfp4p::bytes(rows, K) : f == wg::Format::Q8 ? q8_bytes(rows, K)
-                                                                      : (uint64_t) rows * K * 2;
+         : f == wg::Format::F8    ? (uint64_t) rows * K + (uint64_t) rows * 4
+                                  : (uint64_t) rows * K * 2;
 }
 
 // The window gemm's workspace a lane holds: every call shape of the drafter, for the most rows a call takes.
@@ -86,6 +90,53 @@ float bf16_to_f32(uint16_t h) {
     float f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+// E4M3 (1 sign, 4 exponent with bias 7, 3 mantissa bits; subnormals; 448 the largest): the positive codes' values in
+// code order, which is value order.
+struct E4m3 {
+    float v[127];
+    E4m3() {
+        for (int c = 0; c < 127; ++c) {
+            const int e = c >> 3, m = c & 7;
+            v[c] = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m / 8.0f, e - 7);
+        }
+    }
+    // the code nearest to a >= 0 (ties to the even code), saturating
+    uint8_t nearest(float a) const {
+        if (!(a > 0.0f)) return 0;
+        if (a >= v[126]) return 126;
+        int lo = 0, hi = 126;   // v[lo] <= a < v[hi]
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (v[mid] <= a) lo = mid; else hi = mid;
+        }
+        const float dl = a - v[lo], dh = v[hi] - a;
+        return (uint8_t) (dl < dh ? lo : dh < dl ? hi : (lo & 1) ? hi : lo);
+    }
+};
+
+// BF16 rows [rows][K] to E4M3 codes with scale amax / 448 per row
+void rows_to_e4m3(const uint16_t* src, int64_t rows, int64_t K, uint8_t* codes, float* scales) {
+    static const E4m3 tab;
+    const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> th;
+    for (unsigned t = 0; t < nt; ++t)
+        th.emplace_back([=] {
+            for (int64_t r = t; r < rows; r += nt) {
+                const uint16_t* x = src + r * K;
+                float amax = 0.0f;
+                for (int64_t k = 0; k < K; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(x[k])));
+                const float sc = amax > 0.0f ? amax / 448.0f : 1.0f, inv = 1.0f / sc;
+                scales[r] = sc;
+                uint8_t* c = codes + r * K;
+                for (int64_t k = 0; k < K; ++k) {
+                    const float f = bf16_to_f32(x[k]);
+                    c[k] = (uint8_t) (tab.nearest(std::fabs(f) * inv) | (f < 0.0f ? 0x80 : 0));
+                }
+            }
+        });
+    for (auto& x : th) x.join();
 }
 
 }  // namespace
@@ -165,8 +216,9 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                     uint64_t head_bytes, Dflash2Weights wf) {
+    const wg::Format rbig = wf == Dflash2Weights::F8 ? wg::Format::F8 : wg::Format::Nvfp4;
     if (wf != Dflash2Weights::Bf16) {   // the rounded projections in place of their BF16
-        const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
+        const wg::Format big = rbig, small = wg::Format::Q8;
         const int64_t N = g.n_embd, K = N * (int64_t) c.targets.size();
         uint64_t bf = (uint64_t) N * K * 2, rounded = mat_bytes(small, N, K);
         const std::vector<Shape> sh = layer_shapes(c, N);
@@ -185,7 +237,7 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
         const int64_t N = g.n_embd;
         size_t p0 = 0, t0 = 0, p1 = 0, t1 = 0;
         lane_workspace(c, N, wg::Format::Bf16, wg::Format::Bf16, p0, t0);
-        lane_workspace(c, N, wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
+        lane_workspace(c, N, rbig, wg::Format::Q8, p1, t1);
         const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
         uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
         for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
@@ -213,8 +265,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     n_embd_ = g.n_embd;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
-    big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
-    small_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
+    big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wf == Dflash2Weights::F8 ? wg::Format::F8 : wg::Format::Bf16;
+    small_ = wf == Dflash2Weights::Bf16 ? wg::Format::Bf16 : wg::Format::Q8;
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     std::vector<uint8_t> host((size_t) section.bytes);
     if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
@@ -257,6 +309,20 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         if (!find(name, rows * K, off)) return m;
         if (f == wg::Format::Bf16) {
             m.w = (const uint8_t*) bf(name, rows * K);
+            return m;
+        }
+        if (f == wg::Format::F8) {   // E4M3 codes with a scale per row, rounded here
+            std::vector<uint8_t> codes((size_t) (rows * K));
+            std::vector<float> rsc((size_t) rows);
+            rows_to_e4m3((const uint16_t*) (host.data() + off), rows, K, codes.data(), rsc.data());
+            uint8_t* d = (uint8_t*) dev((size_t) mat_bytes(f, rows, K), ok);
+            if (!ok || cudaMemcpy(d, codes.data(), codes.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d + codes.size(), rsc.data(), rsc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: the weights do not fit on the device";
+                return m;
+            }
+            m.w = d;
+            m.rs = (const float*) (d + codes.size());
             return m;
         }
         if (!dflash2_roundable(rows, K, wg::k_chunk(f), f == wg::Format::Nvfp4)) {
@@ -411,6 +477,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     if (wf == Dflash2Weights::Nvfp4)
         basalt::log::info("basalt generate", "dflash2: projections rounded at load to NVFP4 (fc and convolutions Q8)");
+    else if (wf == Dflash2Weights::F8)
+        basalt::log::info("basalt generate", "dflash2: projections rounded at load to E4M3 with a scale per row (fc and convolutions Q8)");
     loaded_ = true;
     return true;
 }
@@ -453,7 +521,10 @@ void Dflash2Drafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, flo
     cl.fmt = fmt;
     cl.K = K;
     cl.n = n;
-    for (int i = 0; i < n; ++i) cl.m[i] = {w[i].w, rows[i], w[i].scale, y[i], rows[i]};
+    for (int i = 0; i < n; ++i) {
+        cl.m[i] = {w[i].w, rows[i], w[i].scale, y[i], rows[i]};
+        cl.m[i].row_scales = w[i].rs;
+    }
     wg::gemm(cl, act, T, ws, s);
 }
 

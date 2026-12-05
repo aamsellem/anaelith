@@ -35,10 +35,11 @@ class NativeHead;
 /// at any window width at fixed tokens and placement.  The memory the rounding frees can move the expert tiers and
 /// conversation caches, and with them the output.  Nvfp4: q, k, v, o, gate, up and down in NVFP4 planes rounded from their
 /// Q8_0 (an fp16 scale per 32 values), fc and the convolutions in Q8 planes of that Q8_0.  The selector stays BF16.
-enum class Dflash2Weights { Bf16, Nvfp4 };
-/// --dflash2-weights' value (bf16 or nvfp4).
+enum class Dflash2Weights { Bf16, Nvfp4, F8 };
+/// --dflash2-weights' value (bf16, nvfp4 or f8: q, k, v, o, gate, up and down in E4M3 with a scale per row, fc and the
+/// convolutions Q8).
 inline Dflash2Weights dflash2_weights_of(const std::string& v) {
-    return v == "nvfp4" ? Dflash2Weights::Nvfp4 : Dflash2Weights::Bf16;
+    return v == "nvfp4" ? Dflash2Weights::Nvfp4 : v == "f8" ? Dflash2Weights::F8 : Dflash2Weights::Bf16;
 }
 
 struct Dflash2Config {
@@ -101,6 +102,7 @@ private:
     struct Mat {
         const uint8_t* w = nullptr;
         const float* scale = nullptr;   // NVFP4: the matrix's FP32 multiplier
+        const float* rs = nullptr;      // F8: a scale per row
     };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
