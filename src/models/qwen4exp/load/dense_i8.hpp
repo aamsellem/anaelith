@@ -19,6 +19,9 @@ class WeightTable;
 
 namespace basalt::models::qwen4exp {
 
+/// False under BASALT_I8_DECODE=0: decode reads the GGUF blocks of a pack that also holds them (dense_i8 both).
+bool i8_decode();
+
 class DenseI8 {
 public:
     struct Tensor {
