@@ -66,7 +66,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         }
         if (st.kv_k8v5)
-            basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs);
+            basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+                                            st.host.k_q80, st.host.v_q51,
+                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                           host_w, staged ? &m.stage : nullptr, st.kv_fp4);
@@ -90,7 +92,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                          EPS, ib, s, st.max_cells,
                                                          basalt::kernels::rope_scaling(), m.cs);
-    } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+    } catch (const std::exception& e) {
+        // which state this ran on, so a call that names the wrong one says so: the layer, its QSA ordinal, the
+        // session's layer range and cells, and the state's own cells.
+        err = std::string("prefill indexer: layer ") + std::to_string(v.layer()) + " (state " +
+              std::to_string(qsa_index) + " of session [" + std::to_string(ss.layer_lo) + ", " +
+              std::to_string(ss.layer_hi) + ") cells " + std::to_string(ss.max_cells) + ", states " +
+              std::to_string(ss.qsa_ord0) + " +" + std::to_string(ss.qsa_alloc) + ", state cells " +
+              std::to_string(st.max_cells) + "): " + e.what();
+        return false;
+    }
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
