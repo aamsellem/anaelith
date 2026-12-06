@@ -8,25 +8,33 @@
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
 // MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
 // sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
-// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (a Q8_0 head screens its
-// rows through a 2-bit copy and scores the near-best ones exactly, q80_screen_topk; the selector's softmax over a row's
-// candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (with the pack's int8 head, its
+// 16 best rows per column on tensor cores without the logits, head_topk.hpp; the selector's softmax over a row's
+// candidates does not change with the row's log-sum-exp, so their raw scores stand for their log probabilities), and the
 // selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
 // Projections run on the window gemm as the pack stores them: BF16 as in the checkpoint, or rounded by the converter (q,
 // k, v, o and the MLP's NVFP4 planes, the others Q8_0, read as Q8 planes); drafts only, every draft is verified exactly.
-// The head is the target's own.  One ring set per session (a batch slot
+// The head is the target's own.  With the pack's draft vocabulary (its mtp/draft_vocab: the base tier) the head scores
+// only the listed tokens' rows and kCtxRows context rows, read from the target's head through an id map: the context
+// rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
+// oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
+// changes only where a token outside the scored rows would have been among them.  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
+#include "basalt/kernels/q8_mma.hpp"
+
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -56,10 +64,13 @@ public:
     /// copy for a Q8_0 head of `head_bytes`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes);
-    /// Reads the section's weights to the current device and allocates `sessions` ring sets.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// Reads the section's weights to the current device and allocates `sessions` ring sets; `vocab`: the draft vocabulary
+    /// (int32 ids), empty for none.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
+    void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return w_ != nullptr; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
@@ -85,15 +96,17 @@ public:
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
-    /// Blocks for `count` sessions in one pass (count <= kBatchSlots): session sess[i]'s block from anchor[i] at pos[i]
-    /// takes rows [i * block, +block) of every projection, its own rings in the attention.  The drafts land in pinned
-    /// memory, read by `take_batch` once `s` has run.
+    /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
+    /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
+    /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
+    /// never waits between passes.
     static constexpr int kBatchSlots = 64;
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
-    /// Session i's drafts of the last draft_batch (block - 1 of them, at most max_n); the first call syncs `s`.
+    /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
+    /// first call syncs `s`.
     int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
 
     double ms_draft = 0;
@@ -111,9 +124,14 @@ private:
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
+    // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-              const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
+              const kernels::wgemm::Workspace& ws, cudaStream_t s,
+              kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
+    /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
+    bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
+                    std::string& err);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -139,12 +157,28 @@ private:
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
     void* act_ = nullptr;
+    void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
+    float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
+    bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
+    float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
-    void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
+    void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
+    const int8_t* i8_codes_ = nullptr;
+    const float* i8_scales_ = nullptr;
+    // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
+    bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
+    FileRange vocab_;
+    int32_t* map_ = nullptr;
+    int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
+    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
+    std::mutex ctx_mu_;
+    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
+    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
+    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;

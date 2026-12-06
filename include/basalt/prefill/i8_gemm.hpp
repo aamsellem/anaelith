@@ -33,12 +33,16 @@ struct Segment {
     int64_t ld_dst;
     /// The row scales when they are not right after the codes (a pack's section), or null.
     const float* scales = nullptr;
+    /// Output row r reads weight row row_ids[r] (and its scale) instead of row r, a negative id row 0; at most
+    /// kGemvMaxT tokens. Null: row r.
+    const int32_t* row_ids = nullptr;
 };
 constexpr int kMaxSegments = 5;
 /// dst[t][r] (=, or += with Add) = s_a[t] s_w[r] sum_k W[r][k] A[t][k], for t < tokens, for up to kMaxSegments weights
 /// sharing the activations `act` (a plane of `tokens` rows of w_cols values, w_cols a multiple of 128), in one launch.
-/// `ws` (ws_bytes, may be null): device scratch for a split-K product of one weight (the splits' int32 sums, then one
-/// pass that adds and scales them), used where the output tiles alone leave SMs idle; the bits are the same either way.
+/// `ws` (ws_bytes, may be null): device scratch for a split-K product (the splits' int32 sums of every segment, then one
+/// pass a segment that adds and scales them), used where the output tiles alone leave SMs idle; the bits are the same
+/// either way. A call's scratch is its own while the call's stream runs it.
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
                     void* ws = nullptr, size_t ws_bytes = 0);
 /// gemm_segmented for at most kGemvMaxT tokens, a warp per weight row (gemm_segmented takes it there itself).

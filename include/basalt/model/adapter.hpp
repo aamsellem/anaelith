@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -33,6 +34,7 @@ namespace basalt::core {
 struct ConversationKv;
 struct Json;
 class LoadPlan;
+class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
@@ -187,8 +189,9 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
-    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
-    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
+    /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
+    /// most batch_rows() rows each.
     virtual int round_rows(int slots) const {
         (void) slots;
         return batch_rows();
@@ -197,6 +200,9 @@ public:
     /// row each when `rows` holds them): the planner trims draft rows down to it, so a round never captures. `rows` itself:
     /// every row count is captured ahead, or captures on first use.
     virtual int window_rows_class(int rows) const { return rows; }
+    /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
+    /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
+    virtual bool timed_windows() const { return true; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
     /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
     /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
@@ -272,8 +278,9 @@ public:
     virtual int max_verify_window() const { return max_window(); }
     /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
-    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.
-    virtual bool window_parts(core::WindowParts& parts) const { (void) parts; return false; }
+    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.  The
+    /// default reports the shared window clock (core/window_clock.hpp), so every model reports its window's parts.
+    virtual bool window_parts(core::WindowParts& parts) const { core::window_clock::fill(parts); return true; }
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
@@ -285,8 +292,10 @@ public:
     /// drafts `chance[0..n)` (one plus the drafts it keeps); the draft policy then only weighs a lookup proposal against
     /// them. 0: the policy picks the length from the drafts' stated chances.
     virtual int own_window(const float* chance, int n) const { (void) chance; (void) n; return 0; }
-    /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
-    /// drafter's: any window's rows are verified the same way, so only speed changes.
+    /// Whether the engine may fill a window with host-supplied drafts (prompt-lookup via CommonOptions::suffix_draft,
+    /// or grammar-forced continuations via Guard::refine_drafts) in place of or after the drafter's: any window's rows
+    /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
+    /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
@@ -381,6 +390,10 @@ public:
     /// grow would send back; 0 when none. While it is above 0, idle conversations leave VRAM before the session backs
     /// them (kv_back): cached KV gives way to experts.
     virtual uint64_t kv_room_wanted(int64_t positions) { (void) positions; return 0; }
+    /// The device bytes a prompt read of `tokens` tokens wants beyond what the cards have free for buffers of its own; 0
+    /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
+    /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
+    virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
@@ -525,8 +538,12 @@ public:
     /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.
     virtual std::vector<PreTokenizer> pretokenizers() const { return {pretokenizer()}; }
     virtual program::grammar::ToolForm tool_form() const = 0;
+    /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
+    virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }
     /// Where the model's reply holds its thinking, for the grammar guard (the default: a <think> block).
     virtual program::grammar::ReplyForm reply_form() const { return {}; }
+    /// Pack-aware reply form; defaults to reply_form().
+    virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
     /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.

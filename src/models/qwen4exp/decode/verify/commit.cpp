@@ -137,7 +137,7 @@ bool Verifier::capture_commit(std::string& err) {
                 q.tail_snap = tail_snap_ + (size_t) (qsa_index + qa.n_layers - 1) * TS;
                 q.gamma = (const float*) wikn->data;
                 q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
-                q.max_cells = (int) st.max_cells;
+                q.max_cells = (int) st.max_cells; q.pooled_stride = (int) st.idx_pooled_stride;
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
@@ -197,6 +197,9 @@ void Verifier::stage_commit(int n_keep) {
 bool Verifier::commit_defer(int n_keep, std::string& err) {
     if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
+    // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
+    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    go_recorded_ = true;
     return true;
 }
 
@@ -222,6 +225,8 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    const bool go_recorded = go_recorded_ && (parts & 1);
+    if (parts & 1) go_recorded_ = false;
     if (early_ && (parts & 1)) {   // the device side went out behind the window (commit_early)
         early_ = false;
         if (n_keep != 1) { err = "verify: a one-row window keeps its row"; return false; }
@@ -247,7 +252,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         }
         stage_commit(n_keep);
         // after the window that produced the rows, on the commit's own stream
-        cudaEventRecord(ev_commit_go_, cs_);
+        if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);

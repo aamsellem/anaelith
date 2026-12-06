@@ -48,7 +48,7 @@ int weights(Context& context) {
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
     const bool planned =
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
-        basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
+        basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err) &&
         (o.mtp.empty() || o.spec < 2 ||
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
@@ -68,7 +68,10 @@ int weights(Context& context) {
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
                             dense_i8.bytes(0, i8_hi, true) +
                             basalt::core::Verifier::hc8_plan_bytes(
-                                [&](const std::string& n) { return index_names.count(n) > 0; }, g);
+                                [&](const std::string& n) {
+                                    return basalt::core::hc_fp8_loaded() ? n.rfind("blk.", 0) != 0 || std::atoll(n.c_str() + 4) < i8_hi
+                                                           : index_names.count(n) > 0;
+                                }, g);
         model_bytes = cuda0_fixed_bytes + expert_total_bytes;
     } else {
         basalt::log::warn("basalt generate", "the model's size not computed: %s", err.c_str());
@@ -99,6 +102,9 @@ int weights(Context& context) {
     if (!wt.load(pack_files, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads)) {
         return fatal_start_error(err);
     }
+    // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
+    if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
+        return fatal_start_error(err);
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);

@@ -492,10 +492,32 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(slots_text(8, 262144, True), "slots 8 \u00d7 up to 262144 ctx")
 
     def test_parallel_is_not_a_setting(self):
-        """Not a server option: an engine word, which the engine refuses."""
-        (_, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "parallel": 2}]})])
-        with self.assertRaisesRegex(ValueError, "--parallel is not an engine flag"):
-            check_engine_flags(file_words, {"--max-running", "--max-context"}, "config")
+        """anaelith: --parallel is only the command line's old word (the shim below); a model entry's "parallel" is
+        refused at the config, never handed to the engine."""
+        with self.assertRaisesRegex(ValueError, r"models\[0\]\.parallel"):
+            model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "parallel": 2}]})])
+
+    def test_parallel_on_the_command_line_is_max_running(self):
+        """anaelith: the app wrappers' --parallel N > 1 runs as --max-running N; the engine never sees --parallel."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            a, _, file_words, cli_words = parse(["--parallel", "2"])
+        self.assertEqual(a.max_running, 2)
+        self.assertEqual(cli_words[cli_words.index("--max-running") + 1], "2")
+        self.assertNotIn("--parallel", file_words + cli_words)
+
+    def test_parallel_one_is_the_default_stream(self):
+        """anaelith: --parallel 1 is accepted and dropped (one stream is the pool's default)."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            a, _, file_words, cli_words = parse(["--parallel", "1", "--max-context", "65536"])
+        self.assertFalse(a.max_running)
+        self.assertNotIn("--parallel", file_words + cli_words)
+        self.assertNotIn("--max-running", file_words + cli_words)
+
+    def test_parallel_leaves_an_explicit_max_running(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            a, _, _, cli_words = parse(["--parallel", "2", "--max-running", "4"])
+        self.assertEqual(a.max_running, 4)
+        self.assertEqual(cli_words[cli_words.index("--max-running") + 1], "4")
 
     def test_engine_line_shows_the_context_as_given(self):
         ap = build_parser()

@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -2106,7 +2107,14 @@ void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
 #endif
 void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
 #ifdef HC_FUSED_DISPATCH
-    if (a.n_embd == 2048) return hc_fused_read_a3b(a, stream);   // the 2048-wide shape's own build of this read
+    if (a.n_embd == 2048) {   // the 2048-wide shape: the pack's hc_fp8 rows read as NInfer's FP8 mix chain, else the 8-bit copies' read built at that width
+        if (!hc_fp8_mix_has(a.w_down)) return hc_fused_read_a3b(a, stream);
+        if (!hc_fp8_mix_read(a, stream)) {
+            basalt::log::error("basalt", "hc_fused_read: the FP8 read refused its arguments");
+            std::exit(1);
+        }
+        return;
+    }
 #endif
 #ifdef HC_FUSED_VARIANT
     if (a.w_router != nullptr) {

@@ -31,30 +31,39 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     if (!r) err = v.name(suffix) + " is missing";
     return r;
 }
-bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
-             std::string& err, prefill::i8::Epilogue epi) {
+bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
+                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi) {
     Gemm::I8Out o[5];
     int n = 0;
     int64_t K = 0;
-    for (const I8Proj& p : outs) {
-        if (p.w->i8 == nullptr) {
-            err = "prefill: " + v.name(p.suffix) + " has no int8 copy (the pack's dense_i8 section)";
+    for (const DenseOut& p : outs) {
+        if (native ? p.w->native_data == nullptr : p.w->i8 == nullptr) {
+            err = "prefill: " + v.name(p.suffix) +
+                  (native ? " has no GGUF blocks (the pack has no dense_i8 section)" : " has no int8 copy (the pack's dense_i8 section)");
             return false;
         }
         if (n == 5 || (K != 0 && p.w->ne0 != K)) {
-            err = "prefill: " + v.name(p.suffix) + " does not fit one int8 product with the others";
+            err = "prefill: " + v.name(p.suffix) + " does not fit one product with the others";
             return false;
         }
         K = p.w->ne0;
         o[n++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
     }
-    gm.i8_multi(X, 1, T, K, o, n, epi);
-    return true;
-}
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy) {
-    if (w->i8 == nullptr) { err = "prefill: " + name + " has no int8 copy (the pack's dense_i8 section)"; return false; }
-    gm.i8(X, 1, w->i8, w->i8_scales, Y, T, w->ne1, w->ne0, ldy);
+    if (!native) {
+        gm.i8_multi(X, 1, T, K, o, n, epi);
+        return true;
+    }
+    // native GGUF blocks (Q6_K, Q8_0): each weight dequantized to FP16 once, against the FP16 rows
+    if (X == nullptr) {
+        err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
+        return false;
+    }
+    for (const DenseOut& p : outs) {
+        if (epi == prefill::i8::Epilogue::StoreBF16)
+            gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+        else
+            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+    }
     return true;
 }
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,

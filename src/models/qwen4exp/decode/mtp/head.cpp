@@ -12,12 +12,13 @@ namespace {
 // a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy where its
 // kernels cover the head's width
-bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
+constexpr int kI8Head = -1;   // NativeHead::type() of an int8 head (head_i8)
+bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head; }
 // (a Q8_0 head only at the width its 2-bit copy and its mapped-row kernels are built for, 2560; at others its rows are
 // copied, read back from the bit planes when the head is in them)
 bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_supported((int) n_in, 1); }
 bool draft_rows_mapped(int head_type, int64_t n_in) {
-    return head_type == 14 || (head_type == GGML_Q8_0 && q80_planed(n_in));
+    return head_type == 14 || head_type == kI8Head || (head_type == GGML_Q8_0 && q80_planed(n_in));
 }
 // (the 2-bit copy only at the widths its kernels are built for; at others the subset's rows are scored as they are)
 bool draft_proxy(int head_type, int64_t n_in) {

@@ -432,6 +432,21 @@ The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A
 (src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
+The Qwen4 decode windows' dense projections and verify head (src/models/qwen4exp/kernels/dense_w8a8.cu) run on that same
+GEMM, following ninfer's row-scaled A8 projection and FP8 head (fp8_a8_tma_mma.cuh, rowwise_routes.cuh): per-token activation
+scales, per-row weight scales, the scales applied once to the accumulator. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
+The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/kernels/fp8_tma/fp8_gemm.cuh,
+src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/fp8_tma/common.cuh) are ported from ninfer's
+src/ops/linear/kernels/fp8/ (fp8_schedule.cuh, fp8_a8_mma_common.cuh, fp8_a8_tma_mma.cuh, fp8_a8_mma.cuh, fp8_a8.cu)
+and src/common/ (memory.cuh, mma.cuh, pipeline.cuh, reduce.cuh, math.cuh, convert.cuh, core/pdl.cuh). The Qwen4
+2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu) is ported from ninfer's FP8 gated-residual mix
+(src/ops/gated_residual/mix/fp8/rtx5090/: fused_prefill.cuh, small.cuh, small_mix.cuh, tma_up.cuh, folded_up.cuh,
+shapes/fused_h2048.cu; mix/fp8/kernel/output.cuh), and the converter's hc_fp8 rounding (fp8_row_quantize in
+tools/convert/checkpoint.py) from tools/convert/quantization/fp8_row.py (commit 85ccbb83). Licensed under the Apache
+License, Version 2.0, reproduced above.
+
 The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/basalt/core/draft_cum.hpp) ports ninfer's
 speculative controller (src/models/common/speculative/controller.cpp, commit 85ccbb83): the survival estimate by
 draft depth under a Beta(2.4, 1) prior with its decays, the log-odds blend of that survival with a draft's own
@@ -450,6 +465,13 @@ The TMA expert kernels in src/prefill/moe_fp4.cu (namespace tma) adapt ninfer's 
 kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.cu): the producer warp and mbarrier
 full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
 product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 DFlash 2 drafter's head candidates (src/kernels/cuda/head_topk.cu) port ninfer's fused linear top-k
+(src/ops/linear/topk/fp8/kernel/mma.cuh, merge.cu): 64-row producer blocks scoring tiles of columns on BF16 tensor cores
+and keeping each column's best 16 as score/id keys, merged in rounds of 32, here over the int8 head rows. Its Q8
+projections (src/kernels/cuda/q8_mma.cu) port ninfer's Q8G32 x BF16 GEMM (src/ops/linear/kernels/q8/q8_a16_mma.cuh,
+q8_schedule.cuh) with its RTX 5090 tile tables, and the converter rounds the drafter as ninfer's Qwen4 recipe does
+(tools/convert/official_recipes.py). Licensed under the Apache License, Version 2.0, reproduced above.
 
 The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
 src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier

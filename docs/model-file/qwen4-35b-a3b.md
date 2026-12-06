@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B pack
 
 `Qwen4-35B-A3B-NVFP4.basalt` is built from Qwen's official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)) and
-RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)). Four
+RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)). Five
 steps, each reading what the one before wrote:
 
 ```sh
@@ -15,12 +15,15 @@ python3 tools/convert/qwen4_expert_stats.py --model Qwen4-35B-A3B --data DATA_DI
 python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --out BASE.basalt \
     --expert-stats stats.npz --expert-device cuda --ple-q iq4_nl
 
-# 3. the DFlash 2 drafter joins the pack; no other section moves
-python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into BASE.basalt --undo-dir UNDO
+# 3. the dense projections as int8 rows, the only copy of them
+python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --dense-i8 only --splice BASE.basalt --out I8.basalt
 
-# 4. the dense projections as int8 rows, the only copy of them (BASE is the pack from step 3)
-python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --dense-i8 only --splice BASE.basalt \
-    --out Qwen4-35B-A3B-NVFP4.basalt
+# 4. the output head's int8 rows, the hyper-connections' FP8 rows and the DFlash 2 drafter; every other section is copied
+python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --splice I8.basalt --head-i8 --hc-fp8 \
+    --drafter Qwen4-35B-A3B-Dflash2 --out HEAD.basalt
+
+# 5. every tensor in one form: the copies the int8 and FP8 sections replace leave the other sections
+python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B-A3B-NVFP4.basalt
 ```
 
 Without `--expert-stats` the experts are rounded without calibration data (per 16 values the UE4M3 scale of least squared error);
@@ -31,17 +34,23 @@ rule in `meta.checkpoint.experts.repack`.
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The
   codes come from error-feedback (GPTQ) rounding of the BF16 weights against the statistics file.
-- `dense_i8`: every dense projection of the layers (attention, GDN, QSA, shared expert), the indexer's q and k, the
-  hyper-connections' down and up matrices and the MTP layer's projections as int8 codes `[out][in]`, then one FP32 scale per row
-  (amax / 127). It is the only copy of the layers' attention, GDN and shared-expert projections; the prompt and decode paths read it.
-- `gguf`: everything else in llama.cpp-style names: the n-gram table as IQ4_NL, the token embedding and output head as Q8_0,
-  the router, indexer and GDN alpha/beta as BF16, norms and convolutions as F32.
-- `hc8`: the hyper-connections' int8 copy with one fp16 scale per 32 inputs.
-- `dense`, `dense.index`: the small tensors the decode path reads from one pool (hyper-connection matrices, routers, convolutions and norms).
+- `dense_i8`: every dense projection of the layers (attention, GDN, QSA, shared expert), the indexer's q and k as int8
+  codes `[out][in]`, then one FP32 scale per row (amax / 127). It is the only copy of the layers' attention, GDN and shared-expert
+  projections; the prompt and decode paths read it.
+- `gguf`: the n-gram table as IQ4_NL and the token embedding as Q8_0, in llama.cpp-style names.
+- `hc_fp8`: the hyper-connections' down and up matrices (and the draft layer's) as E4M3 codes with one BF16 scale per row,
+  rounded once from BF16, their only copy; the prompt and decode paths read it.
+- `head_i8`: the output head as int8 rows with one FP32 scale per row (amax / 127), rounded once from the BF16 `lm_head`, its
+  only copy.
+- `dense`, `dense.index`: the small tensors the decode path reads from one pool (routers, convolutions and norms), their only copy.
 - `mtp/dense`, `mtp/experts`, `mtp/draft_vocab`: the model's MTP layer (Q8_0 and BF16 dense, Q2_0 experts) and its draft vocabulary.
-- `dflash2`: RadixArk's drafter, its projections as NVFP4 planes, the fc and convolution projections Q8_0, the candidate selector's
-  codebooks BF16.
+- `dflash2`: RadixArk's drafter, its fc, attention and MLP projections Q8_0, the convolutions' kernel projections and the
+  candidate selector BF16.
 - `vision/mmproj`, `vision/text_vocab`, `tokenizer/*`, `meta`: the vision tower, the tokenizer and chat protocol, the checkpoint's
   geometry and the Apache License 2.0.
+
+A pack without `hc_fp8`, `head_i8` or `dense_i8` runs too: the engine reads each tensor in the form the pack holds (hyper-connections
+from `hc8` int8 copies, the head from the GGUF `output.weight`, the dense projections from the GGUF Q6_K or Q8_0 tensors), chosen
+once at load and never by window size.
 
 How each stage rounds and what it costs in quality: [precision](../precision/qwen4-35b-a3b.md).
