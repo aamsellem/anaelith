@@ -511,6 +511,19 @@ private:
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
+    // a loaded control vector, per request (the request's cvec key, else --cvec-default): each slot's flag, and the
+    // window rows' switches (cvec_set_rows) filled from them before each window
+    std::vector<uint8_t> slot_cvec_;
+    int cvec_rows_solo_ = -1;   ///< the flag every row switch holds after a solo window's fill (-1: a batch window's rows)
+    bool slot_cvec(int b) const {
+        return (size_t) b < slot_cvec_.size() ? slot_cvec_[(size_t) b] != 0 : o.cvec_default;
+    }
+    void set_slot_cvec(int b, bool on) {
+        if ((size_t) b >= slot_cvec_.size()) slot_cvec_.resize((size_t) b + 1, o.cvec_default ? 1 : 0);
+        slot_cvec_[(size_t) b] = on ? 1 : 0;
+    }
+    void cvec_rows_solo(int b);
+    void cvec_rows_segs(const int* slots, const int* lens, int n);
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};

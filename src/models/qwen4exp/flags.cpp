@@ -110,6 +110,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         else if (m == "add") o.cvec_mode = 1;
         else { basalt::log::error("basalt", "--cvec-mode: add or project, got '%s'", m.c_str()); { code = 2; return true; } }
     }
+    else if (a == "--cvec-default") {
+        const std::string v = args.next("--cvec-default");
+        if (v == "on") o.cvec_default = true;
+        else if (v == "off") o.cvec_default = false;
+        else { basalt::log::error("basalt", "--cvec-default: on or off, got '%s'", v.c_str()); { code = 2; return true; } }
+    }
     else if (a == "--cvec-dir") {
         const std::string d = args.next("--cvec-dir");
         if (d == "per-layer") o.cvec_single = -1;

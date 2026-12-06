@@ -246,10 +246,10 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs, CvecSwitch::rows);
         }
-    } else if (cvec().covers(l)) {
-        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
+    } else if (cvec().covers(l)) {   // each window row as its request asked (cvec_set_rows)
+        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs, CvecSwitch::rows);
     }
     return true;
 }

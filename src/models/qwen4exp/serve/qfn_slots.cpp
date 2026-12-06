@@ -298,6 +298,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
+    basalt::kernels::cvec_set_prompt(slot_cvec(b));   // the read's rows as its request asked
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
     if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;

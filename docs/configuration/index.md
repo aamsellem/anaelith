@@ -201,3 +201,9 @@ or a peer's prompt stage keeps it on every card: each stage applies the vector t
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `cvec-default` | engine | `on`, `off` | `on` | anaelith. What a request that leaves `experimental_speed_projection` out gets. |
+
+anaelith: the switch is per request on the shared engine too (Qwen3.8-Flash-Next and Qwen4-35B-A3B, which run on the same
+engine): each slot's windows and prompt reads follow their own request, so two requests in one batch window can differ.
+In `project` mode a file may also hold `direction2.<layer>`, a second direction (orthogonal to the first) the layer
+removes with it: a plane, as a rank-2 refusal ablation writes it.

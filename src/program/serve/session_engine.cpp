@@ -1166,6 +1166,13 @@ private:
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
+    // a loaded control vector: the request's cvec key, else the model's --cvec-default; its slot's windows follow it
+    bool cvec_wanted() const override {
+        basalt::model::ModelSession& s0 = rt_.slot_session(0);
+        if (!s0.has_cvec()) return true;
+        return req_cvec < 0 ? s0.cvec_default() : req_cvec != 0;
+    }
+    void set_cvec() override { (void) rt_.slot_session(slot_b < 0 ? 0 : slot_b).set_cvec(want_cvec); }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
         if (!rt_.lookup_on()) return;

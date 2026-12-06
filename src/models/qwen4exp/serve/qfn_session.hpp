@@ -40,6 +40,9 @@ public:
     basalt::model::Result set_logit_bias(const float* bias) override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
+    bool has_cvec() const override { return basalt::kernels::cvec().loaded(); }
+    bool cvec_default() const override { return e_.o.cvec_default; }
+    basalt::model::Result set_cvec(bool on) override { e_.set_slot_cvec(b_, on); return {}; }
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;

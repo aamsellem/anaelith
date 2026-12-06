@@ -102,6 +102,28 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
 // commit lands first; each row's pick goes to win_out.
+// The window rows' control-vector switches: every row of a segment as its slot's request asked.  On the verifier's
+// stream ahead of the window, so the copy lands after the last window's reads and before this one's.
+void QfnEngine::cvec_rows_segs(const int* slots, const int* lens, int n) {
+    if (!basalt::kernels::cvec().loaded()) return;
+    int rows[basalt::kernels::kVerifyMaxT];
+    int R = 0;
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < lens[i] && R < basalt::kernels::kVerifyMaxT; ++j) rows[R++] = slot_cvec(slots[i]) ? 1 : 0;
+    basalt::kernels::cvec_set_rows(rows, R, ver.stream());
+    cvec_rows_solo_ = -1;
+}
+
+void QfnEngine::cvec_rows_solo(int b) {
+    if (!basalt::kernels::cvec().loaded()) return;
+    const int on = slot_cvec(b) ? 1 : 0;
+    if (cvec_rows_solo_ == on) return;   // every row already holds it
+    int rows[basalt::kernels::kVerifyMaxT];
+    std::fill(rows, rows + basalt::kernels::kVerifyMaxT, on);
+    basalt::kernels::cvec_set_rows(rows, basalt::kernels::kVerifyMaxT, ver.stream());
+    cvec_rows_solo_ = on;
+}
+
 bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     solo_leave(e);
@@ -151,6 +173,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         }
     }
     ver.set_batch_history(pen_h > 0 ? d_hist : nullptr, pen_h);
+    cvec_rows_segs(slots, lens, n);
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;

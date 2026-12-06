@@ -122,6 +122,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
+    cvec_rows_solo(b);
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
