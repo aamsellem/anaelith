@@ -616,9 +616,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--max-running", type=running_count, metavar="N",
                     help="the most requests that run at once, "
-                         f"1..{RUNNING_MAX} (default: the model's most); the rest queue and are admitted as the pool has "
-                         "room, beside one conversation of the whole --max-context that the pool always holds. With "
-                         "--no-kv-pool: the slots, each with the whole context's cache. A model of one slot refuses it")
+                         f"1..{RUNNING_MAX} (default 1); the rest queue and are admitted as the pool has room, beside one "
+                         "conversation of the whole --max-context that the pool always holds. The batch windows are sized "
+                         "for N at start, so more costs more memory. With --no-kv-pool: the slots, each with the whole "
+                         "context's cache. A model of one slot refuses it")
     # anaelith: --parallel left Basalt (0.6.2); older launch lines still carry it. N > 1 becomes --max-running N, 1 is the
     # pool's own single-stream case and is dropped
     ap.add_argument("--parallel", dest="legacy_parallel", type=running_count, help=argparse.SUPPRESS)
