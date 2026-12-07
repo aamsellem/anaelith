@@ -516,7 +516,8 @@ def make_handler(target: Service | Router):
                     name = qs.get("model", [None])[0]
                     fmt = qs.get("format", [None])[0]
                     from serve.prometheus import CONTENT_TYPE as PROM_CT, render_prometheus, wants_prometheus
-                    if wants_prometheus(self.headers.get("Accept"), fmt):
+                    if wants_prometheus(self.headers.get("Accept"), fmt, self.headers.get("User-Agent"),
+                                        getattr(shared, "metrics_default", "json")):
                         if name is not None:
                             svcs = [router.service_for(name)]
                             if svcs[0] is None:

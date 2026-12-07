@@ -76,12 +76,19 @@ class PromStats:
         }
 
 
-def wants_prometheus(accept: str | None, query_format: str | None) -> bool:
-    """True when the request asks for Prometheus text format via ?format=prometheus or Accept header."""
-    if (query_format or "").lower() in ("prometheus", "prom", "openmetrics"):
+def wants_prometheus(accept: str | None, query_format: str | None, user_agent: str | None = None,
+                     default: str = "json") -> bool:
+    """True when the request asks for Prometheus text format via ?format=prometheus or Accept header.  A request that
+    names no type (no Accept, or */*) gets it too when the server's --metrics-default is prometheus, or when it comes
+    from Go's stock HTTP client (User-Agent Go-http-client/...): Prometheus-style scrapers such as Olares Model Console
+    send no Accept and parse the body as the text format; ?format=json keeps JSON for them."""
+    fmt = (query_format or "").lower()
+    if fmt in ("prometheus", "prom", "openmetrics"):
         return True
-    if not accept:
+    if fmt == "json":
         return False
+    if not accept or accept.strip() == "*/*":
+        return default == "prometheus" or (user_agent or "").startswith("Go-http-client")
     best_prom, best_json = -1.0, -1.0
     for part in accept.split(","):
         items = [p.strip() for p in part.split(";") if p.strip()]
@@ -336,6 +343,18 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                     b.add("basalt_gpu_temperature_celsius", "gauge", "GPU temperature in Celsius.", gl, float(g["temp"]))
                 if g.get("power") is not None:
                     b.add("basalt_gpu_power_watts", "gauge", "GPU power draw in Watts.", gl, float(g["power"]))
+            # the generic gpu_* gauges a proxy reads (Olares Model Console: gpu_present, gpu_mem_used_bytes,
+            # gpu_mem_total_bytes, gpu_util_ratio, its first sample each, so the first card first)
+            gpus = hw.get("gpus") or []
+            b.add("gpu_present", "gauge", "1 when the engine runs on a GPU, 0 on the CPU only.", [], 1 if gpus else 0)
+            for i, g in enumerate(gpus):
+                gl = [("gpu", str(i))]
+                if g.get("mem_used") is not None:
+                    b.add("gpu_mem_used_bytes", "gauge", "GPU memory used in bytes.", gl, int(g["mem_used"]))
+                if g.get("mem_total") is not None:
+                    b.add("gpu_mem_total_bytes", "gauge", "GPU memory total in bytes.", gl, int(g["mem_total"]))
+                if g.get("util") is not None:
+                    b.add("gpu_util_ratio", "gauge", "GPU utilization ratio (0 to 1).", gl, float(g["util"]) / 100.0)
             if hw.get("ram_used") is not None:
                 b.add("basalt_ram_used_bytes", "gauge", "Host RAM used in bytes.", [], int(hw["ram_used"]))
             if hw.get("ram_total") is not None:

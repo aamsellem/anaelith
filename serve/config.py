@@ -686,6 +686,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="let web pages from this origin use /v1/* (repeatable)")
     ap.add_argument("--session-headers", default="", metavar="NAMES",
                     help="comma-separated HTTP header names prepended to the session-id lookup order")
+    ap.add_argument("--metrics-default", choices=("json", "prometheus"), default="json",
+                    help="what GET /metrics returns to a client that names no type (no Accept, or */*): JSON (the "
+                         "default; Go's stock HTTP client, a Prometheus-style scraper, gets the text format anyway) or "
+                         "the Prometheus text format")
     ap.add_argument("--max-payload-mib", type=int, default=256, metavar="MIB",
                     help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
     ap.add_argument("--debug", action="store_true",

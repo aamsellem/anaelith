@@ -27,6 +27,7 @@ class Shared:
         self.image_sources = ImageSources()
         self.cors_origins: list[str] = []
         self.session_headers: tuple[str, ...] = ()
+        self.metrics_default = "json"           # --metrics-default: what GET /metrics without a type returns
         self.max_payload = 256 << 20
         self.trusted_origins: list[str] = []
         self.allowed_hosts: list[str] = []

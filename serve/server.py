@@ -581,6 +581,7 @@ def main() -> int:
     try:
         shared.cors_origins = origins_of(a.cors_origin, "--cors-origin", wildcard=True)
         shared.session_headers = tuple(h.strip().lower() for h in (a.session_headers or "").split(",") if h.strip())
+        shared.metrics_default = a.metrics_default
         shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))

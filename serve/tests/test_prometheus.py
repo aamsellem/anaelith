@@ -79,6 +79,44 @@ class ContentNegotiation(unittest.TestCase):
         self.assertFalse(wants_prometheus("application/json, text/plain;q=0.5", None))
 
 
+class GoScraper(unittest.TestCase):
+    """A Prometheus-style scraper on Go's stock client (Olares Model Console) sends no Accept: it gets the text format."""
+
+    def test_go_client_without_accept_gets_prometheus(self):
+        self.assertTrue(wants_prometheus(None, None, "Go-http-client/1.1"))
+        self.assertTrue(wants_prometheus("*/*", None, "Go-http-client/2.0"))
+        self.assertFalse(wants_prometheus("application/json", None, "Go-http-client/1.1"))   # it asked for JSON
+        self.assertFalse(wants_prometheus(None, "json", "Go-http-client/1.1"))
+        # every other client without a type keeps JSON, unless the server's default says otherwise
+        self.assertFalse(wants_prometheus(None, None, None))
+        self.assertFalse(wants_prometheus(None, None, "Mozilla/5.0"))
+        self.assertFalse(wants_prometheus(None, None, "python-urllib/3.12"))
+        self.assertTrue(wants_prometheus(None, None, "curl/8.5", "prometheus"))
+        self.assertFalse(wants_prometheus("application/json", None, "curl/8.5", "prometheus"))
+
+    def test_generic_gpu_gauges(self):
+        m = {"engine": {"model": "M"}, "hardware": {"gpus": [{"name": "RTX", "mem_used": 22 << 30, "mem_total": 24 << 30,
+                                                              "util": 87}]}}
+        fams = assert_valid_prometheus(self, render_prometheus([(m, PromStats().snapshot())]))
+        self.assertEqual(fams["gpu_present"], ["gpu_present 1"])
+        self.assertEqual(fams["gpu_mem_used_bytes"], [f'gpu_mem_used_bytes{{gpu="0"}} {22 << 30}'])
+        self.assertEqual(fams["gpu_mem_total_bytes"], [f'gpu_mem_total_bytes{{gpu="0"}} {24 << 30}'])
+        self.assertEqual(fams["gpu_util_ratio"], ['gpu_util_ratio{gpu="0"} 0.87'])
+        cpu = render_prometheus([({"engine": {"model": "M"}, "hardware": {"gpus": []}}, PromStats().snapshot())])
+        self.assertIn("\ngpu_present 0\n", cpu)
+        self.assertNotIn("gpu_mem_used_bytes", cpu)
+
+    def test_the_text_parses_with_prometheus_client(self):
+        try:
+            from prometheus_client.parser import text_string_to_metric_families
+        except ImportError:
+            self.skipTest("prometheus_client is not installed")
+        m = {"engine": {"model": "M"}, "hardware": {"gpus": [{"name": "RTX", "mem_used": 1, "mem_total": 2, "util": 50}]}}
+        names = {f.name: f.type for f in text_string_to_metric_families(render_prometheus([(m, PromStats().snapshot())]))}
+        for g in ("gpu_present", "gpu_mem_used_bytes", "gpu_mem_total_bytes", "gpu_util_ratio"):
+            self.assertEqual(names.get(g), "gauge", g)
+
+
 class UnitPrometheus(unittest.TestCase):
     def test_histogram_monotonic_and_inf(self):
         h = Histogram((0.1, 0.5, 1.0))
@@ -186,6 +224,27 @@ class SingleModelMetrics(unittest.TestCase):
         self.assertIn("application/json", ct)
         data = json.loads(raw)
         self.assertEqual(data["engine"]["model"], "TestModel")
+
+    def test_go_client_gets_prometheus_with_gpu_gauges(self):
+        """Olares Model Console's GET: Go's stock client, no Accept, the body parsed as the text format."""
+        status, ct, text = self.request("GET", "/metrics", headers={"User-Agent": "Go-http-client/1.1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(ct, CONTENT_TYPE)
+        fams = assert_valid_prometheus(self, text)
+        self.assertIn("gpu_present", fams)
+        self.assertIn("basalt_requests_running", fams)
+        # JSON stays the default for the stats page and scripts
+        status, ct, raw = self.request("GET", "/metrics", headers={"User-Agent": "Mozilla/5.0"})
+        self.assertIn("application/json", ct)
+        self.assertEqual(json.loads(raw)["engine"]["model"], "TestModel")
+
+    def test_metrics_default_prometheus(self):
+        self.svc.metrics_default = "prometheus"   # --metrics-default prometheus (the shared settings of one model)
+        status, ct, text = self.request("GET", "/metrics")
+        self.assertEqual(ct, CONTENT_TYPE)
+        assert_valid_prometheus(self, text)
+        status, ct, raw = self.request("GET", "/metrics", headers={"Accept": "application/json"})
+        self.assertIn("application/json", ct)
 
     def test_prometheus_via_accept_and_query(self):
         # Run one completion so counters & histograms are populated
