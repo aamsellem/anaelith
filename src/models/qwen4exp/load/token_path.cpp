@@ -240,7 +240,9 @@ int token_path(Context& context) {
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int st = multi_gpu ? stage_of(l) : 0;
-                const int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                // (a two-node master: the layers from the cut are the worker's, no card here holds their experts)
+                const int32_t slot = st > 0 ? ((size_t) st <= stages.size() ? stages[(size_t) st - 1]->cache.slot_of(l, e) : basalt::core::kNotResident)
+                                            : xcache.slot_of(l, e);
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != basalt::core::kNotResident) ++resident;
             }
