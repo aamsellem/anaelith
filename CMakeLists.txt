@@ -704,6 +704,11 @@ endif()
 include(src/models/deepseek41/vision/vision.cmake)
 endif()
 
+# what the link between two nodes costs, measured with the engine's own transport (two-node runs)
+add_executable(basalt-link src/program/link_main.cpp)
+target_link_libraries(basalt-link PRIVATE platform)
+basalt_ship_to_bin(basalt-link)
+
 add_executable(basalt-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(basalt-gguf PRIVATE artifact models)
 basalt_embed_manifest(basalt-gguf)
@@ -2062,6 +2067,12 @@ target_link_libraries(path_utf8_test PRIVATE platform)
 basalt_embed_manifest(path_utf8_test)
 basalt_cpu_test(NAME path_utf8_test COMMAND path_utf8_test)
 set_tests_properties(path_utf8_test PROPERTIES TIMEOUT 60)
+
+# platform::NodeLink, the framed stream between the two machines of a two-node run, on the loopback interface (CPU only).
+add_executable(node_link_test tests/platform/node_link_test.cpp)
+target_link_libraries(node_link_test PRIVATE platform Threads::Threads)
+basalt_cpu_test(NAME node_link_test COMMAND node_link_test)
+set_tests_properties(node_link_test PROPERTIES TIMEOUT 120)
 
 # platform::MappedFile, file_size and pread_all on a scratch file (CPU only).
 add_executable(mapped_file_test tests/platform/mapped_file_test.cpp)
