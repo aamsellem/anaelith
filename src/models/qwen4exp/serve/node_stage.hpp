@@ -57,7 +57,7 @@ public:
     /// The worker's session back to an empty sequence.
     bool zero(std::string& err);
     /// The link's part of the windows so far, for a stats line: round trips, the time spent in them, bytes each way.
-    struct Stats { uint64_t windows = 0; double ms = 0; uint64_t bytes_up = 0, bytes_down = 0; };
+    struct Stats { uint64_t windows = 0; double ms = 0, worker_ms = 0; uint64_t bytes_up = 0, bytes_down = 0; };
     Stats stats() const;
 
     // core::StageRemote

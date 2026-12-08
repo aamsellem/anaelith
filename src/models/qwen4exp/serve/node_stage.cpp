@@ -52,6 +52,7 @@ struct WireRun {
 };
 struct WireRunReply {
     int32_t T, has_top;
+    float worker_ms, pad;   // the worker's own time in the window: the rest of a round trip is the link's and the copies'
 };
 struct WireCommit {
     int32_t n_keep, parts;
@@ -102,6 +103,11 @@ std::string node_hello(const char* role, const NodeShape& s) {
 
 NodeMaster::~NodeMaster() {
     if (link_) {
+        const Stats s = stats();
+        if (s.windows > 0)
+            basalt::log::info("basalt node", "link: %llu windows, %.2f ms a round trip of which %.2f ms the worker's window; %.1f MiB up, %.1f MiB down",
+                              (unsigned long long) s.windows, s.ms / (double) s.windows, s.worker_ms / (double) s.windows,
+                              (double) s.bytes_up / 1048576.0, (double) s.bytes_down / 1048576.0);
         std::string e;
         (void) link_->send(kBye, nullptr, 0, e);
     }
@@ -227,6 +233,7 @@ bool NodeMaster::run(int T, const int32_t* tokens, int64_t pos0, int32_t* out, s
     }
     ++stats_.windows;
     stats_.ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    stats_.worker_ms += r.worker_ms;
     return true;
 }
 
@@ -367,6 +374,7 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
                 basalt::log::error("basalt node", "worker: %s", lerr.c_str());
                 return 1;
             }
+            const Clock::time_point w0 = Clock::now();
             bool ok = sticky.empty();
             if (!ok) err = sticky;
             if (ok && hist_n && basalt::core::device_copy(w.d_hist, hist.data(), hist_n * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -390,7 +398,7 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
                 break;
             }
             const int32_t* top = w.ver->top_ids();
-            const WireRunReply r{h.T, top != nullptr ? 1 : 0};
+            const WireRunReply r{h.T, top != nullptr ? 1 : 0, std::chrono::duration<float, std::milli>(Clock::now() - w0).count(), 0.0f};
             const LinkPart parts[4] = {{&r, sizeof r},
                                        {out.data(), (size_t) h.T * sizeof(int32_t)},
                                        {top, top != nullptr ? (size_t) h.T * Verifier::kTopIds * sizeof(int32_t) : 0},

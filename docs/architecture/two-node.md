@@ -1,46 +1,55 @@
 # Two nodes
 
 A model split over two machines, for engine contributors. This is anaelith's own work (it is not in upstream Basalt) and it is being
-built in steps: the first step, the link, is in the tree; the rest of this page is the plan the later steps follow. The single-machine
+built in steps: the link and a first split over it are in the tree; the rest of this page says what they do and what follows. The single-machine
 side it grows from is [several GPUs](multi-gpu.md).
 
 ## What it is for
 
 Two Olares Ones joined by a cable hold 48 GB of VRAM and 192 GB of RAM. A layer split over the two lets a model run whose weights do
 not fit one machine, with each machine holding the experts of its own layers in VRAM and RAM instead of reading them from disk. The
-first target is DeepSeek-V4.1-Flash, which already runs `gpu-mode split` on two cards of one machine.
+first model is Qwen3.8-Flash-Next, which already runs `gpu-mode split` on two cards of one machine and whose 87.6 GB pack does not
+fit one One's RAM; DeepSeek-V4.1-Flash is to follow.
 
 A plain split has one flaw: a window runs on the first machine, then on the second, so each card waits half the time. The plan ends
 with both cards working at once (step 4).
 
 ## The roles
 
-`gpu-mode split` on DeepSeek-V4.1-Flash already divides a decode window into two stages that touch one card each
-(`decode_batch_stage0`, `decode_batch_stage1`): stage 0 runs the embeddings and layers `0..cut-1` and leaves the window's rows in
-page-locked host memory (`hand_off_out`); stage 1 takes them (`hand_off_in`), runs layers `cut..` and the head, and the take and the
-draw are served from that card. With two machines each stage is a process:
+Flash-Next's split gives each stage its own verifier (`core::Verifier`, `set_stage`), chained with `set_next`: the first stage's
+`run` and `commit` continue into the next, and the head's calls are forwarded to the last. With two machines each stage is a
+process, and the first stage's verifier takes a `core::StageRemote` (`set_remote`) where a chain in one process takes `set_next`.
 
-- **The master** runs stage 1 and everything that reads the logits: the head, sampling, grammar, logit bias, logprobs, the drafter,
-  the server and its API. A request never leaves it.
-- **The worker** runs stage 0: the embeddings, the n-gram table and the first layers. It serves one thing: given a window's tokens
-  and positions, the rows after its last layer. It keeps the KV caches and expert tier of its own layers.
+- **The master** (`--node-role master --node-peer HOST:PORT --node-cut L`) runs the first stage and everything that drives a
+  request: the embeddings, layers `0..L-1`, the MTP drafter and the server with its API. It loads as a split's main card does.
+- **The worker** (`--node-role worker --node-listen ADDR:PORT --node-cut L`) runs layers `L..`, the head and the sampling. It is the
+  same engine with its one card as a later stage's, and serves its verifier to one master at a time in place of the server.
 
-The master is the node with the head because sampling is a conversation with the logits (a row drawn again under a grammar, a
-logprob read back), which a link would stretch into several round trips a window.
+Both say the pack, the cut and the shape in their hellos and refuse a run whose halves differ.
 
-What crosses, once a window:
+A window is one round trip (`serve/node_stage.hpp`):
 
 | Direction | What | Size |
 | --- | --- | --- |
-| master to worker | the window's tokens and positions, the count of rows the last window kept | a few hundred bytes |
-| worker to master | the rows after layer `cut-1` and their coefficients (`h_handoff_`, `h_coef_`) | rows x 4 x `n_embd` floats, and 24 floats a row |
-| worker to master | the drafter's feature rows tapped in the worker's layers | rows x the taps' floats |
+| master to worker | the window's tokens, its sampling and penalty rows | a few hundred bytes |
+| master to worker | the hand-off the first stage wrote: per row the residual, the last layer's pending write and its inject | rows x 12804 floats (51 KB a row) |
+| worker to master | the head's picks and a sampled window's kept lists | a few hundred bytes |
+| worker to master | each row's residual after the last layer, which the drafter reads | rows x 10240 floats (41 KB a row) |
 
-A prompt chunk crosses the same way with thousands of rows, which is where the link's bandwidth counts; a decode window is small and
-pays for the round trip's wait instead.
+A commit is a message with no answer: the worker runs every message in order, and a commit that fails there is the error of the next
+answer. The head's other calls (a logit bias, a row drawn again under a grammar, log probabilities, a row's logits) are a round
+trip each.
 
-Every call that changes a session's state is mirrored: a reset, the rows a window kept (`decode_kept`), a checkpoint saved or
-restored, the history, a sleep. The worker applies each to its own layers, so the two halves of a session always agree on a position.
+## What runs today
+
+The first milestone: on one RTX 5090 Laptop, a master and a worker on the same card (cut 24, every expert on the CPU pool) give
+the single engine's greedy tokens over the three bench prompts, 300 tokens each. Its limits, each forced or refused at start:
+
+- one conversation at a time (no slots);
+- every prompt part is read through the verify windows (`--short-read` is raised): the prompt path has no link yet;
+- no parking, checkpoint or cells: a session's two halves are not saved together yet, so a conversation that returns is read again;
+- no control vector, no fast adaptive rounds, no elastic K/V;
+- the drafter is the MTP, as in any split.
 
 ## The link
 
@@ -67,17 +76,14 @@ minimum, the median and the 99th percentile. Give both ends the same `--spin-us`
 ## The steps
 
 1. **The link** (done): `NodeLink`, its loopback test (`node_link_test`, CPU) and `basalt-link`.
-2. **A split over the link, one process a stage.** The worker loads layers `0..cut-1` only and the master the rest; the staging
-   copies of `hand_off_out` and `hand_off_in` become a frame. The check is that the tokens match `gpu-mode split` in one process.
-   The engine can already run both parts of a split on one card (`--diag-gpu-same`, `--diag-gpu-cut`), so the check runs on one
-   machine, the two processes talking over the loopback interface.
-3. **One RAM expert pool a node.** Today the two cards of a split share one CPU expert pool; each node gets its own, holding its
-   layers' experts, sized to that machine's RAM.
-4. **Both cards at once.** With several conversations the server already overlaps the stages of different microbatches
-   (`SplitPipeJob` in `src/program/serve/batch_round.cpp`), and that carries over. With one conversation the drafter's block is cut
-   into two windows: the worker runs stage 0 of the second while the master verifies the first, on the guess that the first is kept
-   whole. A guess that fails costs the worker's rows for that window, which were never committed. What this is worth depends on how
-   often a window is kept whole, to be measured on one machine before it is built.
+2. **A split over the link, one process a stage** (first milestone done, above). Next: the prompt path over the link (a chunk's
+   rows, 4 x `n_embd` floats a token, from `Prefill`'s hand-off), a session's two halves saved and restored together, slots.
+3. **One RAM expert pool a node.** Each node is a whole engine, so it has its own pool and its own share of the profile; what is
+   left is to size each node's RAM copy to its own layers' experts.
+4. **Both cards at once.** The windows of two chains of verifiers can overlap (`Verifier::run_pair`: the first stage runs the next
+   window on a guess while the second verifies this one, and a failed guess restores the first stage's state). The functions exist
+   and nothing calls them yet. What the overlap is worth depends on how often a window is kept whole, to be measured on one machine
+   before the link carries it.
 
 ## What is not planned
 
