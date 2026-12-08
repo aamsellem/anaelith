@@ -93,12 +93,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
-    for (int b = 0; next_ != nullptr && b < 2; ++b)
+    for (int b = 0; (next_ != nullptr || tail_elsewhere_) && b < 2; ++b)
         if (!m.hand[b] && core::host_alloc((void**) &m.hand[b], (size_t) chunk * D * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "prefill: the layer split's hand-off buffers";
             return false;
         }
-    if (next_ != nullptr) m.hand_rows = std::max(m.hand_rows, chunk);
+    if (next_ != nullptr || tail_elsewhere_) m.hand_rows = std::max(m.hand_rows, chunk);
     if (m.tok_dev == nullptr) {
         if (const cudaError_t e = cudaMalloc((void**) &m.tok_dev, (size_t) chunk * sizeof(int32_t)); e != cudaSuccess) {
             err = std::string("prefill: the token id buffer (") + cudaGetErrorString(e) + ")";

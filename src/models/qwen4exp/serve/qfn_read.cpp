@@ -499,10 +499,6 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 
 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
-    if (rt_.o.node_on()) {
-        e = "a two-node run reads its prompts through the verify windows: this part cannot go that way (a picture's rows?)";
-        return false;
-    }
     progress_ = progress;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
@@ -530,6 +526,22 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         basalt::core::progress_beat();
         return true;
     };
+    if (rt_.o.node_master()) {   // a two-node run: each chunk's later layers are the worker's, whose rows come back for the drafter
+        NodeMaster& node = rt_.node_;
+        node.prompt_rows = on_chunk;
+        rt_.sp.tail_send = [&node](const int64_t* tokens, int64_t T, int64_t p0, const float* rows, bool single, std::string& ce) {
+            return node.prompt_send(tokens, T, p0, rows, single, ce);
+        };
+        rt_.sp.tail_wait = [&node](std::string& ce) { return node.prompt_wait(ce); };
+        const bool ok = node.prompt_begin(a0, b0 - a0, e) && lend(b0 - a0, e) && read_part(a0, b0, e);
+        std::string we;
+        const bool settled = node.prompt_wait(we);   // (a read that failed: its last chunk's answer is still read off the link)
+        rt_.sp.tail_send = nullptr;
+        rt_.sp.tail_wait = nullptr;
+        node.prompt_rows = nullptr;
+        if (ok && !settled) e = we;
+        return ok && settled;
+    }
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);

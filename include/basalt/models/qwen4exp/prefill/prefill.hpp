@@ -208,8 +208,16 @@ public:
     /// between runs (a successor set after `init` needs `reserve_hand_off` first).
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
     /// This stage is not the last and the stages after it run in another process (a two-node run): `init` accepts the
-    /// range without a `next`. No chunk is read this way yet: the caller reads its prompts through the verify windows.
+    /// range without a `next`, and each chunk's rows go to `tail_send` where a chain in one process starts `next`'s run.
     void set_tail_elsewhere(bool on) { tail_elsewhere_ = on; }
+    /// A chunk for the other process: its tokens and its rows (FP32, T x 4 x n_embd floats, page-locked). It returns once
+    /// they have left; `tail_wait` returns when the chunk sent before has been read there (true at once when none is out).
+    /// The stage waits for the chunk before, then sends the next: the other process reads one while this one reads ahead.
+    std::function<bool(const int64_t* tokens, int64_t T, int64_t pos0, const float* rows, bool single_chunk, std::string& err)> tail_send;
+    std::function<bool(std::string& err)> tail_wait;
+    /// A later stage fed from another process: one chunk whose rows the caller holds (as `tail_send` gave them), read
+    /// through this stage's layers. The last stage reports it through `on_chunk`.
+    bool run_handed(const int64_t* tokens, int64_t T, int64_t pos0, const float* rows, bool single_chunk, std::string& err);
     /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor

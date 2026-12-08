@@ -36,6 +36,10 @@ enum : uint16_t {
     kLogitsReply,    // n_vocab floats
     kZero,           //                                                                  -> kAck
     kBye,            //                                                                  (no answer)
+    kPromptBegin,    // WirePrompt (pos0, the part's tokens)                             -> kAck
+    kPromptChunk,    // WirePrompt, tokens[T] (int64), rows[T * hc * n_embd]             -> kPromptRows, read later
+    kPromptRows,     // WirePrompt, rows[T * hc * n_embd]
+    kPromptEnd,      //                                                                  -> kAck
 };
 
 // kernels::SamplerParams without its device pointers. Drawn drafts are not carried (their lists are device rows).
@@ -53,6 +57,10 @@ struct WireRun {
 struct WireRunReply {
     int32_t T, has_top;
     float worker_ms, pad;   // the worker's own time in the window: the rest of a round trip is the link's and the copies'
+};
+struct WirePrompt {
+    int64_t T, pos0;
+    int32_t single_chunk, pad;
 };
 struct WireCommit {
     int32_t n_keep, parts;
@@ -91,6 +99,18 @@ size_t row_floats(const NodeShape& s) { return (size_t) (s.hc * s.n_embd); }
 
 using Clock = std::chrono::steady_clock;
 
+// The rest of a frame that will not be used, read off the link so the next header is where it is expected.
+bool drain(NodeLink& link, uint64_t bytes, std::string& err) {
+    char sink[65536];
+    while (bytes > 0) {
+        const size_t n = (size_t) std::min<uint64_t>(bytes, sizeof sink);
+        if (!link.recv_body(sink, n, err)) return false;
+        bytes -= n;
+    }
+    return true;
+}
+
+
 }  // namespace
 
 std::string node_hello(const char* role, const NodeShape& s) {
@@ -113,6 +133,8 @@ NodeMaster::~NodeMaster() {
     }
     if (rows_host_ != nullptr) cudaFreeHost(rows_host_);
     if (rows_dev_ != nullptr) cudaFree(rows_dev_);
+    if (prows_host_ != nullptr) cudaFreeHost(prows_host_);
+    if (prows_dev_ != nullptr) cudaFree(prows_dev_);
 }
 
 bool NodeMaster::open(std::unique_ptr<NodeLink> link, const NodeShape& shape, const float* hand_host, std::string& err) {
@@ -305,20 +327,89 @@ bool NodeMaster::zero(std::string& err) {
     return ack(kZero, nullptr, 0, err);
 }
 
+bool NodeMaster::prompt_begin(int64_t pos0, int64_t n_tokens, std::string& err) {
+    const WirePrompt q{n_tokens, pos0, 0, 0};
+    const LinkPart p{&q, sizeof q};
+    if (!ack(kPromptBegin, &p, 1, err)) return false;
+    prompt_open_ = true;
+    return true;
+}
+
+bool NodeMaster::prompt_send(const int64_t* tokens, int64_t T, int64_t pos0, const float* rows, bool single_chunk, std::string& err) {
+    if (!link_ || chunk_out_) {
+        err = !link_ ? "node master: the link is closed" : "node master: a prompt chunk is still out";
+        return false;
+    }
+    const WirePrompt q{T, pos0, single_chunk ? 1 : 0, 0};
+    const LinkPart parts[3] = {{&q, sizeof q}, {tokens, (size_t) T * sizeof(int64_t)}, {rows, (size_t) T * row_floats(shape_) * sizeof(float)}};
+    if (!link_->send_parts(kPromptChunk, parts, 3, err)) {
+        err = "node link: " + err;
+        return false;
+    }
+    chunk_out_ = true;
+    chunk_T_ = T;
+    chunk_p0_ = pos0;
+    return true;
+}
+
+bool NodeMaster::prompt_wait(std::string& err) {
+    if (!chunk_out_) return true;
+    chunk_out_ = false;
+    if (!link_) {
+        err = "node master: the link is closed";
+        return false;
+    }
+    LinkFrame f;
+    if (!link_->recv_head(f, err)) {
+        err = "node link: " + err;
+        return false;
+    }
+    if (f.type == kError) {
+        std::string why((size_t) f.bytes, '\0');
+        if (f.bytes != 0 && !link_->recv_body(why.data(), why.size(), err)) return false;
+        err = "worker: " + why;
+        return false;
+    }
+    WirePrompt r{};
+    const size_t bytes = (size_t) chunk_T_ * row_floats(shape_) * sizeof(float);
+    if (f.type != kPromptRows || f.bytes != sizeof r + bytes || !link_->recv_body(&r, sizeof r, err) || r.T != chunk_T_ || r.pos0 != chunk_p0_) {
+        err = "node link: a prompt chunk's answer that is not the one due";
+        link_.reset();
+        return false;
+    }
+    if (chunk_T_ > prows_cap_) {   // the rows' landing, sized to the largest chunk so far
+        if (prows_host_ != nullptr) cudaFreeHost(prows_host_);
+        if (prows_dev_ != nullptr) cudaFree(prows_dev_);
+        prows_host_ = prows_dev_ = nullptr;
+        prows_cap_ = 0;
+        if (cudaHostAlloc((void**) &prows_host_, bytes, cudaHostAllocDefault) != cudaSuccess || cudaMalloc((void**) &prows_dev_, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (!drain(*link_, bytes, err)) link_.reset();
+            err = "node master: no memory for a prompt chunk's rows (" + std::to_string(bytes >> 20) + " MiB page-locked and as much on the card)";
+            return false;
+        }
+        prows_cap_ = chunk_T_;
+    }
+    if (!link_->recv_body(prows_host_, bytes, err)) {
+        err = "node link: " + err;
+        return false;
+    }
+    if (basalt::core::device_copy(prows_dev_, prows_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "node master: a prompt chunk's rows could not be staged";
+        return false;
+    }
+    return !prompt_rows || prompt_rows(prows_dev_, chunk_T_, chunk_p0_, err);
+}
+
+bool NodeMaster::prompt_end(std::string& err) {
+    if (!prompt_open_) return true;
+    prompt_open_ = false;
+    return prompt_wait(err) && ack(kPromptEnd, nullptr, 0, err);
+}
+
 // ---- the worker's end
 
 namespace {
-
-// The rest of a frame the worker will not use, read off the link so the next header is where it is expected.
-bool drain(NodeLink& link, uint64_t bytes, std::string& err) {
-    char sink[65536];
-    while (bytes > 0) {
-        const size_t n = (size_t) std::min<uint64_t>(bytes, sizeof sink);
-        if (!link.recv_body(sink, n, err)) return false;
-        bytes -= n;
-    }
-    return true;
-}
 
 bool reply_error(NodeLink& link, const std::string& why, std::string& err) { return link.send(kError, why.data(), why.size(), err); }
 
@@ -333,10 +424,20 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
         basalt::log::error("basalt node", "no page-locked memory for the windows' rows (%zu MiB)", rows_cap >> 20);
         return 1;
     }
+    float* chunk_in = nullptr;
+    float* chunk_out = nullptr;
+    int64_t chunk_cap = 0;
+    std::vector<int64_t> ptokens;
     struct Free {
-        float* p;
-        ~Free() { cudaFreeHost(p); }
-    } free_rows{rows_host};
+        float*& a;
+        float*& b;
+        float*& c;
+        ~Free() {
+            cudaFreeHost(a);
+            if (b != nullptr) cudaFreeHost(b);
+            if (c != nullptr) cudaFreeHost(c);
+        }
+    } free_rows{rows_host, chunk_in, chunk_out};
     std::vector<int32_t> tokens((size_t) w.shape.max_t), out((size_t) w.shape.max_t), hist, picks;
     std::vector<float> floats;
     std::string sticky;   // a commit that failed: it had no answer of its own, so the next answer carries it
@@ -385,8 +486,7 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
                 w.ver->set_sampling(from_wire(h.s));
                 w.ver->set_history(hist_n ? w.d_hist : nullptr, hist_n ? h.hist_len : 0);
                 w.ver->set_solo_rope_offset(h.rope_off);
-                if (w.begin) w.begin();
-                ok = w.ver->run(h.T, tokens.data(), h.pos0, w.pool, w.pool_user, out.data(), err) && (!w.end || w.end(err));
+                ok = (!w.begin || w.begin(err)) && w.ver->run(h.T, tokens.data(), h.pos0, w.pool, w.pool_user, out.data(), err) && (!w.end || w.end(err));
             }
             const size_t rows_bytes = (size_t) h.T * rf * sizeof(float);
             if (ok && basalt::core::device_copy(rows_host, w.ver->final_R_all(), rows_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -484,6 +584,63 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
             floats.assign(nv, 0.0f);
             sent = w.ver->copy_logits(row, floats.data()) ? link.send(kLogitsReply, floats.data(), nv * sizeof(float), lerr)
                                                           : reply_error(link, "the row's logits could not be read", lerr);
+            break;
+        }
+        case kPromptBegin: {
+            WirePrompt q{};
+            if (f.bytes != sizeof q || !link.recv_body(&q, sizeof q, lerr)) {
+                basalt::log::error("basalt node", "worker: a prompt start of another size");
+                return 1;
+            }
+            const bool ok = sticky.empty() ? (w.prompt_begin && w.prompt_begin(q.pos0, q.T, err)) : (err = sticky, false);
+            sent = ok ? link.send(kAck, nullptr, 0, lerr) : reply_error(link, err.empty() ? "the prompt path could not start" : err, lerr);
+            break;
+        }
+        case kPromptChunk: {
+            WirePrompt q{};
+            if (f.bytes < sizeof q || !link.recv_body(&q, sizeof q, lerr)) {
+                basalt::log::error("basalt node", "worker: a short prompt chunk");
+                return 1;
+            }
+            const size_t bytes = q.T > 0 ? (size_t) q.T * rf * sizeof(float) : 0;
+            if (q.T < 1 || f.bytes != sizeof q + (size_t) q.T * sizeof(int64_t) + bytes) {
+                if (!drain(link, f.bytes - sizeof q, lerr)) return 1;
+                sent = reply_error(link, "a prompt chunk of another size than this worker's", lerr);
+                break;
+            }
+            if (q.T > chunk_cap) {   // the chunk's rows in and out, page-locked, sized to the largest chunk so far
+                if (chunk_in != nullptr) cudaFreeHost(chunk_in);
+                if (chunk_out != nullptr) cudaFreeHost(chunk_out);
+                chunk_in = chunk_out = nullptr;
+                chunk_cap = 0;
+                if (cudaHostAlloc((void**) &chunk_in, bytes, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc((void**) &chunk_out, bytes, cudaHostAllocDefault) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    if (!drain(link, f.bytes - sizeof q, lerr)) return 1;
+                    sent = reply_error(link, "no page-locked memory for a prompt chunk's rows", lerr);
+                    break;
+                }
+                chunk_cap = q.T;
+            }
+            ptokens.resize((size_t) q.T);
+            if (!link.recv_body(ptokens.data(), (size_t) q.T * sizeof(int64_t), lerr) || !link.recv_body(chunk_in, bytes, lerr)) {
+                basalt::log::error("basalt node", "worker: %s", lerr.c_str());
+                return 1;
+            }
+            const bool ok = sticky.empty() ? (w.prompt_chunk && w.prompt_chunk(ptokens.data(), q.T, q.pos0, chunk_in, q.single_chunk != 0, chunk_out, err))
+                                           : (err = sticky, false);
+            if (!ok) {
+                sent = reply_error(link, err.empty() ? "the prompt chunk could not be read" : err, lerr);
+                break;
+            }
+            const LinkPart parts[2] = {{&q, sizeof q}, {chunk_out, bytes}};
+            sent = link.send_parts(kPromptRows, parts, 2, lerr);
+            break;
+        }
+        case kPromptEnd: {
+            if (!drain(link, f.bytes, lerr)) return 1;
+            const bool ok = sticky.empty() ? (w.prompt_end && w.prompt_end(err)) : (err = sticky, false);
+            sent = ok ? link.send(kAck, nullptr, 0, lerr) : reply_error(link, err.empty() ? "the prompt path could not finish" : err, lerr);
             break;
         }
         default:

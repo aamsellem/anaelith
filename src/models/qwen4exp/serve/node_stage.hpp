@@ -56,6 +56,15 @@ public:
     void set_history(const int32_t* host_rows, int rows, int len);
     /// The worker's session back to an empty sequence.
     bool zero(std::string& err);
+    /// A prompt part read through the prompt path (prefill::Prefill's tail_send / tail_wait): `prompt_begin` before its
+    /// first chunk, `prompt_send` a chunk's tokens and rows, `prompt_wait` the worker's read of the chunk sent before,
+    /// whose rows after the last layer are handed to `prompt_rows` on this process's card (the drafter's K/V of the
+    /// chunk). `prompt_end` once the whole prompt is read, when the worker gives its prompt buffers back.
+    bool prompt_begin(int64_t pos0, int64_t n_tokens, std::string& err);
+    bool prompt_send(const int64_t* tokens, int64_t T, int64_t pos0, const float* rows, bool single_chunk, std::string& err);
+    bool prompt_wait(std::string& err);
+    bool prompt_end(std::string& err);
+    std::function<bool(const float* rows, int64_t T, int64_t pos0, std::string& err)> prompt_rows;
     /// The link's part of the windows so far, for a stats line: round trips, the time spent in them, bytes each way.
     struct Stats { uint64_t windows = 0; double ms = 0, worker_ms = 0; uint64_t bytes_up = 0, bytes_down = 0; };
     Stats stats() const;
@@ -92,6 +101,11 @@ private:
     std::vector<int32_t> top_;
     bool top_valid_ = false;
     Stats stats_;
+    bool prompt_open_ = false, chunk_out_ = false;
+    int64_t chunk_T_ = 0, chunk_p0_ = 0;
+    float* prows_host_ = nullptr;   // page-locked, then on the card: a prompt chunk's rows back from the worker
+    float* prows_dev_ = nullptr;
+    int64_t prows_cap_ = 0;
 };
 
 /// What the worker's loop drives: its one stage's verifier and what a window needs beside it.
@@ -104,8 +118,13 @@ struct NodeWorker {
     int64_t hist_slots = 0;
     NodeShape shape;
     std::function<bool(std::string&)> zero;     ///< the session back to an empty sequence
-    std::function<void()> begin;                ///< before a window: what the server clears before one
+    std::function<bool(std::string&)> begin;    ///< before a window: what the server does before one
     std::function<bool(std::string&)> end;      ///< after a window: what the server checks after one (the pool's failure)
+    /// A prompt part: before its first chunk; one chunk through this stage's layers, its rows after the last layer
+    /// written to `out` (T x hc x n_embd floats, page-locked); once the prompt is read.
+    std::function<bool(int64_t pos0, int64_t n_tokens, std::string&)> prompt_begin;
+    std::function<bool(const int64_t* tokens, int64_t T, int64_t pos0, const float* rows, bool single_chunk, float* out, std::string&)> prompt_chunk;
+    std::function<bool(std::string&)> prompt_end;
 };
 /// Serves one master until it says goodbye or the link closes. 0 after a goodbye, 1 with the reason logged.
 int node_worker_serve(basalt::platform::NodeLink& link, NodeWorker& w);

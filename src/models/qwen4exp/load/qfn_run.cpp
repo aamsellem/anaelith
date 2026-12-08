@@ -241,7 +241,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         // parking and checkpoints save one process's half of a session: off until both halves are saved together
         o.conversation_cache_mib = 0;
-        o.short_read = (int64_t) 1 << 40;   // every prompt part goes through the verify windows (see QfnRead::read)
         if (o.node_master()) split_at.assign(1, o.node_cut);
     }
     bool multi_gpu = (split_mode && !split_same) || o.node_master();

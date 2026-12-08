@@ -501,7 +501,8 @@ bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_to
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     QfnRead rd(*this, nullptr, nullptr, 0);
-    const bool ok = rd.finish(hist, e);
+    bool ok = rd.finish(hist, e);
+    if (o.node_master() && !node_.prompt_end(e)) ok = false;   // a two-node run: the worker's prompt buffers go back too
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

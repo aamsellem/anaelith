@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/file.hpp"
 #include "qfn_engine.hpp"
+#include "qfn_read.hpp"
+#include "basalt/core/device_copy.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -108,10 +110,46 @@ int QfnEngine::node_serve() {
     w.hist_slots = (int64_t) kHistSlots;
     w.shape = node_shape;
     w.zero = [this](std::string& e) { return zero_slot(0, e); };
-    w.begin = [this] {
+    // what the server does before a solo window (QfnEngine::solo_window): the round's adaptive swaps, a prompt's loan
+    // coming back, the pool's counters
+    w.begin = [this](std::string& e) {
+        if (!round_begin(1, e) || !finish_loan_return(!ver.loan_cpu_misses(), e)) return false;
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+        return true;
+    };
+    // a prompt part through the prompt path, as QfnEngine::slot_read prepares one and read_finish ends it
+    w.prompt_begin = [this](int64_t, int64_t n_tokens, std::string& e) {
+        solo_leave(e);
+        if (!finish_loan_return(true, e)) return false;
+        apply_pending(true);
+        if (!xq_drain()) {
+            e = "an adaptive refill failed";
+            return false;
+        }
+        make_view(rviews[0], 0);
+        sp.set_session(rviews[0]);
+        QfnRead rd(*this, &rviews[0], nullptr, 0);
+        loan_part_complete_ = false;
+        return rd.lend(n_tokens, e);
+    };
+    w.prompt_chunk = [this](const int64_t* tokens, int64_t T, int64_t p0, const float* rows, bool single, float* out, std::string& e) {
+        const size_t bytes = (size_t) T * (size_t) (g.hc * g.n_embd) * sizeof(float);
+        sp.on_chunk = [out, bytes](const float* R, int64_t, int64_t, std::string& ce) {
+            if (basalt::core::device_copy(out, R, bytes, cudaMemcpyDeviceToHost) == cudaSuccess) return true;
+            ce = "the chunk's rows could not be read back";
+            return false;
+        };
+        const bool ok = sp.run_handed(tokens, T, p0, rows, single, e);
+        sp.on_chunk = nullptr;
+        return ok;
+    };
+    w.prompt_end = [this](std::string& e) {
+        loan_part_complete_ = true;
+        std::vector<uint32_t> hist;
+        int64_t hist_tokens = 0;
+        return read_finish(0, hist, hist_tokens, e);
     };
     w.end = [this](std::string& e) {
         if (!drive.d.failed) return true;
