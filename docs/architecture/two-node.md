@@ -42,14 +42,30 @@ trip each.
 
 ## What runs today
 
-The first milestone: on one RTX 5090 Laptop, a master and a worker on the same card (cut 24, every expert on the CPU pool) give
-the single engine's greedy tokens over the three bench prompts, 300 tokens each. Its limits, each forced or refused at start:
+On one RTX 5090 Laptop, a master and a worker on the same card (Qwen3.8-FN-UD-IQ3_XXS, cut 24, every expert on the CPU pool so
+that no card's tier changes a rounding) give the single engine's output token for token:
+
+- greedy decoding over the three bench prompts, 300 tokens each;
+- prompts read through the prompt path, including a 6025-token prompt in three chunks (read in the single engine's time);
+- a conversation that goes on (its first 97 tokens reused, the rest read);
+- sampled requests (temperature, top_p, top_k 40, 200 and none, min_p, the three penalties, a seed) and their logprobs.
+
+A prompt chunk crosses as a window does, with more rows: the first stage's rows up (4 x `n_embd` FP32 floats a token), the rows
+after the last layer back for the drafter's K/V. The master sends chunk i once the worker has answered chunk i-1, so the worker
+reads one chunk while the master reads the next one's first layers (`Prefill::tail_send`, `tail_wait`, `run_handed`).
+
+Its limits, each forced or refused at start:
 
 - one conversation at a time (no slots);
-- every prompt part is read through the verify windows (`--short-read` is raised): the prompt path has no link yet;
-- no parking, checkpoint or cells: a session's two halves are not saved together yet, so a conversation that returns is read again;
+- no parking, checkpoint or cells: a session's two halves are not saved together yet, so a conversation that returns after
+  another one is read again (its tokens then differ from a restored one's at rounding, as any conversation read again does);
 - no control vector, no fast adaptive rounds, no elastic K/V;
-- the drafter is the MTP, as in any split.
+- the drafter is the MTP, as in any split;
+- every kernel is loaded at start (`ModelAdapter::eager_kernels`): a worker's first wide-sampled window would otherwise load
+  the exact head's module inside the window's begin and wait on itself.
+
+Not run yet: two machines (the speeds above are one card's, shared by both processes, and say nothing of two), a logit bias, a
+grammar's resampled rows, pictures.
 
 ## The link
 
@@ -76,8 +92,8 @@ minimum, the median and the 99th percentile. Give both ends the same `--spin-us`
 ## The steps
 
 1. **The link** (done): `NodeLink`, its loopback test (`node_link_test`, CPU) and `basalt-link`.
-2. **A split over the link, one process a stage** (first milestone done, above). Next: the prompt path over the link (a chunk's
-   rows, 4 x `n_embd` floats a token, from `Prefill`'s hand-off), a session's two halves saved and restored together, slots.
+2. **A split over the link, one process a stage** (done on one card, above: windows and the prompt path). Next: two machines, a
+   session's two halves saved and restored together, slots, BF16 rows on the link (half the bytes, the same bits).
 3. **One RAM expert pool a node.** Each node is a whole engine, so it has its own pool and its own share of the profile; what is
    left is to size each node's RAM copy to its own layers' experts.
 4. **Both cards at once.** The windows of two chains of verifiers can overlap (`Verifier::run_pair`: the first stage runs the next
