@@ -7,6 +7,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -32,6 +33,7 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+class ConversationSegmentPool;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -267,6 +269,9 @@ public:
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
+    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
+    virtual void set_control_vector(bool on) { (void) on; }
     /// A loaded control vector, switched per request (the request's `cvec` key): whether the model has one, what a
     /// request that does not say gets, and this session's next windows and prompt reads with or without it.
     virtual bool has_cvec() const { return false; }
@@ -289,6 +294,8 @@ public:
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
+    /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
+    virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
@@ -350,7 +357,21 @@ public:
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// An untiered park can fund its fresh capture with this many interchangeable full segments.
+    virtual size_t park_cells_bytes(int64_t positions, size_t& full_segments) const {
+        full_segments = 0;
+        return cells_bytes(positions);
+    }
+    virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
+        return save_cells(kv, positions);
+    }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// The positional state below `positions` copied device to device from `from`, another session of this model whose
+    /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
+    virtual bool copies_cells() const { return false; }
+    /// Check source eligibility without changing either session or issuing device work.
+    virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
+    virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole
@@ -529,6 +550,12 @@ public:
         (void) o;
         return true;
     }
+    /// Whether every cuBLAS handle the model makes runs on a workspace of its own: cublasSetWorkspace after the handle's
+    /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
+    /// handle allocates at creation, which such a model never uses.
+    virtual bool blas_own_workspaces() const { return false; }
+    /// Requested CUDA stack bytes per thread; zero leaves the driver default alone.
+    virtual size_t kernel_stack_limit_bytes() const { return 0; }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;

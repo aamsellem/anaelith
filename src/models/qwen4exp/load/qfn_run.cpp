@@ -1,6 +1,7 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
@@ -219,6 +220,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
     const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
+    {   // the unset value is the option's default spare
+        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
+                                                                                         o.vram_reserve_mib, vram_floor_mib());
+        basalt::program::log_vram_reserve("basalt generate", reserve);
+        o.vram_reserve_mib = reserve.mib;
+    }
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
@@ -255,7 +262,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     basalt::kernels::RopeScaling rope_cfg;
-    if (const auto code = cli::validate_generation_options(o, multi_gpu, vram_floor_mib())) return *code;
+    if (const auto code = cli::validate_generation_options(o, multi_gpu)) return *code;
 
     // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI), so on a CPU without those features it
     // does not fail - it executes an illegal instruction at some unpredictable token.  Refusing at second zero is the
@@ -380,6 +387,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             o.pcie_frac = base;
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
+    }
+    // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)
+    if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+        const int swaps = adapt_swaps_for_gbps(main_link_gbps, o.adapt_swaps, 8);
+        if (swaps != o.adapt_swaps)
+            basalt::log::info("basalt generate", "adaptive tier: at most %d swaps a round (%.1f GB/s link)", swaps, main_link_gbps);
+        o.adapt_swaps = swaps;
+    }
+    // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
+    if (!(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+                                                    basalt::prefill::Prefill::kStreamAllMinCap);
+        basalt::prefill::Prefill::set_stream_all_min(sam);
+        if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
+            basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
+                              (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "

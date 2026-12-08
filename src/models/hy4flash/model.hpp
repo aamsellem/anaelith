@@ -7,9 +7,11 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
@@ -91,6 +93,8 @@ public:
     const std::string& path() const { return path_; }
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
+    /// What --vram-reserve-mib comes to here (the default spare follows the card count; a split's cut is known only later).
+    program::VramReserve vram_reserve() const;
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kBatchRows.
     int batch_rows() const { return window_rows(sessions()); }
@@ -149,6 +153,7 @@ private:
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;
     std::string diag_dump_;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)
