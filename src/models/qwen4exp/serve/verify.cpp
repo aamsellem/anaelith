@@ -155,6 +155,7 @@ int QfnEngine::init_verify() {
                       " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
         basalt::log::info("basalt serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
     }
+    if (o.node_on() && node_open() != 0) return 1;   // a two-node run: this process's stage, and the link
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
     ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
@@ -215,7 +216,7 @@ int QfnEngine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    if (o.serve && stages.empty() && !o.node_on() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

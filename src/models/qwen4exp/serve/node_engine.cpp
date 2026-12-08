@@ -1,0 +1,139 @@
+// src/models/qwen4exp/serve/node_engine.cpp - the engine's side of a two-node run (node_stage.hpp,
+// docs/architecture/two-node.md): the hand-off buffer and the link at start, and the worker's serving.
+#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/file.hpp"
+#include "qfn_engine.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+namespace basalt::models::qwen4exp::serve {
+
+namespace {
+// A pack's name for the hello: its file name and size, which two nodes that hold the same pack agree on whatever
+// directory each keeps it in.
+std::string pack_words(const std::string& path) {
+    uint64_t bytes = 0;
+    (void) basalt::platform::file_size(path, bytes);
+    const size_t slash = path.find_last_of("/\\");
+    return (slash == std::string::npos ? path : path.substr(slash + 1)) + ":" + std::to_string(bytes);
+}
+}  // namespace
+
+// Before the verifier's init: its stage and hand-off buffer (one window's rows, page-locked and mapped, which the
+// stage's graph writes or reads through the device alias), and on the master the link to the worker, which the
+// verifier then takes as the chain's later stages.
+int QfnEngine::node_open() {
+    const size_t hb = (size_t) basalt::kernels::kVerifyMaxT * (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
+    float* hh = nullptr;
+    float* hd = nullptr;
+    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &hd, hh, 0) != cudaSuccess) {
+        basalt::log::error("basalt node", "the hand-off allocation failed (%zu MiB page-locked)", hb >> 20);
+        return 1;
+    }
+    std::memset(hh, 0, hb);
+    hand_hosts.push_back(hh);
+    node_hand = hh;
+    node_shape.pack = pack_words(o.model);
+    node_shape.n_layers = g.n_layers;
+    node_shape.cut = o.node_cut;
+    node_shape.hc = g.hc;
+    node_shape.n_embd = g.n_embd;
+    node_shape.n_vocab = n_vocab;
+    node_shape.max_t = basalt::models::qwen4exp::window_rows(o);
+    if (o.node_worker()) {
+        ver.set_stage(o.node_cut, -1, hd, nullptr);
+        ver.set_hand_from_link(true);
+        basalt::log::info("basalt node", "worker: layers %lld-%lld and the head", (long long) o.node_cut, (long long) g.n_layers - 1);
+        return 0;
+    }
+    ver.set_stage(0, o.node_cut, nullptr, hd);
+    std::string host, hello, lerr;
+    int port = 0;
+    (void) basalt::platform::parse_host_port(o.node_peer, host, port);   // checked at start
+    basalt::platform::LinkOptions lo;
+    lo.spin_us = o.node_spin_us;
+    lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk; a dead one closes the link
+    // the worker listens once its own load is done, which may be after this one's: ask until it answers
+    std::unique_ptr<basalt::platform::NodeLink> link;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int tries = 0; !link; ++tries) {
+        link = basalt::platform::NodeLink::connect(host, port, lo, node_hello("master", node_shape), hello, lerr);
+        if (link) break;
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::minutes(30)) {
+            basalt::log::error("basalt node", "no worker at %s after 30 minutes: %s", o.node_peer.c_str(), lerr.c_str());
+            return 1;
+        }
+        if (tries % 15 == 0) basalt::log::info("basalt node", "waiting for the worker at %s (%s)", o.node_peer.c_str(), lerr.c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    const std::string want = node_hello("worker", node_shape);
+    if (hello != want) {
+        basalt::log::error("basalt node", "the worker at %s does not hold this run's other half:\n  it says   %s\n  expected  %s", o.node_peer.c_str(),
+                           hello.c_str(), want.c_str());
+        return 1;
+    }
+    if (!node_.open(std::move(link), node_shape, hh, lerr)) {
+        basalt::log::error("basalt node", "%s", lerr.c_str());
+        return 1;
+    }
+    ver.set_remote(&node_);
+    basalt::log::info("basalt node", "master: layers 0-%lld here, %lld-%lld and the head on %s, one round trip per window", (long long) o.node_cut - 1,
+                      (long long) o.node_cut, (long long) g.n_layers - 1, o.node_peer.c_str());
+    return 0;
+}
+
+// The worker's serving: one master at a time, and the next one after a master that left, so a master can restart
+// without the worker loading its half again.
+int QfnEngine::node_serve() {
+    std::string host, lerr;
+    int port = 0;
+    (void) basalt::platform::parse_host_port(o.node_listen, host, port);   // checked at start
+    std::unique_ptr<basalt::platform::NodeListener> listener = basalt::platform::NodeListener::open(host, port, lerr);
+    if (!listener) {
+        basalt::log::error("basalt node", "worker: %s", lerr.c_str());
+        return 1;
+    }
+    basalt::platform::LinkOptions lo;
+    lo.spin_us = o.node_spin_us;
+    lo.timeout_ms = 0;   // a master may sit idle between requests for as long as it likes
+    NodeWorker w;
+    w.ver = &ver;
+    w.pool = win_pool_fn;
+    w.pool_user = win_pool_user;
+    w.hand_host = node_hand;
+    w.d_hist = d_hist;
+    w.hist_slots = (int64_t) kHistSlots;
+    w.shape = node_shape;
+    w.zero = [this](std::string& e) { return zero_slot(0, e); };
+    w.begin = [this] {
+        drive.d.layers = 0;
+        drive.d.experts = 0;
+        drive.d.failed = false;
+    };
+    w.end = [this](std::string& e) {
+        if (!drive.d.failed) return true;
+        e = drive.d.fail != nullptr && *drive.d.fail != '\0' ? drive.d.fail : "the CPU expert pool failed";
+        return false;
+    };
+    const std::string mine = node_hello("worker", node_shape), want = node_hello("master", node_shape);
+    std::printf("INFO node worker ready on %s:%d\n", host.c_str(), listener->port());
+    std::fflush(stdout);
+    for (;;) {
+        std::string hello;
+        std::unique_ptr<basalt::platform::NodeLink> link = listener->accept(lo, mine, hello, lerr);
+        if (!link) {
+            basalt::log::warn("basalt node", "worker: %s", lerr.c_str());
+            continue;
+        }
+        if (hello != want) {   // the master compares too and says why it stops; this end only declines to serve it
+            basalt::log::warn("basalt node", "worker: %s holds another run's half (%s), not served", link->peer().c_str(), hello.c_str());
+            continue;
+        }
+        (void) node_worker_serve(*link, w);
+    }
+}
+
+}  // namespace basalt::models::qwen4exp::serve

@@ -596,7 +596,7 @@ int QfnEngine::init_tiers() {
     // are resident and their RAM places free.  Step (2) waits for the eviction copies; at step (3) the next
     // window's gate/up launches wait for their own layer's incoming copies (the landed words below), so the loop
     // does not, and where an expert runs depends only on the window count, as with the plain rounds.
-    adapt_fast = !multi_gpu;
+    adapt_fast = !multi_gpu && !o.node_on();
     // Its rounds come every --adapt-every windows, so the counts decay less per round than the plain default
     // (--adapt-decay when given, else 0.85): the routing counts stay large enough for the thresholds and the peer
     // margin.

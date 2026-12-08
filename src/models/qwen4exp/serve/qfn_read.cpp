@@ -499,6 +499,10 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 
 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
+    if (rt_.o.node_on()) {
+        e = "a two-node run reads its prompts through the verify windows: this part cannot go that way (a picture's rows?)";
+        return false;
+    }
     progress_ = progress;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {

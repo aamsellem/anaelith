@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
+#include "node_stage.hpp"
 #include "loan_moves.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -171,6 +172,9 @@ public:
     basalt::program::serve::LookupCounts lookup_counts();
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
     int serve();
+    /// A two-node run's worker: its stage served to a master over the link, in place of `serve`.
+    int node_serve();
+    bool node_worker() const { return o.node_worker(); }
     int init();
     int init_slots();
     int batch_check(basalt::model::Started& started);
@@ -646,6 +650,10 @@ private:
 
     int init_prompt();
     int init_verify();
+    int node_open();
+    NodeMaster node_{};        ///< a two-node run's master: the worker as the chain's later stages
+    float* node_hand{};        ///< the host side of this node's hand-off buffer
+    NodeShape node_shape{};
     int init_tiers();
     int init_memory();
     int capture_windows();

@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/node_link.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
@@ -72,7 +73,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the pack's block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
         // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
-        const bool block = !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool block = !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split && !o.node_on() &&
                            (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
@@ -215,7 +216,35 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             split_same = true;
         }
     }
-    bool multi_gpu = split_mode && !split_same;
+    // A two-node run: this process is one stage of a two-stage split whose other stage is another machine's. The master
+    // is the first stage, so it loads as a split's main card does (its layers only, no head, the drafter's own copy of
+    // the head, commits it waits for); the worker runs the layers from the cut with the head.
+    if (o.node_on()) {
+        std::string h;
+        int p = 0;
+        const char* why = !o.serve ? "it runs with --serve"
+                        : split_mode || o.gpus.cards.size() > 1 ? "each node runs one card (no --gpu-mode)"
+                        : o.node_cut < 1 ? "--node-cut L says the worker's first layer, the same on both nodes"
+                        : o.batch > 1 ? "it takes one conversation at a time (--max-running 1)"
+                        : !o.cvec_files.empty() ? "it carries no control vector yet"
+                        : o.node_master() && !basalt::platform::parse_host_port(o.node_peer, h, p) ? "the master needs --node-peer HOST:PORT, the worker's address"
+                        : o.node_worker() && !basalt::platform::parse_host_port(o.node_listen, h, p) ? "the worker needs --node-listen ADDR:PORT"
+                        : nullptr;
+        if (why != nullptr) {
+            basalt::log::error("basalt generate", "--node-role %s: %s", o.node_role.c_str(), why);
+            return 2;
+        }
+        if (o.node_worker() && (!o.mtp.empty() || !o.dflash2.empty())) {
+            basalt::log::info("basalt generate", "node worker: the drafter runs on the master, none is loaded here");
+            o.mtp.clear();
+            o.dflash2.clear();
+        }
+        // parking and checkpoints save one process's half of a session: off until both halves are saved together
+        o.conversation_cache_mib = 0;
+        o.short_read = (int64_t) 1 << 40;   // every prompt part goes through the verify windows (see QfnRead::read)
+        if (o.node_master()) split_at.assign(1, o.node_cut);
+    }
+    bool multi_gpu = (split_mode && !split_same) || o.node_master();
     // two stages with the drafter and one conversation at a time pipeline their windows: a second chain of verifiers over
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
     const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
@@ -227,7 +256,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.vram_reserve_mib = reserve.mib;
     }
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
-    if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
+    if (const auto code = cli::resolve_model_options(o, multi_gpu || o.node_on())) return *code;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
@@ -262,7 +291,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     basalt::kernels::RopeScaling rope_cfg;
-    if (const auto code = cli::validate_generation_options(o, multi_gpu)) return *code;
+    if (const auto code = cli::validate_generation_options(o, multi_gpu || o.node_on())) return *code;
 
     // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI), so on a CPU without those features it
     // does not fail - it executes an illegal instruction at some unpredictable token.  Refusing at second zero is the

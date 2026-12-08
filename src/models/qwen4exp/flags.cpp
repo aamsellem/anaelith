@@ -78,6 +78,14 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
+    else if (a == "--node-role") {
+        o.node_role = args.next("--node-role");
+        if (o.node_role != "master" && o.node_role != "worker") { basalt::log::error("basalt", "--node-role: master or worker"); { code = 2; return true; } }
+    }
+    else if (a == "--node-peer") o.node_peer = args.next("--node-peer");
+    else if (a == "--node-listen") o.node_listen = args.next("--node-listen");
+    else if (a == "--node-cut") o.node_cut = std::atoll(args.next("--node-cut"));
+    else if (a == "--node-spin-us") o.node_spin_us = std::max(0, std::atoi(args.next("--node-spin-us")));
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");

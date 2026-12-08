@@ -43,7 +43,15 @@ int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fail
             return err.find("do not fit") != std::string::npos ? 2 : 1;
         }
     }
-    if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
+    // a two-node run: this node's layers; its prompts are read through the verify windows until the prompt path has a link
+    if (o.node_master()) {
+        sp.set_stage(0, split_at[0], nullptr);
+        sp.set_tail_elsewhere(true);
+    } else if (o.node_worker()) {
+        sp.set_stage(o.node_cut, -1, nullptr);
+    } else if (multi_gpu) {
+        sp.set_stage(0, split_at[0], &stages[0]->sp);
+    }
     if (!multi_gpu && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -82,7 +90,7 @@ int QfnEngine::init_prompt() {
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
     // chunk is the largest one every participant can lend (a smaller chunk only reads slower)
     if (pf_borrow && d_res != nullptr) {
-        pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
+        pf_parts.push_back({&xcache, &ss, &sp, -1, o.node_worker() ? o.node_cut : 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
         for (auto& st : stages)
             pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
         // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the

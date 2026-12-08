@@ -104,6 +104,8 @@ struct NodeWorker {
     int64_t hist_slots = 0;
     NodeShape shape;
     std::function<bool(std::string&)> zero;     ///< the session back to an empty sequence
+    std::function<void()> begin;                ///< before a window: what the server clears before one
+    std::function<bool(std::string&)> end;      ///< after a window: what the server checks after one (the pool's failure)
 };
 /// Serves one master until it says goodbye or the link closes. 0 after a goodbye, 1 with the reason logged.
 int node_worker_serve(basalt::platform::NodeLink& link, NodeWorker& w);

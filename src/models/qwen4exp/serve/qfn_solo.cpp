@@ -138,6 +138,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
+    if (o.node_master()) node_.set_history(hn > 0 ? hist_stage.data() : nullptr, hn > 0 ? r.n_tokens : 0, hn);   // the head is the worker's
     if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
         static const std::vector<float> none;
         const std::vector<float>& v = (size_t) b < slot_bias_.size() ? slot_bias_[(size_t) b] : none;

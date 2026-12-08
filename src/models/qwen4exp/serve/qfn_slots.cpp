@@ -55,6 +55,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             return false;
         }
     }
+    if (o.node_master() && !node_.zero(e)) return false;   // a two-node run: the worker's half of the sequence too
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {

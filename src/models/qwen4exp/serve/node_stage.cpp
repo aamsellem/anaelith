@@ -377,7 +377,8 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
                 w.ver->set_sampling(from_wire(h.s));
                 w.ver->set_history(hist_n ? w.d_hist : nullptr, hist_n ? h.hist_len : 0);
                 w.ver->set_solo_rope_offset(h.rope_off);
-                ok = w.ver->run(h.T, tokens.data(), h.pos0, w.pool, w.pool_user, out.data(), err);
+                if (w.begin) w.begin();
+                ok = w.ver->run(h.T, tokens.data(), h.pos0, w.pool, w.pool_user, out.data(), err) && (!w.end || w.end(err));
             }
             const size_t rows_bytes = (size_t) h.T * rf * sizeof(float);
             if (ok && basalt::core::device_copy(rows_host, w.ver->final_R_all(), rows_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {

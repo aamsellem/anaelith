@@ -243,6 +243,7 @@ int QfnEngine::init() {
 int run(Context& context) {
     QfnEngine engine(context);
     if (const int code = engine.init()) return code;
+    if (engine.node_worker()) return engine.node_serve();
     return engine.serve();
 }
 

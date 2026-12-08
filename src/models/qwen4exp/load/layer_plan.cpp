@@ -51,7 +51,7 @@ int layer_plan(Context& context) {
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
-    if (multi_gpu || *context.split_same) {
+    if ((multi_gpu && !o.node_on()) || *context.split_same) {
         // the cut by the shares (or --diag-gpu-cut) over what each card holds before its experts: the shared driver over
         // LayerSplit (model::SplitHooks), which gives split_at and the stages' devices
         const size_t ns = o.gpus.cards.size();
@@ -81,6 +81,10 @@ int layer_plan(Context& context) {
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere), the cut being
     // known before any weight is placed.  The VRAM a full copy would take goes back to the expert cache.
     const std::set<std::string> skip_base = skip;
+    if (o.node_on() && o.node_cut >= g.n_layers) {
+        err = "--node-cut " + std::to_string(o.node_cut) + ": the model has " + std::to_string(g.n_layers) + " layers";
+        return fatal_start_error(err);
+    }
     const bool stage_trim = multi_gpu;
     auto add_foreign = [&](int64_t lb, int64_t le, std::set<std::string>& out) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
@@ -89,6 +93,12 @@ int layer_plan(Context& context) {
             if (l < lb || l >= le) out.insert(n);
         });
     };
+    if (o.node_worker()) {   // a two-node run's later stage: this card is the one that runs the layers from the cut
+        add_foreign(o.node_cut, g.n_layers, skip);
+        basalt::core::NativeDense::set_layer_range((int) o.node_cut, (int) g.n_layers);
+        basalt::log::info("basalt generate", "node worker: CUDA0 loads the dense weights of layers %lld-%lld only", (long long) o.node_cut,
+                          (long long) g.n_layers - 1);
+    }
     if (stage_trim) {
         add_foreign(0, split_at[0], skip);
         basalt::core::NativeDense::set_layer_range(0, (int) split_at[0]);
@@ -99,7 +109,7 @@ int layer_plan(Context& context) {
     // out and they are staged, copied and dropped right after the load.  A split keeps their bf16 form on every card, and
     // so does its reference with both stages on CUDA0 (--diag-gpu-same), so that the two read a prompt alike.
     std::set<std::string> hc8_names;
-    if (basalt::kernels::hc8_only() && !basalt::core::hc_fp8_loaded() && !multi_gpu && !*context.split_same) {
+    if (basalt::kernels::hc8_only() && !basalt::core::hc_fp8_loaded() && !multi_gpu && !*context.split_same && !o.node_on()) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
             const bool blk = n.rfind("blk.", 0) == 0 &&
                              (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||

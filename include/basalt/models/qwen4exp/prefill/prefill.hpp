@@ -207,6 +207,9 @@ public:
     /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
     /// between runs (a successor set after `init` needs `reserve_hand_off` first).
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
+    /// This stage is not the last and the stages after it run in another process (a two-node run): `init` accepts the
+    /// range without a `next`. No chunk is read this way yet: the caller reads its prompts through the verify windows.
+    void set_tail_elsewhere(bool on) { tail_elsewhere_ = on; }
     /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
@@ -236,6 +239,7 @@ private:
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;
+    bool tail_elsewhere_ = false;   ///< set_tail_elsewhere: the later stages are another process's
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)

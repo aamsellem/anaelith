@@ -367,7 +367,7 @@ int cache_size(Context& context) {
     // mode: anything else keeps the one cudaMalloc, said once.
     if (o.vram_elastic) {
         const char* why = !o.serve ? "it works between requests of --serve"
-                        : multi_gpu ? "a layer split has a cache per GPU"
+                        : multi_gpu || o.node_on() ? "a layer split has a cache per GPU"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
         if (why != nullptr) {
             basalt::log::warn("basalt generate", "--vram-elastic is off: %s", why);

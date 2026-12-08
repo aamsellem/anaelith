@@ -185,7 +185,13 @@ int sessions(Context& context) {
         return st;
     };
     std::vector<std::pair<int32_t, int32_t>> profile_all;   // a layer split: the whole ranking (`profile` keeps CUDA0's share)
-    if (multi_gpu) {
+    if (o.node_on()) {   // a two-node run: this process's layers' share, the other node keeps its own
+        std::vector<std::pair<int32_t, int32_t>> mine;
+        for (const auto& pr : profile)
+            if ((pr.first >= o.node_cut) == o.node_worker()) mine.push_back(pr);
+        profile.swap(mine);
+        profile_all = profile;
+    } else if (multi_gpu) {
         profile_all = profile;
         std::vector<std::pair<int32_t, int32_t>> mine;
         for (const auto& pr : profile) {
@@ -208,7 +214,7 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    const int64_t kv_floor = o.serve && !multi_gpu && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+    const int64_t kv_floor = o.serve && !multi_gpu && !o.node_on() && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
@@ -223,12 +229,13 @@ int sessions(Context& context) {
     {
         const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        const int64_t lo0 = o.node_worker() ? o.node_cut : 0;   // a two-node run's worker carves the layers from the cut
+        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, lo0, hi0)) != cudaSuccess) {
             basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
-        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, lo0, hi0);
+        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, lo0, hi0) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }

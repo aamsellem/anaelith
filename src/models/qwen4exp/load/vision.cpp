@@ -191,7 +191,7 @@ int vision(Context& context) {
         return 1;
     }
 
-    basalt::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    basalt::core::Verifier::set_commit_async(!multi_gpu && !o.node_on());   // see Verifier::set_commit_async
 
     context.ple_table = &ple_table;
     context.vis_enc = &vis_enc;

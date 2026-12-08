@@ -43,6 +43,8 @@ int weights(Context& context) {
     // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's) and any outside a layer
     const DenseI8& dense_i8 = *context.dense_i8;
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
+    const int64_t i8_lo = o.node_worker() ? o.node_cut : 0;   // a two-node run's worker: the layers from the cut, as a later stage's card
+    const bool i8_out = i8_lo == 0;                            // the tensors outside a layer go with the first stage
     uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
@@ -68,10 +70,10 @@ int weights(Context& context) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
-                            dense_i8.bytes(0, i8_hi, true) +
+                            dense_i8.bytes(i8_lo, i8_hi, i8_out) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {
-                                    return basalt::core::hc_fp8_loaded() ? n.rfind("blk.", 0) != 0 || std::atoll(n.c_str() + 4) < i8_hi
+                                    return basalt::core::hc_fp8_loaded() ? n.rfind("blk.", 0) != 0 || (std::atoll(n.c_str() + 4) < i8_hi && std::atoll(n.c_str() + 4) >= i8_lo)
                                                            : index_names.count(n) > 0;
                                 }, g);
         model_bytes = cuda0_fixed_bytes + expert_total_bytes;
@@ -105,7 +107,7 @@ int weights(Context& context) {
         return fatal_start_error(err);
     }
     // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
-    if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
+    if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, i8_lo, i8_hi, nullptr, *context.reads, err))
         return fatal_start_error(err);
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
@@ -149,7 +151,7 @@ int weights(Context& context) {
     // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out], CUDA0's
     // layers' read into one block of VRAM
     if (!dense_i8.empty()) {
-        const uint64_t bytes = dense_i8.bytes(0, i8_hi, true);
+        const uint64_t bytes = dense_i8.bytes(i8_lo, i8_hi, i8_out);
         void* block = nullptr;
         if (bytes > 0 && cudaMalloc(&block, bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
@@ -163,7 +165,7 @@ int weights(Context& context) {
         }
         int dev = 0;
         cudaGetDevice(&dev);
-        if (!dense_i8.place(*context.model_file, wt, (uint8_t*) block, 0, i8_hi, true, dev, i8_q8_1, *context.reads, err)) {
+        if (!dense_i8.place(*context.model_file, wt, (uint8_t*) block, i8_lo, i8_hi, i8_out, dev, i8_q8_1, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
