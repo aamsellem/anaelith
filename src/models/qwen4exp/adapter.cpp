@@ -49,6 +49,8 @@ public:
     }
     // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
     bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // a two-node run: each node runs half of what loads a single engine's kernels before its first window
+    bool eager_kernels(const program::CommonOptions& o) const override { return static_cast<const Options&>(o).node_on(); }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK

@@ -550,6 +550,13 @@ public:
         (void) o;
         return true;
     }
+    /// Whether this start loads every kernel up front whatever the slots: a run whose windows launch kernels the start
+    /// never ran (a two-node worker has the head and no drafter to have loaded its module), where a lazy load inside a
+    /// window's begin waits on the window that waits on the host.
+    virtual bool eager_kernels(const program::CommonOptions& o) const {
+        (void) o;
+        return false;
+    }
     /// Whether every cuBLAS handle the model makes runs on a workspace of its own: cublasSetWorkspace after the handle's
     /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
     /// handle allocates at creation, which such a model never uses.

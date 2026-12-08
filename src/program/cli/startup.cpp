@@ -167,7 +167,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
     // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
-    if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set)
+    if (((o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o))) || (adapter != nullptr && adapter->eager_kernels(o))) &&
+        !module_loading_set)
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
     // cuBLAS allocates a default workspace pool with each handle. A model whose handles all run on workspaces of their
     // own never uses it, so it gets the smallest pool the cuBLAS guide names. Such a handle keeps that only while it sets
