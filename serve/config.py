@@ -496,6 +496,36 @@ def checked_sampling(req: dict) -> None:
               flush=True)
 
 
+# names a request may give the control-vector switch (--cvec-mode project): true or absent leaves the vector on,
+# false asks for the stock model. "uncensored" and "control_vector" are the plain names; the first is the original one.
+PROJECTION_KEY = "experimental_speed_projection"
+PROJECTION_ALIASES = ("uncensored", "control_vector")
+
+
+def template_switches(req: dict) -> None:
+    """The control-vector switch under any of its names, at the top level or inside chat_template_kwargs (for
+    clients that can add template arguments to a model but no field of their own, such as pi-ai's
+    compat.chatTemplateKwargs in DeepSeek Harness), copied to PROJECTION_KEY. The top level wins over the template
+    arguments; two names that disagree in the same place are refused; a value that is not a boolean is refused."""
+    if req.get(PROJECTION_KEY) is not None and not isinstance(req[PROJECTION_KEY], bool):
+        raise ValueError(f"{PROJECTION_KEY}: expected true or false, not {req[PROJECTION_KEY]!r}")
+    kw = req.get("chat_template_kwargs")
+    for where, src in (("", req), ("chat_template_kwargs.", kw if isinstance(kw, dict) else {})):
+        found = {}
+        for name in (PROJECTION_KEY, *PROJECTION_ALIASES):
+            v = src.get(name)
+            if v is None:
+                continue
+            if not isinstance(v, bool):
+                raise ValueError(f"{where}{name}: expected true or false, not {v!r}")
+            found[name] = v
+        if len(set(found.values())) > 1:
+            raise ValueError(f"{where}{' and '.join(found)} disagree: give the switch once")
+        if found:
+            req[PROJECTION_KEY] = next(iter(found.values()))
+            return
+
+
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The model file's sampling defaults (its GGUF metadata's general.sampling.* keys, serve/engine/modelfile.py):
     defaults for fields a request omits (temperature, top_p, top_k, min_p,

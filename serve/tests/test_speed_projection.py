@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -68,6 +69,29 @@ class Http(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertNotIn("cvec=", self.sent(**extra))
 
+
+    def test_plain_names(self):
+        for name in ("uncensored", "control_vector"):
+            with self.subTest(name=name):
+                self.assertIn(" cvec=0", self.sent(**{name: False}))
+                self.assertIn(" cvec=1", self.sent(**{name: True}))
+
+    def test_inside_chat_template_kwargs(self):
+        for name in (KEY, "uncensored", "control_vector"):
+            with self.subTest(name=name):
+                self.assertIn(" cvec=0", self.sent(chat_template_kwargs={name: False}))
+                self.assertIn(" cvec=1", self.sent(chat_template_kwargs={name: True}))
+
+    def test_top_level_wins_over_template_kwargs(self):
+        self.assertIn(" cvec=1", self.sent(uncensored=True, chat_template_kwargs={"uncensored": False}))
+
+    def test_disagreeing_names_or_a_non_boolean_are_refused(self):
+        for extra in ({"uncensored": True, KEY: False}, {"uncensored": "no"},
+                      {"chat_template_kwargs": {"uncensored": False, "control_vector": True}}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    self.sent(**extra)
+                self.assertEqual(e.exception.code, 400)
 
 if __name__ == "__main__":
     unittest.main()
