@@ -1,0 +1,111 @@
+// src/models/qwen4exp/serve/node_stage.hpp - a layer split whose two stages are two processes on two machines
+// (docs/architecture/two-node.md).
+//
+// The master runs the first stage and everything that drives a request: the embeddings, layers [0, cut), the drafter
+// and the server. The worker runs layers [cut, n), the head and the sampling. In one process the first stage's
+// verifier calls the second's (`Verifier::set_next`); here it calls a `NodeMaster` (`Verifier::set_remote`), which
+// asks the same things of the worker over a `platform::NodeLink`, and the worker's `node_worker_serve` answers them
+// with its own verifier.
+//
+// A window is one round trip. Up go its tokens, its sampling and penalty rows and the hand-off the first stage wrote
+// (per row the residual, the last layer's pending write and its inject: Verifier::handoff_floats). Down come the
+// head's picks, the kept lists of a sampled window and each row's residual after the last layer, which the drafter on
+// the master reads. A commit is a message with no answer: the worker runs every message in order, and a commit that
+// fails there is the error of the next answer.
+#pragma once
+
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/platform/node_link.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace basalt::models::qwen4exp::serve {
+
+/// What the two ends must agree on before a window crosses: said by each in its hello and compared whole.
+struct NodeShape {
+    std::string pack;        ///< the pack's file name and size
+    int64_t n_layers = 0;
+    int64_t cut = 0;         ///< the worker's first layer
+    int64_t hc = 0, n_embd = 0, n_vocab = 0;
+    int max_t = 0;           ///< the rows of the widest window
+};
+/// One end's hello. `role` is "master" or "worker"; a master expects exactly the worker's words for its own shape.
+std::string node_hello(const char* role, const NodeShape& s);
+
+/// The master's end: the worker as the chain's later stages (core::StageRemote).
+class NodeMaster final : public basalt::core::StageRemote {
+public:
+    NodeMaster() = default;
+    ~NodeMaster() override;
+    NodeMaster(const NodeMaster&) = delete;
+    NodeMaster& operator=(const NodeMaster&) = delete;
+
+    /// Takes the link and makes the buffers the worker's rows land in: page-locked memory, then `max_t` rows of
+    /// (hc, n_embd) floats on the current device, which `final_R_all` names. `hand_host` is the host side of the
+    /// first stage's hand-off buffer (the one whose device alias its verifier writes).
+    bool open(std::unique_ptr<basalt::platform::NodeLink> link, const NodeShape& shape, const float* hand_host, std::string& err);
+    bool on() const { return link_ != nullptr; }
+
+    /// The next window's penalty histories as the host holds them: `rows` rows of `len` ids (kernels::penalty_rows);
+    /// 0 rows: none. They ride with the window.
+    void set_history(const int32_t* host_rows, int rows, int len);
+    /// The worker's session back to an empty sequence.
+    bool zero(std::string& err);
+    /// The link's part of the windows so far, for a stats line: round trips, the time spent in them, bytes each way.
+    struct Stats { uint64_t windows = 0; double ms = 0; uint64_t bytes_up = 0, bytes_down = 0; };
+    Stats stats() const;
+
+    // core::StageRemote
+    int64_t vocab() const override { return shape_.n_vocab; }
+    void set_sampling(const basalt::kernels::SamplerParams& sp) override { sampling_ = sp; }
+    void set_solo_rope_offset(int32_t offset) override { rope_off_ = offset; }
+    bool run(int T, const int32_t* tokens, int64_t pos0, int32_t* out, std::string& err) override;
+    bool commit(int n_keep, int parts, std::string& err) override;
+    bool wait_commit(std::string& err) override;
+    bool set_logit_bias(const std::vector<float>& bias, std::string& err) override;
+    bool reserve_wide_sampler(std::string& err) override;
+    bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) override;
+    bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) override;
+    bool copy_logits(int t, float* host) override;
+    const int32_t* top_ids() const override { return top_valid_ ? top_.data() : nullptr; }
+    float draft_prob(int) const override { return 0.0f; }   // the probe is not carried: no caller sets it
+    const float* final_R_all() const override { return rows_dev_; }
+
+private:
+    bool ask(uint16_t type, const basalt::platform::LinkPart* parts, size_t n, uint16_t want, basalt::platform::LinkFrame& f, std::string& err);
+    bool ack(uint16_t type, const basalt::platform::LinkPart* parts, size_t n, std::string& err);
+
+    std::unique_ptr<basalt::platform::NodeLink> link_;
+    NodeShape shape_;
+    const float* hand_host_ = nullptr;
+    float* rows_host_ = nullptr;   // page-locked: the worker's final rows as they arrive
+    float* rows_dev_ = nullptr;    // on this process's card: the same, where the drafter reads them
+    basalt::kernels::SamplerParams sampling_;
+    int32_t rope_off_ = 0;
+    std::vector<int32_t> hist_;
+    int hist_rows_ = 0, hist_len_ = 0;
+    std::vector<int32_t> top_;
+    bool top_valid_ = false;
+    Stats stats_;
+};
+
+/// What the worker's loop drives: its one stage's verifier and what a window needs beside it.
+struct NodeWorker {
+    basalt::core::Verifier* ver = nullptr;
+    basalt::core::PoolMultiFn pool = nullptr;   ///< the windows' CPU expert pool, as the server passes it to `run`
+    void* pool_user = nullptr;
+    float* hand_host = nullptr;                 ///< the host side of the stage's hand-in buffer
+    int32_t* d_hist = nullptr;                  ///< the penalty histories on the device, `hist_slots` ids
+    int64_t hist_slots = 0;
+    NodeShape shape;
+    std::function<bool(std::string&)> zero;     ///< the session back to an empty sequence
+};
+/// Serves one master until it says goodbye or the link closes. 0 after a goodbye, 1 with the reason logged.
+int node_worker_serve(basalt::platform::NodeLink& link, NodeWorker& w);
+
+}  // namespace basalt::models::qwen4exp::serve

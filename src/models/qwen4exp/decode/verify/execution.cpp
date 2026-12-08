@@ -67,7 +67,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     served_hook_ = nullptr;
     bool one_card = false;
     for (Verifier* v = this; v != nullptr; v = v->next_) {
-        if (v->lb_ > 0 && v->h_flag_ != nullptr) *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
+        // a later stage waits for its predecessor's graph to raise the flag; one fed from a link has its rows already
+        if (v->lb_ > 0 && v->h_flag_ != nullptr) *(volatile uint32_t*) (v->h_flag_ + 12) = v == this && hand_link_ ? 1 : 0;
         one_card = one_card || (v->next_ != nullptr && v->next_->device_ == device_);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -89,13 +90,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             release_from(v, one_card ? v->next_ : nullptr);
             return false;
         }
-        if (v->next_ == nullptr && served) served();
-        if (v->next_ == nullptr && !v->commit_early(err)) return false;
-        if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) {
+        if (!v->chained() && served) served();
+        if (!v->chained() && !v->commit_early(err)) return false;
+        if (!v->run_end(v->chained() ? nullptr : out, err)) {
             release_from(v->next_, one_card ? v->next_ : nullptr);
             return false;
         }
         u = v->next_user_;
+        // the chain goes on in another process: this stage's hand-off is whole (run_end synced) and its card is free
+        if (v->next_ == nullptr && v->remote_ != nullptr) {
+            if (served) served();
+            return v->remote_->run(T, tokens, pos0, out, err);
+        }
     }
     return true;
 }

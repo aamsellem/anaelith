@@ -231,7 +231,7 @@ bool Verifier::commit_flush(std::string& err) {
 bool Verifier::commit_early(std::string& err) {
     static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
-    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
+    if (!on || early_ || last_batch_ || last_t_ != 1 || chained() || !g_commit_async || gs_split_ ||
         commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0] == nullptr || !commit_begun())
         return true;
     if (!commit(1, err, 1)) return false;
@@ -252,7 +252,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
     }
     const Clock::time_point t0 = Clock::now();
     if ((parts & 1) && commit_in_window()) {   // no commit graph and no epoch: the next window's finisher returns at once
-        if (!g_commit_async || next_ != nullptr) {
+        if (!g_commit_async || chained()) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -285,7 +285,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         // h_pend_), and the drafter (its own stream) reads only this window's final rows and its own K/V.  h_commit_ is
         // next written after the next window's results are read, i.e. after this graph has run.  Everything else waits
         // on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
+        if (!g_commit_async || chained()) {
             const cudaError_t se = cudaStreamSynchronize(cm_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
             if (gs_split_ && gs_live_) {
@@ -322,6 +322,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
+    if (remote_ != nullptr) return remote_->commit(n_keep, parts, err);
     return next_ == nullptr || next_->commit(n_keep, err, parts);
 }
 
@@ -341,6 +342,7 @@ bool Verifier::wait_commit(std::string& err) {
         if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
     }
     if (gs_live_ && !gs_move(false, err)) return false;
+    if (remote_ != nullptr) return remote_->wait_commit(err);
     return next_ == nullptr || next_->wait_commit(err);
 }
 

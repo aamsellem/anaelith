@@ -20,6 +20,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+    if (remote_ != nullptr) return remote_->set_logit_bias(bias, err);   // the head is in another process
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
     if (next_) return true;   // an earlier stage: the head, and so the sampling, is on the last one
     const OnDevice on_device(device_);
@@ -96,6 +97,7 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
 }
 
 bool Verifier::reserve_wide_sampler(std::string& err) {
+    if (remote_ != nullptr) return remote_->reserve_wide_sampler(err);
     if (next_ != nullptr) return next_->reserve_wide_sampler(err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
     if (basalt::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
@@ -105,6 +107,7 @@ bool Verifier::reserve_wide_sampler(std::string& err) {
 }
 
 bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
+    if (remote_ != nullptr) return remote_->resample_row(t, pos0, bias, token, err);
     if (next_ != nullptr) return next_->resample_row(t, pos0, bias, token, err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
     if (head_logits_ == nullptr || t < 0 || bias.size() != (size_t) n_vocab_) { err = "resample_row: no such row or a bad bias"; return false; }
@@ -140,6 +143,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
 
 bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) {
     using basalt::kernels::kLogprobStride;
+    if (remote_ != nullptr) return remote_->row_logprobs(t0, n, picks, top, host, bounded);
     if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host, bounded);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
@@ -162,6 +166,7 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
+    if (remote_ != nullptr) return remote_->copy_logits(t, host);
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);

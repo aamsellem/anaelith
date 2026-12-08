@@ -111,6 +111,33 @@ struct DecodeEvents {
 };
 DecodeEvents& decode_events();
 
+/// The stages after this one when they run in another process (a two-node run, docs/architecture/two-node.md): what a
+/// chain's `next_` answers, asked over a link. The earlier stage's verifier takes one with `set_remote` where a chain
+/// in one process takes `set_next`; the stage's hand-off buffer is the remote's to read once the stage's window has
+/// ended. One conversation at a time: the slots' batch windows are refused.
+class StageRemote {
+public:
+    virtual ~StageRemote() = default;
+    virtual int64_t vocab() const = 0;
+    /// The windows' sampling, as `Verifier::set_sampling` takes it; `logit_bias` is not read (see set_logit_bias).
+    virtual void set_sampling(const basalt::kernels::SamplerParams& sp) = 0;
+    virtual void set_solo_rope_offset(int32_t offset) = 0;
+    /// A window of T rows whose hand-off this stage has written: the later stages' part of `Verifier::run`, the head's
+    /// picks in `out`.
+    virtual bool run(int T, const int32_t* tokens, int64_t pos0, int32_t* out, std::string& err) = 0;
+    virtual bool commit(int n_keep, int parts, std::string& err) = 0;
+    virtual bool wait_commit(std::string& err) = 0;
+    virtual bool set_logit_bias(const std::vector<float>& bias, std::string& err) = 0;
+    virtual bool reserve_wide_sampler(std::string& err) = 0;
+    virtual bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) = 0;
+    virtual bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) = 0;
+    virtual bool copy_logits(int t, float* host) = 0;
+    /// After a run, as `Verifier::top_ids`, `draft_prob` and `final_R_all`; the rows are on this process's own card.
+    virtual const int32_t* top_ids() const = 0;
+    virtual float draft_prob(int t) const = 0;
+    virtual const float* final_R_all() const = 0;
+};
+
 class Verifier {
 public:
     static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
@@ -198,7 +225,7 @@ public:
     /// `bounded`: a screened head's rows outside its exact list stay at their upper bounds (no exact pass again), so
     /// the log-sum-exp reads a little high: for an estimate, such as the draft rule's confidence of the target.
     bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded = false);
-    int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+    int64_t vocab() const { return remote_ ? remote_->vocab() : next_ ? next_->vocab() : n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
     /// parameters would otherwise be baked forever - so this can change between requests freely.
@@ -206,6 +233,7 @@ public:
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
+        if (remote_) remote_->set_sampling(sp);
     }
     /// The sampler's buffers for a list longer than its top_k kernels keep (top_k 0, or above 64), on the stream the
     /// head samples on (the last stage's); false with `err` when the memory cannot be had.
@@ -244,11 +272,11 @@ public:
     /// token t + 1 (t < T - 1), for relaxed acceptance.  The picks are unchanged.  Off by default; set per request.
     void set_draft_probe(bool on) { draft_probe_ = on; if (next_) next_->set_draft_probe(on); }
     /// Valid after a sampled run() with the probe on.
-    float draft_prob(int t) const { return next_ ? next_->draft_prob(t) : ((volatile float*) h_qp_)[t]; }
+    float draft_prob(int t) const { return remote_ ? remote_->draft_prob(t) : next_ ? next_->draft_prob(t) : ((volatile float*) h_qp_)[t]; }
     /// After a sampled run(): row t's kept list at [t * kTopIds, (t + 1) * kTopIds), best first, -1 after it.
     /// nullptr after a window that did not sample.
     static constexpr int kTopIds = 8;
-    const int32_t* top_ids() const { return next_ ? next_->top_ids() : (top_valid_ ? h_top_ : nullptr); }
+    const int32_t* top_ids() const { return remote_ ? remote_->top_ids() : next_ ? next_->top_ids() : (top_valid_ ? h_top_ : nullptr); }
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
@@ -263,6 +291,15 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// The next stages in another process (StageRemote): set on the last stage this process runs, which then is not
+    /// the chain's last. `run`, `commit` and the head's calls continue into it as they do into `next`.
+    void set_remote(StageRemote* remote) { remote_ = remote; }
+    /// This stage's hand-off comes from another process: the caller writes the window's rows to `handoff_in`'s host
+    /// side before each `run`, which then raises the hand-off flag itself instead of waiting for an earlier stage's
+    /// graph to. Set before the first window.
+    void set_hand_from_link(bool on) { hand_link_ = on; }
+    /// More stages follow this one, here or in another process.
+    bool chained() const { return next_ != nullptr || remote_ != nullptr; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
@@ -372,6 +409,7 @@ public:
     void set_solo_rope_offset(int32_t offset) {
         solo_rope_off_ = offset;
         if (next_) next_->set_solo_rope_offset(offset);
+        if (remote_) remote_->set_solo_rope_offset(offset);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
@@ -433,7 +471,7 @@ public:
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
     /// start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
+    cudaEvent_t df_taps_event() const { return lb_ == 0 && !chained() && !tail_on() ? df_taps_ev_ : nullptr; }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
@@ -452,7 +490,7 @@ public:
     Verifier* next_stage() const { return next_; }
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
-    const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    const float* final_R_all() const { return remote_ ? remote_->final_R_all() : next_ ? next_->final_R_all() : R_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -645,6 +683,8 @@ private:
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
+    StageRemote* remote_ = nullptr;      ///< set_remote: the later stages, in another process
+    bool hand_link_ = false;             ///< set_hand_from_link: the hand-off is written by the host, from a link
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
