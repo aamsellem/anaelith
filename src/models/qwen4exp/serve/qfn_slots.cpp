@@ -182,6 +182,10 @@ size_t QfnEngine::running_bytes(int b) {
         if (!stage_regions(k, b, r, err)) return 0;
         n += basalt::core::RunningState::sum(r);
     }
+    if (o.node_master()) {   // a two-node run: the worker's half rides in the checkpoint (NodeMaster::state_save)
+        if (node_.state_bytes() == 0) return 0;
+        n += node_.state_bytes();
+    }
     return n;
 }
 
@@ -213,6 +217,10 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
         if (n > 0) std::memcpy(s.head.data() + 3 * sizeof(int32_t), imgs.data(), (size_t) n * sizeof(VisImg));
     }
     if (!stage_regions(0, b, s.regions, e)) return false;
+    if (o.node_master()) {   // a two-node run: the worker's half as it stands, in its buffer on this card
+        if (save && !node_.state_save(e)) return false;
+        s.regions.push_back({node_.state_dev(), node_.state_bytes()});
+    }
     s.stream = nullptr;
     s.peer_regions.clear();
     s.further.clear();
@@ -261,7 +269,9 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
             }
         }
     }
-    return cards_idle("running state", e);
+    if (!cards_idle("running state", e)) return false;
+    // a two-node run: the worker's half, which the checkpoint wrote into its buffer on this card, goes back to it
+    return !o.node_master() || node_.state_restore(pos, u.ple_prev, e);
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's

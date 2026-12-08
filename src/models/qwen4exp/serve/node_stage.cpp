@@ -40,6 +40,11 @@ enum : uint16_t {
     kPromptChunk,    // WirePrompt, tokens[T] (int64), rows[T * hc * n_embd]             -> kPromptRows, read later
     kPromptRows,     // WirePrompt, rows[T * hc * n_embd]
     kPromptEnd,      //                                                                  -> kAck
+    kStateSize,      //                                                                  -> kStateSizeReply
+    kStateSizeReply, // uint64 bytes
+    kStateSave,      //                                                                  -> kStateBytes
+    kStateBytes,     // the stage's running state
+    kStateRestore,   // WireState, the running state                                     -> kAck
 };
 
 // kernels::SamplerParams without its device pointers. Drawn drafts are not carried (their lists are device rows).
@@ -71,6 +76,10 @@ struct WireResample {
 };
 struct WireLogprobs {
     int32_t t0, n, top, bounded;
+};
+struct WireState {
+    int64_t pos;
+    int32_t ple_prev[2];
 };
 
 WireSampling to_wire(const basalt::kernels::SamplerParams& p) {
@@ -116,7 +125,7 @@ bool drain(NodeLink& link, uint64_t bytes, std::string& err) {
 std::string node_hello(const char* role, const NodeShape& s) {
     return std::string("basalt node 1 ") + role + " pack=" + s.pack + " layers=" + std::to_string(s.n_layers) + " cut=" + std::to_string(s.cut) +
            " hc=" + std::to_string(s.hc) + " n_embd=" + std::to_string(s.n_embd) + " vocab=" + std::to_string(s.n_vocab) +
-           " rows=" + std::to_string(s.max_t);
+           " rows=" + std::to_string(s.max_t) + " context=" + std::to_string(s.ctx);
 }
 
 // ---- the master's end
@@ -125,9 +134,11 @@ NodeMaster::~NodeMaster() {
     if (link_) {
         const Stats s = stats();
         if (s.windows > 0)
-            basalt::log::info("basalt node", "link: %llu windows, %.2f ms a round trip of which %.2f ms the worker's window; %.1f MiB up, %.1f MiB down",
+            basalt::log::info("basalt node", "link: %llu windows, %.2f ms a round trip of which %.2f ms the worker's window; %.1f MiB up, %.1f MiB down; "
+                              "%.2f rows a window, %.2f kept, %.0f%% of the windows kept whole",
                               (unsigned long long) s.windows, s.ms / (double) s.windows, s.worker_ms / (double) s.windows,
-                              (double) s.bytes_up / 1048576.0, (double) s.bytes_down / 1048576.0);
+                              (double) s.bytes_up / 1048576.0, (double) s.bytes_down / 1048576.0, (double) s.rows / (double) s.windows,
+                              (double) s.kept / (double) s.windows, 100.0 * (double) s.whole / (double) s.windows);
         std::string e;
         (void) link_->send(kBye, nullptr, 0, e);
     }
@@ -135,6 +146,8 @@ NodeMaster::~NodeMaster() {
     if (rows_dev_ != nullptr) cudaFree(rows_dev_);
     if (prows_host_ != nullptr) cudaFreeHost(prows_host_);
     if (prows_dev_ != nullptr) cudaFree(prows_dev_);
+    if (state_host_ != nullptr) cudaFreeHost(state_host_);
+    if (state_dev_ != nullptr) cudaFree(state_dev_);
 }
 
 bool NodeMaster::open(std::unique_ptr<NodeLink> link, const NodeShape& shape, const float* hand_host, std::string& err) {
@@ -254,6 +267,8 @@ bool NodeMaster::run(int T, const int32_t* tokens, int64_t pos0, int32_t* out, s
         return false;
     }
     ++stats_.windows;
+    stats_.rows += (uint64_t) T;
+    last_t_ = T;
     stats_.ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     stats_.worker_ms += r.worker_ms;
     return true;
@@ -265,6 +280,11 @@ bool NodeMaster::commit(int n_keep, int parts, std::string& err) {
         return false;
     }
     const WireCommit c{n_keep, parts};
+    if (last_t_ > 0) {   // (a window's first commit: a commit in parts says the same count again)
+        stats_.kept += (uint64_t) std::max(n_keep, 0);
+        if (n_keep >= last_t_) ++stats_.whole;
+        last_t_ = 0;
+    }
     if (link_->send(kCommit, &c, sizeof c, err)) return true;
     err = "node link: " + err;
     return false;
@@ -407,6 +427,60 @@ bool NodeMaster::prompt_end(std::string& err) {
     return prompt_wait(err) && ack(kPromptEnd, nullptr, 0, err);
 }
 
+bool NodeMaster::state_open(std::string& err) {
+    LinkFrame f;
+    uint64_t bytes = 0;
+    if (!ask(kStateSize, nullptr, 0, kStateSizeReply, f, err)) return false;
+    if (f.bytes != sizeof bytes || !link_->recv_body(&bytes, sizeof bytes, err)) {
+        err = "node link: a state size of another size";
+        link_.reset();
+        return false;
+    }
+    if (bytes == 0) return true;   // a worker that keeps none: no checkpoint on either node
+    if (cudaHostAlloc((void**) &state_host_, bytes, cudaHostAllocDefault) != cudaSuccess || cudaMalloc((void**) &state_dev_, bytes) != cudaSuccess ||
+        cudaMemset(state_dev_, 0, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "node master: no memory for the worker's running state (" + std::to_string(bytes >> 20) + " MiB page-locked and as much on the card)";
+        return false;
+    }
+    state_bytes_ = (size_t) bytes;
+    return true;
+}
+
+bool NodeMaster::state_save(std::string& err) {
+    if (state_bytes_ == 0) {
+        err = "node master: the worker keeps no running state";
+        return false;
+    }
+    LinkFrame f;
+    if (!ask(kStateSave, nullptr, 0, kStateBytes, f, err)) return false;
+    if (f.bytes != state_bytes_ || !link_->recv_body(state_host_, state_bytes_, err)) {
+        err = "node link: a running state of another size";
+        link_.reset();
+        return false;
+    }
+    if (basalt::core::device_copy(state_dev_, state_host_, state_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "node master: the worker's running state could not be staged";
+        return false;
+    }
+    return true;
+}
+
+bool NodeMaster::state_restore(int64_t pos, const int32_t* ple_prev, std::string& err) {
+    if (state_bytes_ == 0) {
+        err = "node master: the worker keeps no running state";
+        return false;
+    }
+    if (basalt::core::device_copy(state_host_, state_dev_, state_bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "node master: the worker's running state could not be read back";
+        return false;
+    }
+    const WireState q{pos, {ple_prev[0], ple_prev[1]}};
+    const LinkPart parts[2] = {{&q, sizeof q}, {state_host_, state_bytes_}};
+    top_valid_ = false;
+    return ack(kStateRestore, parts, 2, err);
+}
+
 // ---- the worker's end
 
 namespace {
@@ -428,16 +502,25 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
     float* chunk_out = nullptr;
     int64_t chunk_cap = 0;
     std::vector<int64_t> ptokens;
+    const size_t state_bytes = w.state_bytes ? w.state_bytes() : 0;
+    uint8_t* state_host = nullptr;   // the stage's running state on its way out or in
+    if (state_bytes != 0 && cudaHostAlloc((void**) &state_host, state_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        cudaFreeHost(rows_host);
+        basalt::log::error("basalt node", "no page-locked memory for the running state (%zu MiB)", state_bytes >> 20);
+        return 1;
+    }
     struct Free {
         float*& a;
         float*& b;
         float*& c;
+        uint8_t*& d;
         ~Free() {
             cudaFreeHost(a);
             if (b != nullptr) cudaFreeHost(b);
             if (c != nullptr) cudaFreeHost(c);
+            if (d != nullptr) cudaFreeHost(d);
         }
-    } free_rows{rows_host, chunk_in, chunk_out};
+    } free_rows{rows_host, chunk_in, chunk_out, state_host};
     std::vector<int32_t> tokens((size_t) w.shape.max_t), out((size_t) w.shape.max_t), hist, picks;
     std::vector<float> floats;
     std::string sticky;   // a commit that failed: it had no answer of its own, so the next answer carries it
@@ -641,6 +724,38 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
             if (!drain(link, f.bytes, lerr)) return 1;
             const bool ok = sticky.empty() ? (w.prompt_end && w.prompt_end(err)) : (err = sticky, false);
             sent = ok ? link.send(kAck, nullptr, 0, lerr) : reply_error(link, err.empty() ? "the prompt path could not finish" : err, lerr);
+            break;
+        }
+        case kStateSize: {
+            if (!drain(link, f.bytes, lerr)) return 1;
+            const uint64_t bytes = state_bytes;
+            sent = link.send(kStateSizeReply, &bytes, sizeof bytes, lerr);
+            break;
+        }
+        case kStateSave: {
+            if (!drain(link, f.bytes, lerr)) return 1;
+            const bool ok = sticky.empty() ? (state_bytes != 0 && w.state_save && w.state_save(state_host, err)) : (err = sticky, false);
+            sent = ok ? link.send(kStateBytes, state_host, state_bytes, lerr)
+                      : reply_error(link, err.empty() ? "this worker keeps no running state" : err, lerr);
+            break;
+        }
+        case kStateRestore: {
+            WireState q{};
+            if (state_bytes == 0 || f.bytes != sizeof q + state_bytes) {
+                if (!drain(link, f.bytes, lerr)) return 1;
+                sent = reply_error(link, "a running state of another size than this worker's", lerr);
+                break;
+            }
+            if (!link.recv_body(&q, sizeof q, lerr) || !link.recv_body(state_host, state_bytes, lerr)) {
+                basalt::log::error("basalt node", "worker: %s", lerr.c_str());
+                return 1;
+            }
+            // a sequence that restarts: what the one before it left behind does not outlive it
+            std::string werr;
+            (void) w.ver->wait_commit(werr);
+            sticky.clear();
+            const bool ok = w.state_restore && w.state_restore(state_host, q.pos, q.ple_prev, err);
+            sent = ok ? link.send(kAck, nullptr, 0, lerr) : reply_error(link, err.empty() ? "the running state could not be restored" : err, lerr);
             break;
         }
         default:

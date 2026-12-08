@@ -352,11 +352,11 @@ void QfnSession::kv_room_take() { e_.room_take(); }
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
 std::string QfnSession::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
 
-// (a two-node run keeps no checkpoint and no cells yet: each would be one process's half of a session)
-size_t QfnSession::running_bytes() const { return e_.o.node_on() ? 0 : e_.running_bytes(b_); }
+// (a two-node run's checkpoint holds both halves' running state; it keeps no cells yet: a parked conversation's would
+// be one process's half)
+size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 
 Result QfnSession::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {
-    if (e_.o.node_on()) return {Status::NotImplemented, "a two-node run keeps no checkpoint"};
     std::string err;
     if (!e_.slot_running_state(b_, pos, save, s, err)) return {Status::Error, err};
     return {};

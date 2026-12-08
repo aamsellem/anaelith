@@ -45,6 +45,7 @@ int QfnEngine::node_open() {
     node_shape.n_embd = g.n_embd;
     node_shape.n_vocab = n_vocab;
     node_shape.max_t = basalt::models::qwen4exp::window_rows(o);
+    node_shape.ctx = o.max_context;
     if (o.node_worker()) {
         ver.set_stage(o.node_cut, -1, hd, nullptr);
         ver.set_hand_from_link(true);
@@ -78,6 +79,10 @@ int QfnEngine::node_open() {
         return 1;
     }
     if (!node_.open(std::move(link), node_shape, hh, lerr)) {
+        basalt::log::error("basalt node", "%s", lerr.c_str());
+        return 1;
+    }
+    if (!node_.state_open(lerr)) {
         basalt::log::error("basalt node", "%s", lerr.c_str());
         return 1;
     }
@@ -150,6 +155,40 @@ int QfnEngine::node_serve() {
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
         return read_finish(0, hist, hist_tokens, e);
+    };
+    // the stage's running state for the master's checkpoints (slot_running_state, slot_running_restored: one stage's part)
+    w.state_bytes = [this]() -> size_t {
+        std::vector<basalt::core::DeviceRegion> r;
+        std::string e;
+        return stage_regions(0, 0, r, e) ? basalt::core::RunningState::sum(r) : 0;
+    };
+    w.state_save = [this](uint8_t* dst, std::string& e) {
+        solo_leave(e);
+        std::vector<basalt::core::DeviceRegion> r;
+        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e) || !stage_regions(0, 0, r, e)) return false;
+        for (const basalt::core::DeviceRegion& x : r) {
+            if (x.bytes != 0 && basalt::core::device_copy(dst, x.dev, x.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                e = "the running state could not be read back";
+                return false;
+            }
+            dst += x.bytes;
+        }
+        return true;
+    };
+    w.state_restore = [this](const uint8_t* src, int64_t pos, const int32_t* ple_prev, std::string& e) {
+        solo_leave(e);
+        std::vector<basalt::core::DeviceRegion> r;
+        if (!commit_settle(e) || !cards_idle("running state", e) || !stage_regions(0, 0, r, e)) return false;
+        for (const basalt::core::DeviceRegion& x : r) {
+            if (x.bytes != 0 && basalt::core::device_copy(x.dev, src, x.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                e = "the running state could not be written";
+                return false;
+            }
+            src += x.bytes;
+        }
+        uint8_t head[kHeadBytes] = {};   // no picture: the two tokens before the position
+        std::memcpy(head, ple_prev, 2 * sizeof(int32_t));
+        return slot_running_restored(0, pos, head, e);
     };
     w.end = [this](std::string& e) {
         if (!drive.d.failed) return true;

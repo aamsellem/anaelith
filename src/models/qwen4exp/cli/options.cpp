@@ -40,7 +40,8 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.prefill_auto_max = 65536;
         o.prefill_chunk = o.prefill_auto_max;
     }
-    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
+    // (a two-node run's node never takes the whole arena: half of it is the other node's)
+    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && (!o.expert_profile.empty() || o.node_on())) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }

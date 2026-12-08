@@ -100,6 +100,9 @@ int resident_load(Context& context) {
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
+        if (o.node_on())   // a two-node run: the other node's layers' experts are in its RAM, none of them in this copy
+            for (int64_t l = o.node_worker() ? 0 : o.node_cut; l < (o.node_worker() ? o.node_cut : g.n_layers); ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) gpu_only.emplace_back((int32_t) l, (int32_t) e);
         const auto& rank = stages.empty() ? profile : profile_all;
         if (o.serve) basalt::platform::stop_memory_watchdog();
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,

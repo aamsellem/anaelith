@@ -48,7 +48,12 @@ that no card's tier changes a rounding) give the single engine's output token fo
 - greedy decoding over the three bench prompts, 300 tokens each;
 - prompts read through the prompt path, including a 6025-token prompt in three chunks (read in the single engine's time);
 - a conversation that goes on (its first 97 tokens reused, the rest read);
-- sampled requests (temperature, top_p, top_k 40, 200 and none, min_p, the three penalties, a seed) and their logprobs.
+- sampled requests (temperature, top_p, top_k 40, 200 and none, min_p, the three penalties, a seed) and their logprobs;
+- through `basalt serve`, 21 API requests (chat, streaming, thinking, turns of a conversation, a 4200-token conversation that goes on, tool calls
+  auto, required and named, a JSON schema and `json_object`, a grammar that forces what the model would not say (rows drawn again, greedy and
+  sampled), logprobs, stop words, completions, the Anthropic route) identical to the single engine's;
+- each node's experts in its own RAM (`--resident-experts`: a node copies only its layers' experts, 19.8 GiB on the worker and 19.1 GiB on the
+  master for the 87.6 GB pack), identical again.
 
 A prompt chunk crosses as a window does, with more rows: the first stage's rows up (4 x `n_embd` FP32 floats a token), the rows
 after the last layer back for the drafter's K/V. The master sends chunk i once the worker has answered chunk i-1, so the worker
@@ -57,8 +62,9 @@ reads one chunk while the master reads the next one's first layers (`Prefill::ta
 Its limits, each forced or refused at start:
 
 - one conversation at a time (no slots);
-- no parking, checkpoint or cells: a session's two halves are not saved together yet, so a conversation that returns after
-  another one is read again (its tokens then differ from a restored one's at rounding, as any conversation read again does);
+- no parking or cells: the checkpoint holds both halves' running state (the worker's rows travel to the master on a save and back on a
+  restore), but a parked conversation would need the worker's cells too, so one that returns after another is read again (its tokens
+  then differ from a restored one's at rounding, as any conversation read again does);
 - no control vector, no fast adaptive rounds, no elastic K/V;
 - the drafter is the MTP, as in any split;
 - every kernel is loaded at start (`ModelAdapter::eager_kernels`): a worker's first wide-sampled window would otherwise load
@@ -93,13 +99,14 @@ minimum, the median and the 99th percentile. Give both ends the same `--spin-us`
 
 1. **The link** (done): `NodeLink`, its loopback test (`node_link_test`, CPU) and `basalt-link`.
 2. **A split over the link, one process a stage** (done on one card, above: windows and the prompt path). Next: two machines, a
-   session's two halves saved and restored together, slots, BF16 rows on the link (half the bytes, the same bits).
-3. **One RAM expert pool a node.** Each node is a whole engine, so it has its own pool and its own share of the profile; what is
-   left is to size each node's RAM copy to its own layers' experts.
+   session's two halves saved and restored together, slots, a smaller row on the link (the rows are full FP32 values, not BF16 ones, so a BF16 row would change the bits; a lossless packing is to be measured).
+3. **One RAM expert pool a node** (done). Each node is a whole engine, so it has its own pool and its own share of the profile, and its
+   RAM copy is sized to its own layers' experts.
 4. **Both cards at once.** The windows of two chains of verifiers can overlap (`Verifier::run_pair`: the first stage runs the next
    window on a guess while the second verifies this one, and a failed guess restores the first stage's state). The functions exist
-   and nothing calls them yet. What the overlap is worth depends on how often a window is kept whole, to be measured on one machine
-   before the link carries it.
+   and nothing calls them yet. What the overlap is worth depends on how often a window is kept whole: the master's log line counts it
+   (`kept whole`), 45% of the windows over three greedy prompts at seven drafts (4.3 rows a window, 3.3 kept). A missed guess costs the
+   first stage's rewind, so that figure is the one to weigh against the link's round trip once two machines run.
 
 ## What is not planned
 
