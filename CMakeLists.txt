@@ -742,9 +742,9 @@ include(src/models/deepseek41/vision/vision.cmake)
 endif()
 
 # what the link between two nodes costs, measured with the engine's own transport (two-node runs)
-add_executable(basalt-link src/program/link_main.cpp)
-target_link_libraries(basalt-link PRIVATE platform)
-basalt_ship_to_bin(basalt-link)
+add_executable(anaelink src/program/link_main.cpp)
+target_link_libraries(anaelink PRIVATE platform)
+basalt_ship_to_bin(anaelink)
 
 add_executable(basalt-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(basalt-gguf PRIVATE artifact models)

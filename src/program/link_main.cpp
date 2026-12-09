@@ -1,8 +1,8 @@
-// src/program/link_main.cpp - basalt-link: what the link between two nodes costs, measured with the engine's own
+// src/program/link_main.cpp - anaelink: what the link between two nodes costs, measured with the engine's own
 // transport (include/basalt/platform/node_link.hpp), before a model is split over it.
 //
-//   basalt-link serve [--bind ADDR] [--port 8092] [--spin-us N] [--once]      on the worker
-//   basalt-link probe HOST:PORT [--spin-us N] [--rounds N] [--json]           on the master
+//   anaelink serve [--bind ADDR] [--port 8092] [--spin-us N] [--once]      on the worker
+//   anaelink probe HOST:PORT [--spin-us N] [--rounds N] [--json]           on the master
 //
 // A two-node decode window is one round trip: rows up, a few tokens down, and the wait for the answer is time no
 // card computes. A prompt chunk is a large one-way payload, where the bandwidth decides. The probe times both shapes:
@@ -29,8 +29,8 @@ constexpr uint64_t kReplyMax = 256ull << 20;
 
 int usage() {
     std::fprintf(stderr,
-                 "basalt-link serve [--bind ADDR] [--port 8092] [--spin-us N] [--once]\n"
-                 "basalt-link probe HOST:PORT [--spin-us N] [--rounds N] [--json]\n"
+                 "anaelink serve [--bind ADDR] [--port 8092] [--spin-us N] [--once]\n"
+                 "anaelink probe HOST:PORT [--spin-us N] [--rounds N] [--json]\n"
                  "  serve     answers a probe; --once ends after the first one\n"
                  "  probe     times round trips and one-way payloads over the link\n"
                  "  --spin-us a receive polls the socket this long before it sleeps (0: sleeps at once)\n");
@@ -49,46 +49,46 @@ int serve(const std::string& bind, int port, const LinkOptions& opt, bool once) 
     std::string err;
     std::unique_ptr<NodeListener> l = NodeListener::open(bind, port, err);
     if (!l) {
-        std::fprintf(stderr, "basalt-link: %s\n", err.c_str());
+        std::fprintf(stderr, "anaelink: %s\n", err.c_str());
         return 1;
     }
-    std::printf("basalt-link: listening on %s:%d, spin %d us\n", bind.c_str(), l->port(), opt.spin_us);
+    std::printf("anaelink: listening on %s:%d, spin %d us\n", bind.c_str(), l->port(), opt.spin_us);
     std::fflush(stdout);
     std::vector<uint8_t> in, out;
     LinkOptions wait = opt;
     wait.timeout_ms = 0;   // a worker waits for its master as long as it takes
     for (;;) {
         std::string hello;
-        std::unique_ptr<NodeLink> link = l->accept(wait, "basalt-link serve", hello, err);
+        std::unique_ptr<NodeLink> link = l->accept(wait, "anaelink serve", hello, err);
         if (!link) {
-            std::fprintf(stderr, "basalt-link: %s\n", err.c_str());
+            std::fprintf(stderr, "anaelink: %s\n", err.c_str());
             if (once) return 1;
             continue;
         }
-        std::printf("basalt-link: %s connected (%s)\n", link->peer().c_str(), hello.c_str());
+        std::printf("anaelink: %s connected (%s)\n", link->peer().c_str(), hello.c_str());
         std::fflush(stdout);
         for (;;) {
             LinkFrame f;
             if (!link->recv(f, in, err)) {
-                std::printf("basalt-link: %s\n", err.c_str());
+                std::printf("anaelink: %s\n", err.c_str());
                 break;
             }
             if (f.type == kBye) break;
             uint64_t want = 0;
             if (f.type != kEcho || in.size() < sizeof want) {
-                std::printf("basalt-link: a frame that is not a probe's, closing\n");
+                std::printf("anaelink: a frame that is not a probe's, closing\n");
                 break;
             }
             std::memcpy(&want, in.data(), sizeof want);
             if (want > kReplyMax) want = kReplyMax;
             if (out.size() < want) out.resize((size_t) want, 0x5a);
             if (!link->send(kReply, out.data(), (size_t) want, err)) {
-                std::printf("basalt-link: %s\n", err.c_str());
+                std::printf("anaelink: %s\n", err.c_str());
                 break;
             }
         }
         const LinkCounts n = link->counts();
-        std::printf("basalt-link: done with %s, %llu frames in, %.1f MiB in, %.1f MiB out\n", link->peer().c_str(), (unsigned long long) n.frames_in,
+        std::printf("anaelink: done with %s, %llu frames in, %.1f MiB in, %.1f MiB out\n", link->peer().c_str(), (unsigned long long) n.frames_in,
                     (double) n.bytes_in / 1048576.0, (double) n.bytes_out / 1048576.0);
         std::fflush(stdout);
         if (once) return 0;
@@ -119,12 +119,12 @@ int probe(const std::string& target, const LinkOptions& opt, int rounds, bool js
     std::string host, err, hello;
     int port = 0;
     if (!parse_host_port(target, host, port)) {
-        std::fprintf(stderr, "basalt-link: expected HOST:PORT, got %s\n", target.c_str());
+        std::fprintf(stderr, "anaelink: expected HOST:PORT, got %s\n", target.c_str());
         return 2;
     }
-    std::unique_ptr<NodeLink> link = NodeLink::connect(host, port, opt, "basalt-link probe", hello, err);
+    std::unique_ptr<NodeLink> link = NodeLink::connect(host, port, opt, "anaelink probe", hello, err);
     if (!link) {
-        std::fprintf(stderr, "basalt-link: %s\n", err.c_str());
+        std::fprintf(stderr, "anaelink: %s\n", err.c_str());
         return 1;
     }
     const Shape shapes[] = {
@@ -146,7 +146,7 @@ int probe(const std::string& target, const LinkOptions& opt, int rounds, bool js
             const Clock::time_point t0 = Clock::now();
             LinkFrame f;
             if (!link->send(kEcho, out.data(), s.up, err) || !link->recv(f, in, err) || f.type != kReply || f.bytes != s.down) {
-                std::fprintf(stderr, "basalt-link: %s\n", err.empty() ? "an answer that is not the one asked for" : err.c_str());
+                std::fprintf(stderr, "anaelink: %s\n", err.empty() ? "an answer that is not the one asked for" : err.c_str());
                 return 1;
             }
             if (i >= warm) us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());

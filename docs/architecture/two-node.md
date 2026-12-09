@@ -85,11 +85,11 @@ The transport is TCP with `TCP_NODELAY`. `spin_us` keeps a receive polling the s
 scheduler's wake-up from a round trip. On Linux there is no hardware RDMA over a Thunderbolt link; Soft-RoCE (`rdma_rxe`) runs over
 `thunderbolt_net` and would sit behind the same class if the measured round trip calls for it.
 
-`basalt-link` measures a link with this transport before a model depends on it:
+`anaelink` measures a link with this transport before a model depends on it:
 
 ```
-worker$ basalt-link serve --bind 10.0.0.2 --port 8092 --spin-us 200
-master$ basalt-link probe 10.0.0.2:8092 --spin-us 200
+worker$ anaelink serve --bind 10.0.0.2 --port 8092 --spin-us 200
+master$ anaelink probe 10.0.0.2:8092 --spin-us 200
 ```
 
 It times round trips of a window's shape (64 bytes to 1 MiB up, 64 bytes back) and 16 MiB payloads each way, and prints the
@@ -97,7 +97,7 @@ minimum, the median and the 99th percentile. Give both ends the same `--spin-us`
 
 ## The steps
 
-1. **The link** (done): `NodeLink`, its loopback test (`node_link_test`, CPU) and `basalt-link`.
+1. **The link** (done): `NodeLink`, its loopback test (`node_link_test`, CPU) and `anaelink`.
 2. **A split over the link, one process a stage** (done on one card, above: windows and the prompt path). Next: two machines, a
    session's two halves saved and restored together, slots, a smaller row on the link (the rows are full FP32 values, not BF16 ones, so a BF16 row would change the bits; a lossless packing is to be measured).
 3. **One RAM expert pool a node** (done). Each node is a whole engine, so it has its own pool and its own share of the profile, and its
