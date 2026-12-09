@@ -45,6 +45,7 @@ enum : uint16_t {
     kStateSave,      //                                                                  -> kStateBytes
     kStateBytes,     // the stage's running state
     kStateRestore,   // WireState, the running state                                     -> kAck
+    kSlot,           // int32: the slot the messages after it are about                  (no answer)
 };
 
 // kernels::SamplerParams without its device pointers. Drawn drafts are not carried (their lists are device rows).
@@ -125,7 +126,7 @@ bool drain(NodeLink& link, uint64_t bytes, std::string& err) {
 std::string node_hello(const char* role, const NodeShape& s) {
     return std::string("basalt node 1 ") + role + " pack=" + s.pack + " layers=" + std::to_string(s.n_layers) + " cut=" + std::to_string(s.cut) +
            " hc=" + std::to_string(s.hc) + " n_embd=" + std::to_string(s.n_embd) + " vocab=" + std::to_string(s.n_vocab) +
-           " rows=" + std::to_string(s.max_t) + " context=" + std::to_string(s.ctx);
+           " rows=" + std::to_string(s.max_t) + " context=" + std::to_string(s.ctx) + " slots=" + std::to_string(s.slots);
 }
 
 // ---- the master's end
@@ -185,11 +186,26 @@ NodeMaster::Stats NodeMaster::stats() const {
 }
 
 // One request and its answer's header. An answer of kError is the worker's reason; any other type is a stream out of step.
+// Told ahead of the first message about another slot; no answer: a slot the worker cannot take is the error of that
+// message's answer.
+bool NodeMaster::tell_slot(std::string& err) {
+    if (slot_ == told_slot_) return true;
+    const int32_t b = slot_;
+    if (!link_ || !link_->send(kSlot, &b, sizeof b, err)) {
+        err = "node link: " + err;
+        return false;
+    }
+    told_slot_ = slot_;
+    top_valid_ = false;
+    return true;
+}
+
 bool NodeMaster::ask(uint16_t type, const LinkPart* parts, size_t n, uint16_t want, LinkFrame& f, std::string& err) {
     if (!link_) {
         err = "node master: the link is closed";
         return false;
     }
+    if (!tell_slot(err)) return false;
     if (!link_->send_parts(type, parts, n, err) || !link_->recv_head(f, err)) {
         err = "node link: " + err;
         return false;
@@ -598,6 +614,17 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
                                        {rows_host, rows_bytes}};
             sent = link.send_parts(kRunReply, parts, 4, lerr);
             ++windows;
+            break;
+        }
+        case kSlot: {
+            int32_t b = -1;
+            if (f.bytes != sizeof b || !link.recv_body(&b, sizeof b, lerr)) {
+                basalt::log::error("basalt node", "worker: a slot message of another size");
+                return 1;
+            }
+            std::string se;
+            if (b < 0 || b >= w.shape.slots) sticky = "slot " + std::to_string(b) + " of " + std::to_string(w.shape.slots);
+            else if (w.slot && !w.slot(b, se) && sticky.empty()) sticky = se;
             break;
         }
         case kCommit: {

@@ -44,8 +44,10 @@ int QfnEngine::node_open() {
     node_shape.hc = g.hc;
     node_shape.n_embd = g.n_embd;
     node_shape.n_vocab = n_vocab;
-    node_shape.max_t = basalt::models::qwen4exp::window_rows(o);
+    // the widest window that crosses the link: a solo window's (the slots take turns), whatever the batch windows' rows
+    node_shape.max_t = basalt::kernels::verify_window_rows(std::min(o.batch, 1), o.spec);
     node_shape.ctx = o.max_context;
+    node_shape.slots = std::max(1, o.batch);
     if (o.node_worker()) {
         ver.set_stage(o.node_cut, -1, hd, nullptr);
         ver.set_hand_from_link(true);
@@ -136,10 +138,21 @@ int QfnEngine::node_serve() {
     w.d_hist = d_hist;
     w.hist_slots = (int64_t) kHistSlots;
     w.shape = node_shape;
-    w.zero = [this](std::string& e) { return zero_slot(0, e); };
+    node_slot_ = 0;
+    w.slot = [this](int b, std::string& e) {
+        if (b != node_slot_ && solo_bound_ != nullptr) solo_leave(e);   // the next window binds the other slot's session
+        node_slot_ = b;
+        return true;
+    };
+    w.zero = [this](std::string& e) { return zero_slot(node_slot_, e); };
     // what the server does before a solo window (QfnEngine::solo_window): the round's adaptive swaps, a prompt's loan
     // coming back, the pool's counters
     w.begin = [this](std::string& e) {
+        // slot 0's windows run on the engine's own session, as one conversation's always did; another slot's on its view
+        if (node_slot_ > 0 && !solo_enter(node_slot_, 0)) {
+            e = "worker: slot " + std::to_string(node_slot_) + "'s windows could not start";
+            return false;
+        }
         if (!round_begin(1, e) || !finish_loan_return(!ver.loan_cpu_misses(), e)) return false;
         drive.d.layers = 0;
         drive.d.experts = 0;
@@ -155,9 +168,10 @@ int QfnEngine::node_serve() {
             e = "an adaptive refill failed";
             return false;
         }
-        make_view(rviews[0], 0);
-        sp.set_session(rviews[0]);
-        QfnRead rd(*this, &rviews[0], nullptr, 0);
+        const size_t s = (size_t) node_slot_;
+        make_view(rviews[s], node_slot_);
+        sp.set_session(rviews[s]);
+        QfnRead rd(*this, &rviews[s], nullptr, 0);
         loan_part_complete_ = false;
         return rd.lend(n_tokens, e);
     };
@@ -176,18 +190,18 @@ int QfnEngine::node_serve() {
         loan_part_complete_ = true;
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
-        return read_finish(0, hist, hist_tokens, e);
+        return read_finish(node_slot_, hist, hist_tokens, e);
     };
     // the stage's running state for the master's checkpoints (slot_running_state, slot_running_restored: one stage's part)
     w.state_bytes = [this]() -> size_t {
         std::vector<basalt::core::DeviceRegion> r;
         std::string e;
-        return stage_regions(0, 0, r, e) ? basalt::core::RunningState::sum(r) : 0;
+        return stage_regions(0, node_slot_, r, e) ? basalt::core::RunningState::sum(r) : 0;
     };
     w.state_save = [this](uint8_t* dst, std::string& e) {
         solo_leave(e);
         std::vector<basalt::core::DeviceRegion> r;
-        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e) || !stage_regions(0, 0, r, e)) return false;
+        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e) || !stage_regions(0, node_slot_, r, e)) return false;
         for (const basalt::core::DeviceRegion& x : r) {
             if (x.bytes != 0 && basalt::core::device_copy(dst, x.dev, x.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 e = "the running state could not be read back";
@@ -200,7 +214,7 @@ int QfnEngine::node_serve() {
     w.state_restore = [this](const uint8_t* src, int64_t pos, const int32_t* ple_prev, std::string& e) {
         solo_leave(e);
         std::vector<basalt::core::DeviceRegion> r;
-        if (!commit_settle(e) || !cards_idle("running state", e) || !stage_regions(0, 0, r, e)) return false;
+        if (!commit_settle(e) || !cards_idle("running state", e) || !stage_regions(0, node_slot_, r, e)) return false;
         for (const basalt::core::DeviceRegion& x : r) {
             if (x.bytes != 0 && basalt::core::device_copy(x.dev, src, x.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 e = "the running state could not be written";
@@ -210,7 +224,7 @@ int QfnEngine::node_serve() {
         }
         uint8_t head[kHeadBytes] = {};   // no picture: the two tokens before the position
         std::memcpy(head, ple_prev, 2 * sizeof(int32_t));
-        return slot_running_restored(0, pos, head, e);
+        return slot_running_restored(node_slot_, pos, head, e);
     };
     w.end = [this](std::string& e) {
         if (!drive.d.failed) return true;

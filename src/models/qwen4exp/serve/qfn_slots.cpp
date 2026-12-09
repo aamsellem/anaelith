@@ -56,7 +56,10 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             return false;
         }
     }
-    if (o.node_master() && !node_.zero(e)) return false;   // a two-node run: the worker's half of the sequence too
+    if (o.node_master()) {   // a two-node run: the worker's half of the sequence too
+        node_.set_slot(b);
+        if (!node_.zero(e)) return false;
+    }
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
@@ -282,6 +285,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     }
     if (!stage_regions(0, b, s.regions, e)) return false;
     if (o.node_master()) {   // a two-node run: the worker's half as it stands, in its buffer on this card
+        node_.set_slot(b);
         if (save && !node_.state_save(e)) return false;
         s.regions.push_back({node_.state_dev(), node_.state_bytes()});
     }
@@ -335,7 +339,9 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     }
     if (!cards_idle("running state", e)) return false;
     // a two-node run: the worker's half, which the checkpoint wrote into its buffer on this card, goes back to it
-    return !o.node_master() || node_.state_restore(pos, u.ple_prev, e);
+    if (!o.node_master()) return true;
+    node_.set_slot(b);
+    return node_.state_restore(pos, u.ple_prev, e);
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
@@ -675,6 +681,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
+        if (o.node_master()) node_.set_slot(b);   // the worker reads its layers into its own session of this slot
         QfnRead rd(*this, &view, ids, last);
         loan_part_complete_ = false;
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
@@ -763,7 +770,7 @@ bool QfnEngine::read_pause(std::string& e) {
 bool QfnEngine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     QfnRead rd(*this, nullptr, nullptr, 0);
     bool ok = rd.finish(hist, e, release_own);
-    if (o.node_master() && !node_.prompt_end(e)) ok = false;   // a two-node run: the worker's prompt buffers go back too
+    if (o.node_master() && !node_.prompt_end(e)) ok = false;   // a two-node run: the worker's prompt buffers go back too (the read's slot)
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

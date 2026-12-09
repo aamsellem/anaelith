@@ -34,6 +34,7 @@ struct NodeShape {
     int64_t hc = 0, n_embd = 0, n_vocab = 0;
     int max_t = 0;           ///< the rows of the widest window
     int64_t ctx = 0;         ///< the context both sessions are sized to
+    int slots = 1;           ///< the conversations each node keeps (--max-running): the same slot numbers on both
 };
 /// One end's hello. `role` is "master" or "worker"; a master expects exactly the worker's words for its own shape.
 std::string node_hello(const char* role, const NodeShape& s);
@@ -55,6 +56,9 @@ public:
     /// The next window's penalty histories as the host holds them: `rows` rows of `len` ids (kernels::penalty_rows);
     /// 0 rows: none. They ride with the window.
     void set_history(const int32_t* host_rows, int rows, int len);
+    /// The slot (conversation) the calls that follow are about: its windows, its prompt, its zero, its running state.
+    /// The worker is told when it changes, ahead of the next message, and works on its own session of that number.
+    void set_slot(int b) { slot_ = b; }
     /// The worker's session back to an empty sequence.
     bool zero(std::string& err);
     /// A prompt part read through the prompt path (prefill::Prefill's tail_send / tail_wait): `prompt_begin` before its
@@ -101,6 +105,8 @@ public:
 private:
     bool ask(uint16_t type, const basalt::platform::LinkPart* parts, size_t n, uint16_t want, basalt::platform::LinkFrame& f, std::string& err);
     bool ack(uint16_t type, const basalt::platform::LinkPart* parts, size_t n, std::string& err);
+    bool tell_slot(std::string& err);
+    int slot_ = 0, told_slot_ = 0;
 
     std::unique_ptr<basalt::platform::NodeLink> link_;
     NodeShape shape_;
@@ -134,6 +140,7 @@ struct NodeWorker {
     int32_t* d_hist = nullptr;                  ///< the penalty histories on the device, `hist_slots` ids
     int64_t hist_slots = 0;
     NodeShape shape;
+    std::function<bool(int slot, std::string&)> slot;   ///< the slot the messages that follow are about
     std::function<bool(std::string&)> zero;     ///< the session back to an empty sequence
     std::function<bool(std::string&)> begin;    ///< before a window: what the server does before one
     std::function<bool(std::string&)> end;      ///< after a window: what the server checks after one (the pool's failure)

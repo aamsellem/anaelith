@@ -241,7 +241,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const char* why = !o.serve ? "it runs with --serve"
                         : split_mode || o.gpus.cards.size() > 1 ? "each node runs one card (no --gpu-mode)"
                         : o.node_cut < 1 ? "--node-cut L says the worker's first layer, the same on both nodes"
-                        : o.batch > 1 ? "it takes one conversation at a time (--max-running 1)"
+                        : o.batch > 1 && basalt::core::exp_flag("node_slots", 0) == 0
+                              ? "it takes one conversation at a time (--max-running 1; --exp node_slots=1 tries the slots, which are not right yet)"
                         : !o.cvec_files.empty() ? "it carries no control vector yet"
                         : o.node_master() && !basalt::platform::parse_host_port(o.node_peer, h, p) ? "the master needs --node-peer HOST:PORT, the worker's address"
                         : o.node_worker() && !basalt::platform::parse_host_port(o.node_listen, h, p) ? "the worker needs --node-listen ADDR:PORT"

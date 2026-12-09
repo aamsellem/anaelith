@@ -194,7 +194,8 @@ int QfnEngine::init_verify() {
         return 1;
     }
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
-    turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    // (a two-node run's slots take turns too: a batch window does not cross the link yet, a solo window does)
+    turns = o.batch > 0 && (o.node_on() || !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
                           o.kv.c_str(), o.batch);

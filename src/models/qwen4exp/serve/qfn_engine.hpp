@@ -656,6 +656,7 @@ private:
         uint64_t rounds = 0, whole = 0, tails = 0, launched = 0, held = 0, b_rows = 0, b_kept = 0, b_done = 0;
     } probe_;
     bool pair_probe_ = false;
+    int node_slot_ = 0;   ///< a node worker: the slot the master's messages are about (NodeWorker::slot)
     void pair_probe_round(int64_t pos);
     void pair_probe_report();
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
