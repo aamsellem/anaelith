@@ -90,7 +90,8 @@ public:
     bool wait_commit(std::string& err) override;
     bool set_logit_bias(const std::vector<float>& bias, std::string& err) override;
     bool reserve_wide_sampler(std::string& err) override;
-    bool resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) override;
+    bool resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias, int32_t& token,
+                      std::string& err) override;
     bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) override;
     bool copy_logits(int t, float* host) override;
     const int32_t* top_ids() const override { return top_valid_ ? top_.data() : nullptr; }

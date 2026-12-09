@@ -28,7 +28,7 @@ enum : uint16_t {
     kError,          // text
     kLogitBias,      // n_vocab floats, or none to clear                                 -> kAck
     kWideSampler,    //                                                                  -> kAck
-    kResample,       // WireResample, n_vocab floats                                     -> kResampleReply
+    kResample,       // WireResample, its allow mask words and n_vocab bias floats if said -> kResampleReply
     kResampleReply,  // int32 token
     kLogprobs,       // WireLogprobs, picks[n]                                           -> kLogprobsReply
     kLogprobsReply,  // n * kLogprobStride floats
@@ -71,7 +71,7 @@ struct WireCommit {
     int32_t n_keep, parts;
 };
 struct WireResample {
-    int32_t t, pad;
+    int32_t t, parts;   // parts: 1 an allow mask follows, 2 a bias follows (both: the mask first)
     int64_t pos0;
 };
 struct WireLogprobs {
@@ -299,11 +299,20 @@ bool NodeMaster::set_logit_bias(const std::vector<float>& bias, std::string& err
 
 bool NodeMaster::reserve_wide_sampler(std::string& err) { return ack(kWideSampler, nullptr, 0, err); }
 
-bool NodeMaster::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
-    const WireResample q{t, 0, pos0};
-    const LinkPart parts[2] = {{&q, sizeof q}, {bias.data(), bias.size() * sizeof(float)}};
+bool NodeMaster::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias, int32_t& token,
+                              std::string& err) {
+    const size_t want_words = ((size_t) shape_.n_vocab + 31u) / 32u;
+    if (allow_mask != nullptr && n_words != want_words) {
+        err = "resample_row: a mask of another vocabulary";
+        return false;
+    }
+    const WireResample q{t, (allow_mask != nullptr ? 1 : 0) | (bias != nullptr ? 2 : 0), pos0};
+    LinkPart parts[3] = {{&q, sizeof q}};
+    size_t n = 1;
+    if (allow_mask != nullptr) parts[n++] = {allow_mask, want_words * sizeof(uint32_t)};
+    if (bias != nullptr) parts[n++] = {bias, (size_t) shape_.n_vocab * sizeof(float)};
     LinkFrame f;
-    if (!ask(kResample, parts, 2, kResampleReply, f, err)) return false;
+    if (!ask(kResample, parts, n, kResampleReply, f, err)) return false;
     if (f.bytes != sizeof token || !link_->recv_body(&token, sizeof token, err)) {
         err = "node link: a resample answer of another size";
         link_.reset();
@@ -523,6 +532,7 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
     } free_rows{rows_host, chunk_in, chunk_out, state_host};
     std::vector<int32_t> tokens((size_t) w.shape.max_t), out((size_t) w.shape.max_t), hist, picks;
     std::vector<float> floats;
+    std::vector<uint32_t> mask;
     std::string sticky;   // a commit that failed: it had no answer of its own, so the next answer carries it
     uint64_t windows = 0;
     basalt::log::info("basalt node", "worker: serving %s", link.peer().c_str());
@@ -629,14 +639,25 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
         }
         case kResample: {
             WireResample q{};
-            if (f.bytes != sizeof q + nv * sizeof(float) || !link.recv_body(&q, sizeof q, lerr)) {
+            const size_t words = (nv + 31u) / 32u;
+            if (f.bytes < sizeof q || !link.recv_body(&q, sizeof q, lerr)) {
+                basalt::log::error("basalt node", "worker: a short resample");
+                return 1;
+            }
+            const bool has_mask = (q.parts & 1) != 0, has_bias = (q.parts & 2) != 0;
+            if (f.bytes != sizeof q + (has_mask ? words * sizeof(uint32_t) : 0) + (has_bias ? nv * sizeof(float) : 0)) {
                 basalt::log::error("basalt node", "worker: a resample of another size");
                 return 1;
             }
-            floats.resize(nv);
-            if (!link.recv_body(floats.data(), nv * sizeof(float), lerr)) return 1;
+            mask.resize(has_mask ? words : 0);
+            if (has_mask && !link.recv_body(mask.data(), words * sizeof(uint32_t), lerr)) return 1;
+            floats.resize(has_bias ? nv : 0);
+            if (has_bias && !link.recv_body(floats.data(), nv * sizeof(float), lerr)) return 1;
             int32_t token = -1;
-            sent = w.ver->resample_row(q.t, q.pos0, floats, token, err) ? link.send(kResampleReply, &token, sizeof token, lerr) : reply_error(link, err, lerr);
+            sent = w.ver->resample_row(q.t, q.pos0, has_mask ? mask.data() : nullptr, has_mask ? words : 0,
+                                       has_bias ? floats.data() : nullptr, token, err)
+                       ? link.send(kResampleReply, &token, sizeof token, lerr)
+                       : reply_error(link, err, lerr);
             break;
         }
         case kLogprobs: {
