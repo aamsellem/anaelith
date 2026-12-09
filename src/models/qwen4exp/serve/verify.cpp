@@ -238,7 +238,9 @@ int QfnEngine::capture_windows() {
     }
     S = o.spec;
     S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
-    if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? basalt::core::kMtpChainMax : S_mtp) - 1);
+    pair_probe_ = mtp_on && !pipe_on && basalt::core::exp_flag("pair_probe", 0) != 0;
+    if (mtp_on && (pipe_want || pair_probe_ || S_mtp < S))
+        mtp.set_max_drafts((pipe_on || pair_probe_ ? basalt::core::kMtpChainMax : S_mtp) - 1);
     if (dm_on) {   // one MTP draft per round, its pre-head hidden captured for the block: in the graphs before prewarm
         mtp.set_max_drafts(1);
         mtp.set_capture_hidden(true);

@@ -248,7 +248,8 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
-    mtp.set_cum_th(solo_cum_.th());
+    if (pair_probe_) pair_probe_round(pos);
+    mtp.set_cum_th(pair_probe_ ? solo_cum_.th() * kPairChainScale : solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (solo_rule_on_) {
         // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
@@ -294,7 +295,75 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     solo_n_ = solo_chain_;
+    if (pair_probe_) {
+        // the chain runs on past the drafts the host took: the next window follows it on this card (their kernels must
+        // not share the card's SMs)
+        if (solo_chain_ > 0) ver.set_wait_event(mtp.done_event());
+        probe_.pos = pos;
+        probe_.n = std::min<int>(solo_chain_, (int) std::size(probe_.d));
+        std::copy_n(solo_draft_, probe_.n, probe_.d);
+        std::copy_n(solo_conf_, probe_.n, probe_.c);
+    }
     return {};
+}
+
+// The window that just ran (solo_pos_, solo_T_ rows, solo_kept_ kept, picks in solo_out) against the round that drafted
+// it and the chain's tail past it.
+void QfnEngine::pair_probe_round(int64_t pos) {
+    PairProbe& q = probe_;
+    const int T = solo_T_, a = solo_kept_ - 1;
+    // a held guess being scored: this window's tokens confirm its drafts while they match (row i's pick is the token at
+    // solo_pos_ + i + 1)
+    for (int i = 0; i <= a && q.b_pos >= 0; ++i) {
+        const int64_t at = solo_pos_ + i + 1;
+        if (at < q.b_pos) continue;
+        if (at == q.b_pos && q.b_at < q.b_n && solo_out[i] == q.b[q.b_at]) {
+            ++q.b_kept;
+            ++q.b_at;
+            ++q.b_pos;
+            if (q.b_at < q.b_n) continue;
+        }
+        q.b_pos = -1;   // a miss, or every draft confirmed
+        ++q.b_done;
+    }
+    if (q.pos != solo_pos_ || q.n < T - 1 || T < 2) {   // not that round's window (a first window, a suffix, a single row)
+        q.pos = -1;
+        return;
+    }
+    ++q.rounds;
+    const bool whole = a == T - 1;
+    q.whole += whole ? 1 : 0;
+    const int cap = (int) std::size(q.d);
+    const int all = std::min(cap, mtp.draft_more(q.n, q.d + q.n, q.c + q.n));   // what the chain has made since
+    q.pos = -1;
+    if (all <= T) return;   // no draft past the guess itself
+    ++q.tails;
+    const basalt::core::DraftCumTable tab = draft_table();
+    if (!basalt::core::draft_keep(tab, q.c, T - 1, kPairTheta)) return;   // the window itself too unsure to bet on
+    int tb = 1;
+    while (tb < S_mtp && T - 1 + tb < all && basalt::core::draft_keep(tab, q.c + T, tb - 1, solo_cum_.th())) ++tb;
+    if (tb < 2) return;
+    ++q.launched;
+    q.b_rows += (uint64_t) tb;
+    if (!whole || solo_out[a] != q.d[T - 1]) return;   // the guess missed: the first stage would be put back
+    ++q.held;
+    if (q.b_pos >= 0) ++q.b_done;   // (the one before it never got scored to its end)
+    q.b_n = tb - 1;
+    q.b_at = 0;
+    q.b_pos = pos + 1;   // its first token is this round's anchor, at `pos`; its drafts follow
+    std::copy_n(q.d + T, q.b_n, q.b);
+}
+
+void QfnEngine::pair_probe_report() {
+    const PairProbe& q = probe_;
+    if (!pair_probe_ || q.rounds == 0) return;
+    const double l = (double) std::max<uint64_t>(1, q.launched), h = (double) std::max<uint64_t>(1, q.held);
+    basalt::log::info("basalt node", "pair probe: %llu drafted windows, %.0f%% kept whole, a tail past the window in %.0f%%; the pairing rule "
+                      "launches %llu next windows (%.0f%%, %.2f rows each), %llu held (%.0f%% of those launched), and a held one "
+                      "keeps %.2f of its drafts (so %.2f tokens)",
+                      (unsigned long long) q.rounds, 100.0 * (double) q.whole / (double) q.rounds, 100.0 * (double) q.tails / (double) q.rounds,
+                      (unsigned long long) q.launched, 100.0 * (double) q.launched / (double) q.rounds, (double) q.b_rows / l,
+                      (unsigned long long) q.held, 100.0 * (double) q.held / l, (double) q.b_kept / h, (double) q.b_kept / h + 1.0);
 }
 
 // the block drafter: the window's kept rows join its context, then one block from the anchor

@@ -641,6 +641,23 @@ private:
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    /// --exp pair_probe=1 (measurement only, nothing is launched): what pipelined windows would get on this run.  The
+    /// chain runs on past its window (kPairChainScale); each round notes whether the old pairing rule would have
+    /// launched the next window from the chain's tail, whether that guess held, and how many of its drafts the
+    /// tokens decoded since then confirm.
+    struct PairProbe {
+        int64_t pos = -1;       ///< the round's anchor position (the window it drafts for starts there)
+        int n = 0;              ///< the drafts the host took at the round (the window's)
+        int32_t d[basalt::core::kMtpChainMax + 16] = {};
+        float c[basalt::core::kMtpChainMax + 16] = {};
+        int64_t b_pos = -1;     ///< a held guess being scored: the position of its next unconfirmed draft
+        int b_at = 0, b_n = 0;  ///< and that draft's index in `b`, of `b_n`
+        int32_t b[basalt::core::kMtpChainMax + 16] = {};
+        uint64_t rounds = 0, whole = 0, tails = 0, launched = 0, held = 0, b_rows = 0, b_kept = 0, b_done = 0;
+    } probe_;
+    bool pair_probe_ = false;
+    void pair_probe_round(int64_t pos);
+    void pair_probe_report();
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;
