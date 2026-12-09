@@ -202,12 +202,16 @@ int QfnEngine::node_serve() {
         solo_leave(e);
         std::vector<basalt::core::DeviceRegion> r;
         if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e) || !stage_regions(0, node_slot_, r, e)) return false;
+        size_t at = 0;
         for (const basalt::core::DeviceRegion& x : r) {
             if (x.bytes != 0 && basalt::core::device_copy(dst, x.dev, x.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                e = "the running state could not be read back";
+                (void) cudaGetLastError();   // the failure is this message's: a window after it must not find it latched
+                e = "the running state could not be read back (slot " + std::to_string(node_slot_) + ", region " + std::to_string(at) +
+                    " of " + std::to_string(r.size()) + ", " + std::to_string(x.bytes) + " bytes)";
                 return false;
             }
             dst += x.bytes;
+            ++at;
         }
         return true;
     };

@@ -77,10 +77,12 @@ reused:
 
 Its limits, each forced or refused at start:
 
-- one conversation at a time. The slots are started (`--exp node_slots=1` with `--max-running N` on both nodes: the
-  slots take turns, each window a solo window on its slot's session, which the master names to the worker ahead of it
-  in a slot message with no answer) and not right yet: a second slot's first window fails on the worker and a slot's
-  turns run at a tenth of the speed;
+- several conversations (`--max-running N`, the same on both nodes: the hellos compare it) take turns. Each one's
+  window is a solo window on its slot's session, which the master names to the worker ahead of it in a slot message
+  with no answer. Two conversations at once give the text each gives alone (two Olares Ones, every expert on the CPU
+  pool, no prompt cache: 2 x 400 tokens, twice), and with 8.6K-token prompts read through the prompt path and the
+  prompt cache on, each finds the code hidden in its own document. A batch window does not cross the link yet, so the
+  conversations share one stream's speed (two at once: about 150 tokens a second in all, against 186 for one);
 - no parking or cells: the checkpoint holds both halves' running state (the worker's rows travel to the master on a save and back on a
   restore), but a parked conversation would need the worker's cells too, so one that returns after another is read again (its tokens
   then differ from a restored one's at rounding, as any conversation read again does);

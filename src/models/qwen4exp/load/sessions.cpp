@@ -226,7 +226,7 @@ int sessions(Context& context) {
         basalt::core::qsa_set_kv_elastic(0);   // qsa_state_bytes drops the K/V pools from an elastic state's size
         for (size_t k = 0; k <= stages.size() && o.batch > 0; ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
-            const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+            const int64_t lo = k == 0 ? (o.node_worker() ? o.node_cut : 0) : stages[k - 1]->lb;   // (a node worker's layers start at the cut)
             const int64_t hi = k == 0 ? split_at[0] : stages[k - 1]->le;
             const basalt::core::OnDevice on_k(dev);
             size_t fb = 0, tb = 0;
@@ -353,7 +353,7 @@ int sessions(Context& context) {
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
-            const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+            const int64_t lo = k == 0 ? (o.node_worker() ? o.node_cut : 0) : stages[k - 1]->lb;   // (a node worker's layers start at the cut)
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const basalt::core::OnDevice on_k(dev);
             uint64_t total = 0;
