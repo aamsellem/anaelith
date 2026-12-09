@@ -90,6 +90,13 @@ public:
                                              std::string& err) = 0;
 };
 
+/// One link made of two: frames leave on `out` and arrive on `in`, each direction on its own connection opened by
+/// the side that sends on it. A node that sits behind a relay it cannot configure (an Olares app's exposed port, a
+/// pod network with a smaller MTU) then only ever receives a stream that was opened towards it: the bulk of each
+/// direction lands on the relay of the node it goes to, and what flows back on each connection is acknowledgements.
+/// `peer` and `counts` describe both. Null when either is.
+std::unique_ptr<NodeLink> pair_links(std::unique_ptr<NodeLink> out, std::unique_ptr<NodeLink> in);
+
 /// "host:port" into its two halves ("[::1]:8092" for an IPv6 literal). False when there is no port or it is not one.
 bool parse_host_port(const std::string& s, std::string& host, int& port);
 

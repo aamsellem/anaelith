@@ -27,6 +27,13 @@ process, and the first stage's verifier takes a `core::StageRemote` (`set_remote
 
 Both say the pack, the cut and the shape in their hellos and refuse a run whose halves differ.
 
+With `--node-back ADDR:PORT` on both (the master's address to listen on, the worker's to connect to), the worker's
+answers come back on a second connection that the worker opens to the master. Each direction's bulk is then received by
+the node it goes to, which is what two nodes inside pods need: an Olares app receives a TCP stream on an exposed port
+through Envoy on the host at full size, but a stream opened from a pod comes back into it in packets cut to the pod
+network's MTU (1,480 bytes), which the Thunderbolt driver handles one at a time on the CPU (about 0.5 GB/s against
+2.6 host to host). Without it, one connection carries both directions.
+
 A window is one round trip (`serve/node_stage.hpp`):
 
 | Direction | What | Size |

@@ -136,7 +136,10 @@ struct Options : CommonOptions {
     /// drafter and the server and connects to `node_peer` (HOST:PORT); "worker" runs layers [node_cut, n) and the head
     /// and listens on `node_listen` (ADDR:PORT). Empty: one machine. `node_spin_us`: a receive polls the link that long
     /// before it sleeps.
-    std::string node_role, node_peer, node_listen;
+    /// `node_back` (ADDR:PORT), on both nodes or neither: the worker's answers come back on a second connection that
+    /// the worker opens to the master, the master listening on it, so each direction's bulk is received by the node it
+    /// goes to (two nodes in pods behind exposed ports, docs/architecture/two-node.md). Empty: one connection.
+    std::string node_role, node_peer, node_listen, node_back;
     int64_t node_cut = 0;
     int node_spin_us = 200;
     bool node_on() const { return !node_role.empty(); }

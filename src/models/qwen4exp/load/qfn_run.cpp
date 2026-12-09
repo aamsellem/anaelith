@@ -245,6 +245,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                         : !o.cvec_files.empty() ? "it carries no control vector yet"
                         : o.node_master() && !basalt::platform::parse_host_port(o.node_peer, h, p) ? "the master needs --node-peer HOST:PORT, the worker's address"
                         : o.node_worker() && !basalt::platform::parse_host_port(o.node_listen, h, p) ? "the worker needs --node-listen ADDR:PORT"
+                        : !o.node_back.empty() && !basalt::platform::parse_host_port(o.node_back, h, p) ? "--node-back takes ADDR:PORT (the master's to listen on, the worker's to connect to)"
                         : nullptr;
         if (why != nullptr) {
             basalt::log::error("basalt generate", "--node-role %s: %s", o.node_role.c_str(), why);

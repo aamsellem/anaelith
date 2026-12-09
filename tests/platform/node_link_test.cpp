@@ -147,6 +147,42 @@ int main() {
             check(!p.master->recv_head(f, e) && e.find("gone") != std::string::npos, "a peer that left is named as gone" + tag);
         }
     }
+    {   // two connections as one link (--node-back): the master sends on its own and reads what the worker opened
+        LinkOptions opt;
+        opt.timeout_ms = 5000;
+        Pair fwd = open_pair(opt), back = open_pair(opt);   // fwd: master -> worker; back: opened by the worker
+        check(fwd.master && fwd.worker && back.master && back.worker, "two pairs open" + (fwd.err + back.err));
+        if (fwd.master && fwd.worker && back.master && back.worker) {
+            // the master sends on fwd and receives on back (opened from the worker's side: back.master is the worker's out)
+            std::unique_ptr<NodeLink> master = basalt::platform::pair_links(std::move(fwd.master), std::move(back.worker));
+            std::unique_ptr<NodeLink> worker = basalt::platform::pair_links(std::move(back.master), std::move(fwd.worker));
+            check(master && worker && !basalt::platform::pair_links(nullptr, nullptr), "pair_links joins two and refuses a missing one");
+            const size_t sizes[] = {0, 7, 65536 + 3, (size_t) 5 << 20};
+            std::string werr;
+            std::thread echo([&] {
+                std::vector<uint8_t> buf;
+                for (size_t i = 0; i < std::size(sizes); ++i) {
+                    LinkFrame f;
+                    if (!worker->recv(f, buf, werr) || !worker->send((uint16_t) (f.type + 1), buf.data(), buf.size(), werr)) return;
+                }
+            });
+            bool all = true;
+            std::string err;
+            for (size_t i = 0; i < std::size(sizes) && all; ++i) {
+                const std::vector<uint8_t> out = pattern(sizes[i], (uint32_t) (100 + i));
+                LinkFrame f;
+                std::vector<uint8_t> got;
+                all = master->send((uint16_t) (10 + i), out.data(), out.size(), err) && master->recv(f, got, err) && f.type == 11 + i &&
+                      f.seq == i && got == out;
+            }
+            echo.join();
+            const basalt::platform::LinkCounts n = master->counts();
+            check(all && werr.empty(), "frames go out on one connection and come back whole on the other" + (err.empty() ? "" : ": " + err) + werr);
+            check(n.frames_out == std::size(sizes) && n.frames_in == std::size(sizes) && n.bytes_out == n.bytes_in,
+                  "the joined link counts what left on one and arrived on the other");
+            check(master->peer().find("back from") != std::string::npos, "its peer names both connections");
+        }
+    }
     {   // nobody listening: connect fails with the address in the message
         std::string lerr, e, saw;
         std::unique_ptr<NodeListener> l = NodeListener::open("127.0.0.1", 0, lerr);

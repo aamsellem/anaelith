@@ -28,6 +28,31 @@ bool NodeLink::recv(LinkFrame& f, std::vector<uint8_t>& payload, std::string& er
     return f.bytes == 0 || recv_body(payload.data(), payload.size(), err);
 }
 
+namespace {
+class PairLink final : public NodeLink {
+public:
+    PairLink(std::unique_ptr<NodeLink> out, std::unique_ptr<NodeLink> in) : out_(std::move(out)), in_(std::move(in)) {}
+    bool send_parts(uint16_t type, const LinkPart* parts, size_t n_parts, std::string& err) override {
+        return out_->send_parts(type, parts, n_parts, err);
+    }
+    bool recv_head(LinkFrame& f, std::string& err) override { return in_->recv_head(f, err); }
+    bool recv_body(void* dst, size_t bytes, std::string& err) override { return in_->recv_body(dst, bytes, err); }
+    LinkCounts counts() const override {
+        const LinkCounts o = out_->counts(), i = in_->counts();
+        return {o.frames_out, o.bytes_out, i.frames_in, i.bytes_in};
+    }
+    std::string peer() const override { return out_->peer() + " (back from " + in_->peer() + ")"; }
+
+private:
+    std::unique_ptr<NodeLink> out_, in_;
+};
+}  // namespace
+
+std::unique_ptr<NodeLink> pair_links(std::unique_ptr<NodeLink> out, std::unique_ptr<NodeLink> in) {
+    if (!out || !in) return nullptr;
+    return std::make_unique<PairLink>(std::move(out), std::move(in));
+}
+
 bool parse_host_port(const std::string& s, std::string& host, int& port) {
     const size_t colon = s.rfind(':');
     if (colon == std::string::npos || colon + 1 >= s.size()) return false;

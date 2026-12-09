@@ -59,6 +59,18 @@ int QfnEngine::node_open() {
     basalt::platform::LinkOptions lo;
     lo.spin_us = o.node_spin_us;
     lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk; a dead one closes the link
+    // --node-back: the worker's answers come back on a connection it opens here once this one's is accepted
+    std::unique_ptr<basalt::platform::NodeListener> back;
+    if (!o.node_back.empty()) {
+        std::string bh;
+        int bp = 0;
+        (void) basalt::platform::parse_host_port(o.node_back, bh, bp);   // checked at start
+        back = basalt::platform::NodeListener::open(bh, bp, lerr);
+        if (!back) {
+            basalt::log::error("basalt node", "master: %s", lerr.c_str());
+            return 1;
+        }
+    }
     // the worker listens once its own load is done, which may be after this one's: ask until it answers
     std::unique_ptr<basalt::platform::NodeLink> link;
     const auto t0 = std::chrono::steady_clock::now();
@@ -77,6 +89,16 @@ int QfnEngine::node_open() {
         basalt::log::error("basalt node", "the worker at %s does not hold this run's other half:\n  it says   %s\n  expected  %s", o.node_peer.c_str(),
                            hello.c_str(), want.c_str());
         return 1;
+    }
+    if (back) {
+        std::string back_hello;
+        std::unique_ptr<basalt::platform::NodeLink> in = back->accept(lo, node_hello("master", node_shape), back_hello, lerr);
+        if (!in || back_hello != want) {
+            basalt::log::error("basalt node", "no return connection from the worker on %s: %s", o.node_back.c_str(),
+                               in ? ("it says " + back_hello).c_str() : lerr.c_str());
+            return 1;
+        }
+        link = basalt::platform::pair_links(std::move(link), std::move(in));
     }
     if (!node_.open(std::move(link), node_shape, hh, lerr)) {
         basalt::log::error("basalt node", "%s", lerr.c_str());
@@ -208,6 +230,24 @@ int QfnEngine::node_serve() {
         if (hello != want) {   // the master compares too and says why it stops; this end only declines to serve it
             basalt::log::warn("basalt node", "worker: %s holds another run's half (%s), not served", link->peer().c_str(), hello.c_str());
             continue;
+        }
+        if (!o.node_back.empty()) {   // the answers go back on a connection this end opens to the master
+            std::string bh, back_hello;
+            int bp = 0;
+            (void) basalt::platform::parse_host_port(o.node_back, bh, bp);   // checked at start
+            basalt::platform::LinkOptions bo = lo;
+            bo.timeout_ms = 600000;   // its sends wait for the master as the master waits for this end; a refused connect fails at once
+            std::unique_ptr<basalt::platform::NodeLink> out;
+            for (int tries = 0; tries < 15 && !out; ++tries) {
+                out = basalt::platform::NodeLink::connect(bh, bp, bo, mine, back_hello, lerr);
+                if (!out) std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+            if (!out || back_hello != want) {
+                basalt::log::warn("basalt node", "worker: no return connection to %s (%s), not served", o.node_back.c_str(),
+                                  out ? back_hello.c_str() : lerr.c_str());
+                continue;
+            }
+            link = basalt::platform::pair_links(std::move(out), std::move(link));
         }
         (void) node_worker_serve(*link, w);
     }

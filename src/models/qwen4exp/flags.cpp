@@ -84,6 +84,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--node-peer") o.node_peer = args.next("--node-peer");
     else if (a == "--node-listen") o.node_listen = args.next("--node-listen");
+    else if (a == "--node-back") o.node_back = args.next("--node-back");
     else if (a == "--node-cut") o.node_cut = std::atoll(args.next("--node-cut"));
     else if (a == "--node-spin-us") o.node_spin_us = std::max(0, std::atoi(args.next("--node-spin-us")));
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
