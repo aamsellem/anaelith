@@ -66,6 +66,15 @@ A prompt chunk crosses as a window does, with more rows: the first stage's rows 
 after the last layer back for the drafter's K/V. The master sends chunk i once the worker has answered chunk i-1, so the worker
 reads one chunk while the master reads the next one's first layers (`Prefill::tail_send`, `tail_wait`, `run_handed`).
 
+The auto prompt chunk stops at 8,192 tokens on a two-node run: one chunk of the whole prompt leaves nothing to overlap.
+Two Olares Ones over Thunderbolt (Qwen3.8-FN-UD-IQ3_XXS, cut 24, `--resident-experts`), a prompt read warm, nothing
+reused:
+
+| Prompt | One machine | Two, one chunk | Two, chunks of 8,192 |
+| --- | ---: | ---: | ---: |
+| 16,672 tokens | 3.57 s | 4.45 s | 3.32 to 3.57 s |
+| 49,966 tokens | 10.9 to 11.5 s | | 8.6 to 8.8 s |
+
 Its limits, each forced or refused at start:
 
 - one conversation at a time (no slots);

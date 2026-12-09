@@ -117,7 +117,12 @@ int QfnEngine::init_prompt() {
             }
             // the largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend, under
             // the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192)
-            return engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
+            // A two-node run reads chunk i on the worker while the master reads chunk i + 1 (Prefill::tail_send): one
+            // chunk of the whole prompt leaves nothing to overlap, so the auto chunk stops at kNodeAutoChunk there
+            // (measured, a 16.7K-token prompt over two machines: 4.45 s in one chunk, 3.4 s in chunks of 8192).
+            constexpr int64_t kNodeAutoChunk = 8192;
+            const int64_t ceiling = o.node_on() ? std::min<int64_t>(auto_ceiling, kNodeAutoChunk) : auto_ceiling;
+            return engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
         };
         const int64_t chunk = scan(nullptr);
         // A small card in a layer split caps every stage's chunk.  Named when it bites, so the regression is one
