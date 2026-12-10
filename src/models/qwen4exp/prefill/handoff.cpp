@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <string>
 #include <future>
 
@@ -18,9 +19,28 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_dma += iss_dma;
     }
     owner.stats_.tokens += T;
+    // the rows leave the chunk in FP32: to the next stage, to the chunk callback, or kept for the next run
+    if (owner.next_ != nullptr || owner.on_chunk || owner.tail_elsewhere_) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it
+    if (owner.tail_elsewhere_) {   // a two-node run: the later stages are another process's, the rows cross a link
+        if (!owner.tail_send || !owner.tail_wait || T > m.hand_rows || m.hand[owner.hand_buf_] == nullptr) {
+            err = "prefill: this stage's later layers run in another process and no link was given for the chunk";
+            return -1;
+        }
+        float* h = m.hand[owner.hand_buf_];
+        if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+            cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: the hand-off to the other node: ") + cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
+        // the chunk before has been read there (while this one was read here), then this one leaves
+        if (!owner.tail_wait(err) || !owner.tail_send(tokens + c0, T, p0, h, single_chunk, err)) return -1;
+        owner.hand_buf_ ^= 1;
+        return 0;   // the other process's last stage reports the chunk
+    }
     if (owner.next_ != nullptr) {
         if (T > m.hand_rows || m.hand[owner.hand_buf_] == nullptr) {
             err = "prefill: the layer split's hand-off buffers are too small for the chunk";

@@ -16,6 +16,10 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include <exception>
 #include <string>
 
@@ -25,6 +29,7 @@ using namespace verify_detail;
 // post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l) {
     using namespace basalt::kernels;
+    if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
     const int n = T;
     const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
@@ -49,10 +54,29 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
     };
+    // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
+    // or company (expert_tile.cuh), so the same entry gives the same row on every path below
+    const int tty = v_.tile_type(l);
+    auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
+                     const int32_t* gt, float* dst_buf) {
+        const auto& f = lay.fmt[(size_t) l];
+        basalt::kernels::moe::Experts ex;
+        ex.n_expert = (int) g.n_expert;
+        ex.hidden = (int) f.n_embd;
+        ex.ff = (int) f.n_ff;
+        ex.type = tty;
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+        basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+        basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
+    };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+        // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
+        // layer's activation kind (as native_expert_act_rows)
+        const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
@@ -101,7 +125,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
-        if (glue_on) {
+        if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
+            v_.landed_glue_ = false;
+            PdlScope ps(false);
+            tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
+        } else if (glue_on) {
             DmGlueArgs ga;
             ga.ids = v_.ids_; ga.ptab = v_.dm_->ptab0 + l * g.n_expert;
             ga.n_tok = n; ga.k = (int) K; ga.n_expert = (int) g.n_expert;
@@ -113,27 +141,26 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0) {
+        } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
-        }
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
-            cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
-            PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+                                  gx, v_.hit_scratch_, parts_out, cs);
         }
         stamp(l, 20);
         stamp(l, 21);
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        if (tty != 0) {
+            PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
+            tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
+        } else {
+            grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        }
         stamp(l, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
@@ -144,20 +171,25 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, hit_out);
+        if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
+        else grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
-        {   // stage them with a copy kernel, then point at staging
+        {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
+            const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
         }
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+        if (tty != 0) tiles(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, hit_out);
+        else grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
@@ -192,6 +224,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+        // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
+        // wide window keeps the kernel, whose work the read would repeat per token
+        comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
@@ -203,14 +239,53 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
     }
     stamp(l, 24);
+    return layer_tail(l);
+}
+
+void Verifier::WindowRecorder::flush_comb() {
+    comb_def = false;
+    basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
+}
+
+// the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
+bool Verifier::WindowRecorder::layer_tail(int64_t l) {
+    using namespace basalt::kernels;
+    const int n = T;
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs, CvecSwitch::rows);
         }
-    } else if (cvec().covers(l)) {
-        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
+    } else if (cvec().covers(l)) {   // each window row as its request asked (cvec_set_rows)
+        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs, CvecSwitch::rows);
     }
+    return true;
+}
+
+// a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
+bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
+    using namespace basalt::kernels;
+    const int n = T;
+    const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                    *wd = need(v, "ffn_down.weight", err);
+    if (!wg || !wu || !wd) return false;
+    if (!native_of(wg, v.name("ffn_gate.weight"), err) || !native_of(wu, v.name("ffn_up.weight"), err) ||
+        !native_of(wd, v.name("ffn_down.weight"), err))
+        return false;
+    NativeSharedWeights nsw;
+    nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
+    nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
+    nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
+    nsw.q8_1 = v_.xq_;
+    try {
+        PdlScope psh(false);
+        native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.bo_, N, g.n_ff, cs);
+    } catch (const std::exception& e) {
+        err = std::string("verify dense feed-forward: ") + e.what();
+        return false;
+    }
+    stamp(l, 18);
     return true;
 }
 

@@ -1,83 +1,18 @@
-// include/basalt/core/ram_load.hpp - reads experts into RAM and pins them, for every model's RAM tier.
+// include/basalt/core/ram_load.hpp - RAM for the experts of a model's RAM tier: allocation, pinning and sizing.
 //
-// A model supplies only a layout: where each blob lands, as runs grouped so one thread reads a group at a time.
-// Two layouts are here (ram_arena_runs, ram_layer_runs); a new model picks one or adds its own.  Lookup of a placed
-// blob stays with the model.
+// The bytes are read into it by the loader (loader.hpp).  Lookup of a placed blob stays with the model.
 #pragma once
-
-#include "basalt/core/load_progress.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
+namespace basalt::platform {
+struct HostMemory;
+}
+
 namespace basalt::core {
-
-/// Consecutive blobs, adjacent in both the file and RAM.
-struct RamRun {
-    uint8_t* dst = nullptr;   ///< where they land; null: RamLoad::sink takes them
-    uint64_t file_pos = 0;
-    uint64_t bytes = 0;
-    uint64_t blob_bytes = 0;
-    int64_t first = 0;        ///< the first blob's expert id
-    int64_t count = 0;
-    uint64_t progress = 0;    ///< what the run adds to the bar
-};
-
-/// Where each layer's blobs sit in the file.
-struct RamGrid {
-    int64_t n_layers = 0;
-    int64_t n_expert = 0;
-    uint64_t file_base = 0;
-    std::vector<uint64_t> layer_offset;
-    std::vector<uint64_t> blob_bytes;
-    uint64_t file_pos(int64_t layer, int64_t expert) const {
-        return file_base + layer_offset[(size_t) layer] + (uint64_t) expert * blob_bytes[(size_t) layer];
-    }
-};
-
-/// Appends a blob to `runs`, extending the last run when it is adjacent in both the file and RAM.
-void add_ram_blob(std::vector<RamRun>& runs, uint8_t* dst, uint64_t file_pos, uint64_t blob_bytes, int64_t expert,
-                  uint64_t progress);
-
-/// Layout: one arena.  `offsets[layer * n_expert + expert]` is a blob's place, `no_place` for one not kept here;
-/// blobs flagged in `no_bar` are not counted by the bar.  One group per layer.
-std::vector<std::vector<RamRun>> ram_arena_runs(const RamGrid& grid, uint8_t* base, const std::vector<uint64_t>& offsets,
-                                                uint64_t no_place, const std::vector<uint8_t>& no_bar);
-
-/// Layout: one span per layer.  `slots[layer * n_expert + expert]` is a blob's slot in its layer's span, or -1;
-/// `sunk` (when not empty) marks the blobs that go to RamLoad::sink.  One group per layer.
-std::vector<std::vector<RamRun>> ram_layer_runs(const RamGrid& grid, const std::vector<uint8_t*>& spans,
-                                                const std::vector<int32_t>& slots, const std::vector<int32_t>& sunk);
-
-struct RamLoad {
-    int fd = -1;              ///< open on the file the runs' positions refer to
-    bool unbuffered = true;   ///< read around the OS file cache where the platform can
-    bool stage_pinned = false;   ///< sinks copy to a device, so their staging is pinned
-    int threads = 1;
-    uint64_t chunk = 16ull << 20;
-    LoadProgress* progress = nullptr;   ///< the caller finishes it, once the pin is done too
-    std::vector<std::vector<RamRun>> groups;
-
-    /// Before a group that will not be read unbuffered.
-    std::function<void(int64_t group, const std::vector<RamRun>& runs)> read_ahead;
-    /// Places what the unbuffered reads did not (`done` bytes did land); default: reads `fd`.
-    std::function<bool(int64_t group, const RamRun& run, uint64_t done, std::string& err)> fallback;
-    /// Takes a run with no destination.
-    std::function<bool(int64_t group, const RamRun& run, const uint8_t* bytes, std::string& err)> sink;
-    /// After a group: `done` groups so far, `copied` bytes so far, whether the fallback was used.
-    std::function<bool(int64_t group, int64_t done, uint64_t copied, bool fell_back, std::string& err)> after_group;
-};
-
-struct RamLoadStats {
-    uint64_t copied = 0;
-    uint64_t unbuffered = 0;   ///< of `copied`
-    double seconds = 0.0;
-};
-
-/// Reads every run on `threads` threads; false with `err` on the first failure.
-bool read_ram_runs(const RamLoad& load, RamLoadStats& stats, std::string& err);
 
 /// What a pin got.  A range the driver refuses is pinned slice by slice when it has slice bounds, below the shared-memory
 /// budget; what stays unpinned is locked in the working set.
@@ -112,8 +47,9 @@ public:
     RamAllocation& operator=(RamAllocation&& other) noexcept;
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
-    /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.
-    bool allocate(uint64_t bytes, bool pin = true);
+    /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -129,6 +65,18 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
                const uint8_t** device = nullptr);
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
 
+/// Keeps [base, base + bytes) of backed host memory that the CPU reads (an n-gram table: RamTable) in physical memory. Where the driver's registration is unbounded it page-locks the range, which no locked-memory limit
+/// of the process caps; where registration draws on an adapter's shared-memory budget, which the expert tiers are
+/// sized against, the working set holds it. Call it on a thread whose current device is the main card, before
+/// anything is sized from that card's free memory: a registration takes pin_mapping_bytes on every card. False when
+/// the range is not held, with the refusal in `note`.
+bool hold_ram(void* base, uint64_t bytes, std::string& note);
+/// Lets go of a range hold_ram holds, before it is freed.
+void release_ram(void* base, uint64_t bytes);
+/// Where a card reads a range hold_ram holds, `base` its start: the registration's device address, or nullptr where
+/// the hold is not a registration with the driver (a card that wants the bytes then registers them itself).
+const uint8_t* held_ram_device(const void* base);
+
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
@@ -139,6 +87,20 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vec
 /// that pins counts it with them.
 inline uint64_t pin_tracking_bytes(uint64_t pinned) { return pinned / 36; }
 
+/// VRAM every card's context keeps for `pinned` bytes of registered host memory (its page tables: 8 bytes a 4 KiB page),
+/// whether the context was made before the registration or after it.
+inline uint64_t pin_mapping_bytes(uint64_t pinned) { return pinned / 512; }
+
+/// Host memory an engine takes after its RAM tier has read the free RAM: the CUDA runtime's own host memory for the graphs it
+/// captures, the first request's buffers, the second card's context.  The tier's plan leaves it free beside the reserve; the
+/// serving RAM guard still holds the reserve alone, so the settled free RAM is above the guard and not on it.  Without it a
+/// box with little RAM would start at or below its guard.
+inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
+
+/// The reserve a RAM tier is sized against: the free RAM the user asked for (`reserve`, the guard's line) and the
+/// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
+inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + kPostPlanHostBytes : 0; }
+
 /// The bytes a RAM tier or copy of experts may take with `avail` bytes available: everything above `reserve`, less the
 /// driver's tracking of its pages when it is `pinned`.  Every model sizes its tier with this, after it has allocated
 /// (or held the RAM of) the host buffers it takes later, and with the file cache's keep (file_cache_keep) in `reserve`
@@ -146,6 +108,20 @@ inline uint64_t pin_tracking_bytes(uint64_t pinned) { return pinned / 36; }
 inline uint64_t ram_tier_room(uint64_t avail, uint64_t reserve, bool pinned) {
     const uint64_t above = avail > reserve ? avail - reserve : 0;
     return pinned ? above - (above + 36) / 37 : above;
+}
+
+/// The bytes of experts a tier or copy of experts may pack into `room_bytes` when `spare_bytes` of free places, none
+/// larger than `max_spare_blob`, live beside them: `budget_bytes` when the room has that beside it, so a budget with
+/// room to spare keeps every expert it was given, else the room minus the places: the places stay whole beside the
+/// pack, and the coldest experts of the pack are the ones left to the file.  `budget_bytes` unchanged when the room
+/// holds the places and at most one place beside them: such a room funds no places whatever the pack does, since the
+/// check that follows reads the free RAM again and a little lower, and the caller reports them lost.
+inline uint64_t ram_tier_pack_bytes(uint64_t budget_bytes, uint64_t room_bytes, uint64_t spare_bytes,
+                                   uint64_t max_spare_blob) {
+    if (spare_bytes == 0 || spare_bytes >= room_bytes) return budget_bytes;   // no places, or no room for them
+    const uint64_t fits = room_bytes - spare_bytes;
+    if (fits <= max_spare_blob) return budget_bytes;   // the places alone fill the room
+    return budget_bytes < fits ? budget_bytes : fits;
 }
 
 /// What the experts a RAM tier leaves in the file read through the OS file cache, which must keep them for as long as
@@ -173,20 +149,38 @@ inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t want_bytes, const
 /// The RAM a tier sized by ram_tier_room(avail, reserve, pinned) also leaves free, toward `want_bytes` of experts: 0
 /// when they all fit, else the file cache's floor for the ones left in the file.  That share depends on the floor, so
 /// the iteration starts from all of them in the file and only goes down: the floor it ends on never undercounts.
+/// The keep is at most what the tier is short of: every byte of it moves an expert into the file, so a larger keep
+/// would leave more experts in the file to make room for the cache than RAM lacks, and fill that cache with them.
 inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, uint64_t want_bytes, const FileCache& c) {
-    if (want_bytes <= ram_tier_room(avail, reserve, pinned)) return 0;
+    const uint64_t bare = ram_tier_room(avail, reserve, pinned);
+    if (want_bytes <= bare) return 0;
     uint64_t file = want_bytes, keep = 0;
     for (int i = 0; i < 16; ++i) {
         keep = file_cache_floor(file, want_bytes, c);
         const uint64_t room = ram_tier_room(avail, reserve + keep, pinned);
         file = want_bytes - (room < want_bytes ? room : want_bytes);
     }
-    return keep;
+    const uint64_t short_bytes = want_bytes - bare;
+    return keep < short_bytes ? keep : short_bytes;
+}
+
+/// The part of a file-cache keep (file_cache_keep) a pinned tier leaves free beside it: the page cache can also sit in
+/// the `unpinnable` RAM (available less pinnable, the CMA pageblocks), so only the rest comes out of the pinnable RAM.
+inline uint64_t pinned_cache_keep(uint64_t keep, uint64_t unpinnable) {
+    return keep - (keep < unpinnable ? keep : unpinnable);
 }
 
 /// Memory a pin takes whole large pages of: aligned to and padded to 2 MiB.
 uint64_t ram_padded(uint64_t bytes);
-uint8_t* alloc_ram(uint64_t bytes);
+uint8_t* alloc_ram(uint64_t bytes, bool huge = true);
+
+/// Whether `bytes` of memory filled before its pin would take pages from the CMA pageblocks: the kernel serves movable
+/// faults from them once their free pages outnumber the free pages outside them.  The pin moves every such page out,
+/// and moving a huge page needs a free 2 MiB block outside them, which a fragmented host may not have, so such memory
+/// takes base pages.
+bool pin_reaches_cma(uint64_t bytes);
+/// The same for the reading `m`.
+bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m);
 
 /// Pins each span, stopping the driver at the shared-memory budget; the rest are locked.
 std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);

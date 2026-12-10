@@ -6,7 +6,7 @@
 // (rows), each 64 tokens x 64 rows, ldmatrix fragments ping-ponged over the four k32 steps, one CTA per SM, the token
 // tiles fastest in the grid.  The activations are the mma's A (m16) and the weight rows its B (n8), so a thread's
 // accumulator pair is two adjacent weight rows of one token.  The mma is the block-scaled form with both scales 2^0 (the
-// plain e4m3 form accumulates at half rate on the RTX 5090); fp32 accumulation over K in order, the two scales applied
+// plain e4m3 form accumulates at half rate); fp32 accumulation over K in order, the two scales applied
 // with rounded multiplies once at the end, so a row's bits do not depend on the chunk length or the tile it falls in.
 // One product may span up to three weight matrices that share the activations (each with its own scale, output and
 // stride): their row tiles run in one grid.
@@ -24,6 +24,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -185,6 +187,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             cp16z(scale_s + threadIdx.x * 4, p.a_scale + t, min(max(p.ntok - t, 0), 4) * 4);
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncwarp();
         }
         const bool add = BF16 && p.epi == (int) Epilogue::AddBf16;
         const int fetch_at = max(first, p.k_tiles - FETCH_STAGES);
@@ -400,7 +403,8 @@ __global__ void __launch_bounds__(256) quantize_kernel(const In* __restrict__ x,
         float t = 0.0f;
         for (int i = 0; i < 8; ++i) t = fmaxf(t, red[i]);
         scale[blockIdx.x] = t / 448.0f;
-        inv_s = t > 0.0f ? 448.0f / t : 0.0f;
+        const float raw_inv = t > 0.0f ? 448.0f / t : 0.0f;
+        inv_s = isfinite(raw_inv) ? raw_inv : 0.0f;
     }
     __syncthreads();
     const float inv = inv_s;
@@ -509,14 +513,17 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-    static bool raised = false;
-    if (!raised) {
+    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "prefill fp8: device %d out of range", dev); std::exit(1); }
+    if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gemm_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess) {
             basalt::log::error("basalt", "prefill fp8: shared-memory opt-in failed");
             std::exit(1);
         }
-        raised = true;
+        raised[dev].store(true, std::memory_order_release);
     }
     const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
     Args p{};

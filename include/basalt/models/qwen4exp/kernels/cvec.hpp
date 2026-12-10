@@ -26,6 +26,10 @@ struct Cvec {
     const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
     const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
     const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
+    /// project mode, a second direction a layer removes with the first (`direction2.<l>`, a plane: v2 orthogonal to
+    /// v_l, its own scale); null when no file has one
+    const float* dir2 = nullptr;
+    const float* s2 = nullptr;
     int mode = 0;                 ///< 0 = project, 1 = add
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
@@ -53,10 +57,27 @@ bool cvec_replicate(std::string& err);
 void cvec_set_enabled(bool on);
 bool cvec_enabled();
 
+/// Which switch a launch reads: the global one (cvec_set_enabled), one flag per window row (cvec_set_rows: the slots of a
+/// batch window each with their request's), or the prompt read's (cvec_set_prompt).  The flags live in fixed device
+/// buffers, so captured graphs are the same whatever the requests ask.
+enum class CvecSwitch { global, rows, prompt };
+
+/// Rows `[0, n)` of the next window: rows[t] != 0 steers row t, on every device that holds the vector.  On the current
+/// device the copy is queued on `stream` (the window's, so it lands between the last window's reads and this one's;
+/// `rows` may be reused at once); other devices take it synchronously.  n <= cvec_max_rows().
+void cvec_set_rows(const int* rows, int n, void* stream = nullptr);
+int cvec_max_rows();
+/// The prompt read's switch (one request a read), on every device that holds the vector.
+void cvec_set_prompt(bool on);
+
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n_embd).  With `write`, the
 /// pending FFN write `R += bo * 2 sigmoid(inj / hc)` (the fused read's arithmetic) is applied first, for callers
 /// whose writes are folded into the next layer's read; without it, R must already hold the layer's output.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
-                int64_t inj_ld, bool write, void* stream);
+                int64_t inj_ld, bool write, void* stream, CvecSwitch sw = CvecSwitch::global);
+
+/// `cvec_upload` with a second direction table (project mode; `dir2` empty for none).
+bool cvec_upload2(const std::vector<float>& dir, const std::vector<float>& s, const std::vector<float>& dir2,
+                  const std::vector<float>& s2, int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err);
 
 }  // namespace basalt::kernels

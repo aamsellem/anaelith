@@ -41,6 +41,14 @@ bool Prefill::drain_pipeline(std::string& err) {
         }
     }
 
+    if (tail_elsewhere_ && tail_wait) {   // the last chunk sent to the other node
+        std::string tail_err;
+        if (!tail_wait(tail_err)) {
+            if (ok) err = tail_err;
+            ok = false;
+        }
+    }
+
     if (next_ != nullptr) {
         std::string tail_err;
         if (!next_->drain_pipeline(tail_err)) {
@@ -52,11 +60,25 @@ bool Prefill::drain_pipeline(std::string& err) {
     return ok;
 }
 
+bool Prefill::run_handed(const int64_t* tokens, int64_t T, int64_t pos0, const float* rows, bool single_chunk, std::string& err) {
+    if (stage_lb_ <= 0 || rows == nullptr) {
+        err = "prefill: a handed chunk goes to a later stage";
+        return false;
+    }
+    hand_in_ = rows;
+    single_chunk_ = single_chunk;
+    return run_impl(tokens, T, pos0, err);
+}
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     const bool body_ok = run_impl(tokens, n, pos0, err);
     // the tokens the warm-up reads belong to this request: wait for it once the run that reads them is over
     impl_->warm.pending = false;
-    if (impl_->warm.fut.valid() && (!body_ok || pos0 + n >= impl_->warm.to)) impl_->warm.fut.wait();
+    const bool stop_warm = !body_ok || (should_stop && should_stop());
+    if (impl_->warm.fut.valid() && (stop_warm || pos0 + n >= impl_->warm.to)) {
+        if (stop_warm) impl_->warm.stop.store(true, std::memory_order_release);
+        impl_->warm.fut.wait();
+    }
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);

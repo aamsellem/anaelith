@@ -69,6 +69,13 @@ void child_terminate(Child& c);
 /// Lets go of what the Child holds. Safe to call twice.
 void child_close(Child& c);
 
+/// Terminates this process immediately with exit status `code`, bypassing C++ static destructors, `atexit` handlers,
+/// and (on Windows) `LdrShutdownProcess` / `DllMain(DLL_PROCESS_DETACH)`. MSVC UCRT `std::_Exit` calls `ExitProcess`,
+/// which runs `DllMain` on loaded CUDA/WDDM DLLs after abruptly killing sibling threads and can deadlock the process
+/// into an unkillable kernel zombie; `TerminateProcess(GetCurrentProcess(), code)` avoids loader/driver teardown while
+/// still delivering `code` cleanly to the parent.
+[[noreturn]] void hard_exit(int code) noexcept;
+
 /// Names the child a stop signal should end (the run's engine), or says there is none.
 void set_stop_child(const Child& c);
 void clear_stop_child();
@@ -80,6 +87,11 @@ void install_child_stop_signals();
 /// Makes a closed pipe surface as a failed write rather than ending the process. There is no SIGPIPE to ignore on
 /// Windows, so this says nothing there.
 void ignore_broken_pipe();
+
+/// Installs handlers for unhandled C++ exceptions (`std::set_terminate`) and fatal OS faults (access violation,
+/// stack overflow, illegal instruction, integer divide by zero, page fault) so a dying engine writes a single
+/// `basalt crash: error: ...` line with the fault kind, address and `basalt::core::progress()` stage before exiting.
+void install_crash_handler();
 
 /// Sets an environment variable of this process, which a child started from it inherits. The two platforms spell the
 /// call differently; neither keeps a value that is already there, so a caller that means "only when unset" asks

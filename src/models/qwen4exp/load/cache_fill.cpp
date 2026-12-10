@@ -1,3 +1,7 @@
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/program/image_loan.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -18,11 +22,17 @@ int cache_fill(Context& context) {
     auto& stages = *context.stages;
     auto& n_vocab = *context.n_vocab;
     auto& native_head = *context.native_head;
-    auto& src = *context.src;
     auto& srcp = *context.srcp;
     auto& peer_prompt_bytes = context.peer_prompt_bytes;
     auto& xcache = *context.xcache;
 
+    if (g.dense()) {   // no experts, no tier to fill
+        uint64_t no_fill_bytes = 0;
+        context.cache_fill_bytes = &no_fill_bytes;
+        context.peer_split_bytes = [](int) -> int64_t { return 0; };
+        context.peer_expert_room = []() -> uint64_t { return 0; };
+        return token_path(context);
+    }
     // ---- fill the tier from the profile.  This is the only place the plan is applied, and it runs
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
@@ -33,17 +43,26 @@ int cache_fill(Context& context) {
     // keeps its weights and the cache just sized, the peer card its free memory less its buffers and reserve, and the
     // RAM copy the room past the headroom.  With the file-backed modes the rest is read from the SSD (the default
     // arena mode was checked against the RAM above).
-    // what the peer card can hold of experts: its free memory less its buffers and reserve, capped by --peer-slots
     // what the verify window's splits (the head by vocabulary, the GDN mixer by key head) load on the peer after its
     // expert tier is filled, when the GDN mixer split is taken; without it the head's peer rows fit in what the tier
     // leaves free
     auto peer_split_bytes = [&](int dev0) -> int64_t {
         const int64_t gs = basalt::core::Verifier::gs_peer_bytes(wt, g, dev0, o.peer_device);
         if (gs == 0) return 0;
-        const int64_t hs = native_head.loaded()
+        const int64_t hs = native_head.weights() != nullptr
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
-                                                    std::max({o.spec, o.batch, 2}), dev0, o.peer_device) : 0;
+                                                    basalt::models::qwen4exp::window_rows(o), dev0, o.peer_device) : 0;
         return hs + gs;
+    };
+    // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
+    auto card_room = [&](int dev, int cur) -> uint64_t {
+        size_t pfree = 0, ptotal = 0;
+        if (cudaSetDevice(dev) != cudaSuccess || basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) return 0;
+        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
+                                 (dev == o.peer_device ? peer_prompt_bytes() : 0) +
+                                 basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
+                                 (dev == o.peer_device ? (uint64_t) peer_split_bytes(cur) : 0);
+        return (uint64_t) pfree > reserve ? (uint64_t) pfree - reserve : 0;
     };
     auto peer_expert_room = [&]() -> uint64_t {
         uint64_t room = 0;
@@ -53,20 +72,8 @@ int cache_fill(Context& context) {
             (void) cudaGetLastError();
             return 0;
         }
-        std::vector<int> seen;   // each card once; its tiers share its free memory
-        for (int dev : o.peer_devices) {
-            if (dev >= count || std::find(seen.begin(), seen.end(), dev) != seen.end()) continue;
-            seen.push_back(dev);
-            const uint64_t tiers = (uint64_t) std::count(o.peer_devices.begin(), o.peer_devices.end(), dev);
-            size_t pfree = 0, ptotal = 0;
-            if (cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(&pfree, &ptotal) == cudaSuccess) {
-                const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
-                                         (dev == o.peer_device ? peer_prompt_bytes() : 0) +
-                                         tiers * basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
-                                         (dev == o.peer_device ? (uint64_t) peer_split_bytes(cur) : 0);
-                room += (uint64_t) pfree > reserve ? (uint64_t) pfree - reserve : 0;
-            }
-        }
+        for (int dev : o.peer_devices)   // (each card once: gpu names a card once)
+            if (dev < count) room += card_room(dev, cur);
         (void) cudaSetDevice(cur);
         (void) cudaGetLastError();
         return room;
@@ -86,7 +93,8 @@ int cache_fill(Context& context) {
             const uint64_t vram = cuda0_fixed_bytes + cache_bytes_now;
             uint64_t outside = expert_total_bytes - cache_bytes_now;   // the experts no cache on the primary holds
             uint64_t ram = basalt::core::ram_tier_room(
-                *free_ram, std::max(o.resident_headroom, basalt::platform::ram_reserve()), o.resident_pin);
+                o.resident_pin ? std::min(*free_ram, basalt::platform::pinnable_memory()) : *free_ram,
+                std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())), o.resident_pin);
             if (o.resident_cpu_experts && (o.resident_budget > 0 || o.resident_soft)) {
                 const uint64_t margin = 256ull << 20;
                 ram = ram > margin ? ram - margin : 0;
@@ -112,21 +120,11 @@ int cache_fill(Context& context) {
         const bool per_layer = xcache.per_layer_admission();
         const int64_t want = per_layer ? (int64_t) profile.size()
                                        : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
         uint64_t fill_total = 0;
         for (int64_t i = 0; i < want; ++i)
             fill_total += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
         cache_fill_bytes = fill_total;
-        if (model_bytes > 0) {
-            if (srcp == &src) {
-                basalt::core::LoadProgress::plan("cuda0", cuda0_fixed_bytes + fill_total);
-                basalt::core::LoadProgress::plan("ram", expert_total_bytes - fill_total);
-            } else {
-                basalt::core::LoadProgress::plan("cuda0", fill_total, true);
-            }
-        }
-        basalt::core::LoadProgress fill_progress(basalt::core::LoadProgress::cuda(0), fill_total, srcp != &src);
         // the slots are handed out in profile order, then the blobs are read and copied together
         std::vector<std::pair<int32_t, int32_t>> fill_pairs;
         std::vector<int32_t> fill_slots;
@@ -140,27 +138,25 @@ int cache_fill(Context& context) {
             fill_slots.push_back(slot);
             fill_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
         }
-        if (!basalt::core::fill_cache_slots(*srcp, xcache, 0, fill_pairs.data(), fill_slots.data(),
-                                            (int64_t) fill_pairs.size(),
-                                            [&](uint64_t bytes) { fill_progress.add(bytes); }, err)) {
+        if (!basalt::core::plan_cache_slots(*context.reads, *srcp, xcache, 0, fill_pairs.data(), fill_slots.data(),
+                                            (int64_t) fill_pairs.size(), err)) {
             basalt::log::error("basalt generate", "the profile fill failed: %s", err.c_str());
             return 1;
         }
         prefilled += (int64_t) fill_pairs.size();
-        fill_progress.finish();
-        const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
-        // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
-        // about bytes produces a plausible token, which is this project's most expensive failure mode; the
-        // cache's own `verify_slot` is the check and it costs one blob-sized D2H at startup.
-        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                srcp->blob(profile[0].first, profile[0].second), err,
-                                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
-            return fatal_start_error(err);
-        }
-        basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
-                             "slot 0 verified",
-                     (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
-                     fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+        // **AND ONE SLOT IS READ BACK AND COMPARED** once the pass has filled it.  A residency table that is right about
+        // indices and wrong about bytes produces a plausible token, which is this project's most expensive failure mode;
+        // the cache's own `verify_slot` is the check and it costs one blob-sized D2H at startup.
+        if (prefilled > 0)
+            context.after->push_back([&xcache, &profile, srcp](std::string& e) {
+                const basalt::core::OnDevice on(0);
+                return xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
+                                          srcp->blob(profile[0].first, profile[0].second), e,
+                                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first));
+            });
+        basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile (%.0f MB, read in the start's "
+                             "pass; slot 0 verified after it)",
+                     (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), (double) fill_bytes / 1e6);
     }
 
     for (auto& stp : stages) {
@@ -172,7 +168,7 @@ int cache_fill(Context& context) {
         const basalt::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
-            cudaMemGetInfo(&fb, &tb);
+            basalt::core::gpu_mem_info(&fb, &tb);
             basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
@@ -184,6 +180,24 @@ int cache_fill(Context& context) {
             used += b;
             sized.push_back((int64_t) lay.blob_bytes(pr.first));
         }
+        // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
+        const int64_t kv_floor = *context.kv_floor;
+        if (kv_floor > 0) {
+            int64_t tail = 0;
+            auto add = [&](const basalt::core::SessionState& s) {
+                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            };
+            add(st.ss);
+            const size_t bk = (size_t) (&stp - stages.data()) + 1;   // bslot_ss[0] is CUDA0's slots
+            if (bk < context.bslot_ss->size())
+                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+            // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
+            // is rounded up to a granule
+            const bool windows = !context.bslot_ss->empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+            st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(
+                std::max<int64_t>(0, tail), (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+                (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
+        }
         if (sized.empty() ||
             !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: %s", st.dev,
@@ -191,10 +205,6 @@ int cache_fill(Context& context) {
             return 1;
         }
         int64_t filled = 0;
-        uint64_t stage_fill_total = 0;
-        for (size_t i = 0; i < st.profile.size() && (int64_t) i < st.cache.slots(); ++i)
-            stage_fill_total += lay.blob_bytes(st.profile[i].first);
-        basalt::core::LoadProgress stage_progress(basalt::core::LoadProgress::cuda(st.dev), stage_fill_total);
         std::vector<std::pair<int32_t, int32_t>> stage_pairs;
         std::vector<int32_t> stage_slots;
         for (const auto& pr : st.profile) {
@@ -205,20 +215,24 @@ int cache_fill(Context& context) {
             stage_slots.push_back(slot);
             ++filled;
         }
-        if (!basalt::core::fill_cache_slots(*srcp, st.cache, st.dev, stage_pairs.data(), stage_slots.data(),
-                                            (int64_t) stage_pairs.size(),
-                                            [&](uint64_t bytes) { stage_progress.add(bytes); }, err)) {
+        if (!basalt::core::plan_cache_slots(*context.reads, *srcp, st.cache, st.dev, stage_pairs.data(), stage_slots.data(),
+                                            (int64_t) stage_pairs.size(), err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d profile fill failed: %s", st.dev, err.c_str());
             return 1;
         }
-        stage_progress.finish();
-        if (filled == 0 || !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
-                                                 srcp->blob(st.profile[0].first, st.profile[0].second), err,
-                                                 (int64_t) lay.blob_bytes(st.profile[0].first))) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: %s", st.dev,
-                         filled == 0 ? "nothing filled" : err.c_str());
+        if (filled == 0) {
+            basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: nothing filled", st.dev);
             return 1;
         }
+        context.after->push_back([&st, srcp](std::string& e) {
+            const basalt::core::OnDevice on(st.dev);
+            if (st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
+                                     srcp->blob(st.profile[0].first, st.profile[0].second), e,
+                                     (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(st.profile[0].first)))
+                return true;
+            e = "layer split, CUDA" + std::to_string(st.dev) + " expert cache: " + e;
+            return false;
+        });
         basalt::log::info("basalt generate", "layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
                              "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified",
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),

@@ -26,10 +26,17 @@ namespace basalt::kernels {
 
 struct HcFusedArgs {
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
+    int n_embd = 2560;                  ///< the width: Flash-Next's, or 2048 (hc_lr 256, no router)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
     const float* bo_prev = nullptr;     ///< [T][n_embd]
+    /// Or (when c_parts): bo_prev formed here as the routed experts' combine, native_moe_combine_multi's arithmetic
+    /// and order: sum of c_w[t][j] * c_parts[t][j] over the c_k picks, plus c_shared[t] (null: none)
+    const float* c_parts = nullptr;     ///< [T][c_k][n_embd]
+    const float* c_w = nullptr;         ///< [T][c_k]
+    const float* c_shared = nullptr;    ///< [T][n_embd]
+    int c_k = 0;
     const float* inj_prev = nullptr;    ///< [T][hc]
     const float* w_norm = nullptr;      ///< [hc * n_embd] f32
     const uint16_t* w_down = nullptr;   ///< bf16 [hc_lr][hc * n_embd]
@@ -65,13 +72,20 @@ struct HcFusedArgs {
     /// pub_ctr[2] once mixed is complete.  Null: no counts.
     unsigned* pub_ctr = nullptr;
     /// 8-bit copies of w_down / w_up / w_inject (int8, one f16 scale per 32 consecutive values of a row); null: found
-    /// from the copies hc8_prepare / hc8_upload registered for the bf16 matrices (every read needs them).
+    /// from the copies hc8_prepare / hc8_register registered for the bf16 matrices (every read needs them).
     const int8_t* q_down = nullptr;
     const uint16_t* s_down = nullptr;   ///< f16 [hc_lr][hc * n_embd / 32]
     const int8_t* q_up = nullptr;
     const uint16_t* s_up = nullptr;     ///< f16 [hc * n_embd][16] (hc_lr / 32 used)
     const int8_t* q_inject = nullptr;
     const uint16_t* s_inject = nullptr; ///< f16 [hc][hc * n_embd / 32]
+    /// The int8-row copies of w_down and w_up (the pack's dense_i8: int8 codes, then one FP32 scale a row), or null.
+    /// Set (both), the down and up products take Q8_1 activations (x = R' * w_norm per half-stream, lo) in the int8-row
+    /// form's chain (native_mmvq.hpp's planes chain: each 32-value block's exact integer dot times s_row * d_x, four
+    /// chains over the blocks, (c0 + c1) + (c2 + c3)); a window of more than a tile's tokens then runs as int8 tensor-core
+    /// products over the whole window (xn its up logits), the same bits. Without a router.
+    const int8_t* i8_down = nullptr;    ///< [hc_lr][hc * n_embd], scales [hc_lr] right after
+    const int8_t* i8_up = nullptr;      ///< [hc * n_embd][hc_lr], scales [hc * n_embd] right after
 };
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and
@@ -82,14 +96,15 @@ bool hc_fused_q8_rows_ok();
 /// The arrivals a read adds to HcFusedArgs::pub_ctr[0] (its router items').
 unsigned hc_fused_pub_arrivals();
 /// Quantize the bf16 matrix w [rows][cols] (cols a multiple of 32) to an 8-bit copy on the current device, once per
-/// pointer, outside any stream capture.  The engine loads the model file's copies (hc8_upload); this quantizer is the
+/// pointer, outside any stream capture.  The engine loads the model file's copies (hc8_register); this quantizer is the
 /// tests' and the reference tools/convert/hc8.py matches bit for bit.  A row's scales start every (cols / 32 rounded up to 8) f16; the copy and its
 /// scales are one allocation (one prefetch range).
 void hc8_prepare(const uint16_t* w, int rows, int cols);
-/// Registers a copy made elsewhere (a hc8 table): `q` [rows][cols] int8 and the f16 scales [rows][srow] (the layout
-/// hc8_prepare makes), uploaded to the current device.  Keyed by the bf16 matrix `w` like hc8_prepare, or, with
-/// w == nullptr, by the copy itself like hc8_adopt (the key is returned).  nullptr: no VRAM, or a bad shape.
-const void* hc8_upload(const uint16_t* w, const int8_t* q, const uint16_t* s, int rows, int cols);
+/// Registers a copy made elsewhere (a hc8 table) on the current device: its memory for the [rows][cols] int8 codes
+/// (`*q`) and the f16 scales [rows][srow] (`*s`, the layout hc8_prepare makes), which the caller fills.  Keyed by the
+/// bf16 matrix `w` like hc8_prepare, or, with w == nullptr, by the copy itself like hc8_adopt (the key is returned).
+/// nullptr: no VRAM, or a bad shape; `*q` null with a key: `w` has its copy already.
+const void* hc8_register(const uint16_t* w, int rows, int cols, int8_t** q, uint16_t** s);
 /// The 8-bit copy of w (q, its scales, the bytes of both), or false when there is none.
 bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* bytes = nullptr);
 /// Bytes held by the 8-bit copies.

@@ -1,3 +1,4 @@
+#include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -19,6 +20,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+    if (remote_ != nullptr) return remote_->set_logit_bias(bias, err);   // the head is in another process
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
     if (next_) return true;   // an earlier stage: the head, and so the sampling, is on the last one
     const OnDevice on_device(device_);
@@ -29,7 +31,8 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     if (bias != logit_bias_host_ && !bias.empty()) {
         const size_t bytes = bias.size() * sizeof(float);
         if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
-            cudaMemcpy(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            // on cs_, the stream the draws run on: a plain cudaMemcpy does not order against it
+            cudaMemcpyAsync(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "logit_bias: the upload failed";
             return false;
         }
@@ -46,7 +49,8 @@ int Verifier::head_keep() const {
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
         (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
         return 0;
-    if (sampling_.greedy || sampling_.temperature <= 0.0f) return 1;
+    if (phase_.active() ? sampling_.think_temperature <= 0.0f : (sampling_.greedy || sampling_.temperature <= 0.0f))
+        return 1;
     const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
     return n <= kQ80pKeepMax ? n : 0;
 }
@@ -94,6 +98,7 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
 }
 
 bool Verifier::reserve_wide_sampler(std::string& err) {
+    if (remote_ != nullptr) return remote_->reserve_wide_sampler(err);
     if (next_ != nullptr) return next_->reserve_wide_sampler(err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
     if (basalt::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
@@ -102,17 +107,33 @@ bool Verifier::reserve_wide_sampler(std::string& err) {
     return false;
 }
 
-bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
-    if (next_ != nullptr) return next_->resample_row(t, pos0, bias, token, err);   // a layer split: the head is on the last stage
+bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias,
+                            int32_t& token, std::string& err) {
+    if (remote_ != nullptr) return remote_->resample_row(t, pos0, allow_mask, n_words, bias, token, err);
+    if (next_ != nullptr) return next_->resample_row(t, pos0, allow_mask, n_words, bias, token, err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
-    if (head_logits_ == nullptr || t < 0 || bias.size() != (size_t) n_vocab_) { err = "resample_row: no such row or a bad bias"; return false; }
-    if (!head_exact_again()) { err = "resample_row: the exact head failed"; return false; }   // the mask reads every row
-    const size_t bytes = bias.size() * sizeof(float);
-    // on cs_ itself: the stream does not order against a plain cudaMemcpy, so the draw could read the previous bias
-    if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
-        cudaMemcpyAsync(row_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = "resample_row: the bias upload failed";
+    const size_t want_words = ((size_t) n_vocab_ + 31u) / 32u;
+    if (head_logits_ == nullptr || t < 0 || (allow_mask != nullptr && n_words != want_words)) {
+        err = "resample_row: no such row or a bad mask";
         return false;
+    }
+    if (!head_exact_again()) { err = "resample_row: the exact head failed"; return false; }   // the mask reads every row
+    if (allow_mask != nullptr) {
+        const size_t bytes = want_words * sizeof(uint32_t);
+        // on cs_ itself: the stream does not order against a plain cudaMemcpy, so the draw could read the previous mask
+        if ((!row_mask_device_ && cudaMalloc((void**) &row_mask_device_, bytes) != cudaSuccess) ||
+            cudaMemcpyAsync(row_mask_device_, allow_mask, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "resample_row: the mask upload failed";
+            return false;
+        }
+    }
+    if (bias != nullptr) {
+        const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+        if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
+            cudaMemcpyAsync(row_bias_device_, bias, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "resample_row: the bias upload failed";
+            return false;
+        }
     }
     // a batch window's row draws with its own slot's sampling and position, as the window drew it
     basalt::kernels::SamplerParams sp;
@@ -128,7 +149,10 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
-    sp.logit_bias = row_bias_device_;
+    sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
+    if (bias != nullptr) sp.logit_bias = row_bias_device_;
     basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
@@ -136,12 +160,13 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
     return true;
 }
 
-bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host) {
+bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) {
     using basalt::kernels::kLogprobStride;
-    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host);   // a layer split: the head is on the last stage
+    if (remote_ != nullptr) return remote_->row_logprobs(t0, n, picks, top, host, bounded);
+    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host, bounded);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
-    if (head_screened_ && !head_exact_again()) return false;
+    if (head_screened_ && !bounded && !head_exact_again()) return false;
     if (lp_cap_ < (size_t) n) {
         if (lp_buf_ != nullptr) cudaFree(lp_buf_);
         lp_buf_ = nullptr;
@@ -160,10 +185,12 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
+    if (remote_ != nullptr) return remote_->copy_logits(t, host);
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    const OnDevice on_device(device_);
     if (head_screened_ && (!head_exact_again() || cudaStreamSynchronize(cs_) != cudaSuccess)) return false;
-    return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
+    return basalt::core::device_copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
