@@ -10,6 +10,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/platform/node_link.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -146,6 +147,20 @@ public:
     int split_at() const { return cut_; }
     /// The card that runs the output head, the logits and the sampling: the second one with a split.
     int head_card() const { return cut_ > 0 ? 1 : 0; }
+    /// A two-node run (docs/architecture/two-node.md): this process holds one card of the split and the other node holds
+    /// the other. 0: one process. 1: the master (card 0: the embeddings, layers [0, cut), the drafter). 2: the worker
+    /// (card 1: layers [cut, L), the head and the sampling). A card this process does not hold is never loaded or run.
+    int node_role() const { return node_role_; }
+    bool card_live(int c) const { return node_role_ == 0 || c == node_role_ - 1; }
+    int live_lo() const { return node_role_ == 2 ? 1 : 0; }
+    int live_hi() const { return node_role_ == 1 ? 1 : cards(); }
+    /// The worker's serving (session.cpp); -1 unless this process is a node worker.
+    int node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// What both nodes must agree on, said in the link's hello: `role` is "master" or "worker".
+    std::string node_hello(const char* role) const;
+    /// The master's link to the worker (BASALT_NODE_PEER, default 10.0.0.2:8092), opened on first use; null with `err`.
+    platform::NodeLink* node_link(std::string& err) const;
+    int node_next_session() const { return node_sessions_++; }
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
     /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
     int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
@@ -194,6 +209,9 @@ private:
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
+    mutable std::unique_ptr<platform::NodeLink> node_link_;
+    mutable int node_sessions_ = 0;
+    int node_role_ = 0;                       ///< a two-node run: 1 master (card 0), 2 worker (card 1); 0: one process
     int device_ = 0, cut_ = 0, second_ = -1;  ///< the split: card 1's first layer and its CUDA device (-1: no split)
     int drafter_card_ = 0;                    ///< gpu-mode split: the card the drafter runs on (0 or 1, the head card by default)
     mutable uint64_t split_dsp_head_ = 0;     ///< gpu-mode split: the drafter's bytes on the head card (0: no drafter counted)

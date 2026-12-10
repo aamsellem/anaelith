@@ -155,6 +155,11 @@ public:
                 basalt::log::error("basalt serve", "%s", r.message.c_str());
                 return 1;
             }
+        // a two-node run's worker serves its master over the link from here, not this engine's commands
+        if (const int rc = model_.node_serve(sessions_); rc >= 0) {
+            std::fflush(nullptr);
+            std::_Exit(rc);
+        }
         note_free_vram();
         start_guard();
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches

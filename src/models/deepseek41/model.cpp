@@ -148,6 +148,8 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = tensor_layer(name);
+        // a two-node run: the other node loads it; the master's drafter reads the output matrix, which it keeps a copy of
+        if (!card_live(tl >= 0 ? card_of(tl) : head_card()) && !(node_role_ == 1 && tiers_.draft && name == "output.weight")) continue;
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
         if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
@@ -370,7 +372,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
     if (cards() == 2 && !gpus_.diag_same) {
         int64_t least = 0;
-        for (int c = 0; c < 2; ++c) {
+        for (int c = live_lo(); c < live_hi(); ++c) {   // (a two-node run: this process's card; both nodes take --max-context)
             std::vector<int> ratios;
             for (int il = 0; il < g.n_layers; ++il)
                 if (card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
@@ -748,7 +750,26 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     tier_n_ = {g.n_layers, g.n_layers};
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
-    const bool split_ok = split_open(req.gpus, err);
+    // a two-node run: the cut is given, the same on both nodes, and this process
+    // places its own card only; the split driver's byte balance between two local cards does not apply
+    {   // (the environment for now: BASALT_NODE_ROLE=master|worker, BASALT_NODE_CUT=L, the worker's first layer)
+        const char* role = std::getenv("BASALT_NODE_ROLE");
+        node_role_ = role == nullptr ? 0 : std::string(role) == "master" ? 1 : std::string(role) == "worker" ? 2 : 0;
+    }
+    bool split_ok = true;
+    if (node_role_ == 1 || node_role_ == 2) {
+        const char* at = std::getenv("BASALT_NODE_CUT");
+        model::SplitCut cut;
+        cut.first = std::vector<int>{0, at != nullptr ? std::atoi(at) : 20};
+        (void) split_spec(req.gpus);   // the layers' bytes split_place counts with (its two-card balance is not used)
+        split_ok = split_place(cut, {device_}, err);
+        drafter_card_ = 0;   // the master drafts (the split pipeline's stage 0 card)
+        if (split_ok) basalt::log::info("basalt deepseek41", "two-node run: this process is the %s (card %d of the cut before layer %d)",
+                                        node_role_ == 1 ? "master" : "worker", node_role_ - 1, cut_);
+    } else {
+        node_role_ = 0;
+        split_ok = split_open(req.gpus, err);
+    }
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
@@ -775,7 +796,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
-    for (int c = 0; r.ok() && c < cards(); ++c) {
+    for (int c = live_lo(); r.ok() && c < live_hi(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
         const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
@@ -784,13 +805,13 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     }
     if (r.ok()) r = sessions.front()->prepare();
     std::array<uint64_t, 2> before{};
-    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
+    for (int c = live_lo(); r.ok() && c < live_hi(); ++c) card_free(c, before[(size_t) c]);
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
+    for (int c = live_lo(); r.ok() && c < live_hi() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
         uint64_t after = 0;
         if (!card_free(c, after)) break;
         core::KvPool& p = kv_pool_[(size_t) c].pool;

@@ -48,6 +48,23 @@
 
 namespace basalt::models::deepseek41 {
 namespace {
+
+// ---- a two-node run's frames (platform::NodeLink): a window's request names its answer; kNodeError answers with text
+enum : uint16_t { kNodeWindow = 1, kNodeWindowReply, kNodeError, kNodeBye };
+constexpr int kNodeTaps = 8;
+struct NodeWin {
+    int32_t session, T, head, want_rows, hist_len, has_sampling;
+    int64_t pos;
+    /// The drafter's target layers the worker runs, in slot order (-1: none): their rows come back with the picks.
+    int32_t n_taps, tap_layer[kNodeTaps];
+    int32_t pad;
+};
+struct NodeWinReply {
+    int32_t head, pad;
+    float worker_ms, start_ms;   // the worker's time in the window, and the part before its layers (its side of the window's start)
+    float recv_ms, layers_ms, tail_ms, pad2;   // reading the frame; its layers and head, as launched; the takes, the draws and the wait
+};
+
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
@@ -102,7 +119,15 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
-        for (int c = 0; c < nc_; ++c) {
+        if (node_ == 1 && node_windows_ > 0)
+            basalt::log::info("basalt node", "link: %llu windows, %.2f rows a window, %.2f ms this node's stage and send, %.2f ms a round trip of "
+                              "which %.2f ms the worker's window (frame read %.2f, start %.2f, layers and head launched %.2f, takes, draws and "
+                              "wait %.2f)", (unsigned long long) node_windows_, (double) node_rows_ / (double) node_windows_,
+                              node_stage0_ms_ / (double) node_windows_, node_trip_ms_ / (double) node_windows_,
+                              node_worker_ms_ / (double) node_windows_, node_prof_sum_[0] / (double) node_windows_,
+                              node_start_ms_ / (double) node_windows_, node_prof_sum_[1] / (double) node_windows_,
+                              node_prof_sum_[2] / (double) node_windows_);
+        for (int c = clo_; c < chi_; ++c) {
             set_card(c);
             if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
             if (stream_) cudaStreamSynchronize(stream_);
@@ -116,11 +141,11 @@ public:
         vis_.reset();
         if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         prefill_.reset();
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             op_[(size_t) c].reset();
         }
-        for (int c = 0; c < nc_; ++c) free_card(c);
+        for (int c = clo_; c < chi_; ++c) free_card(c);
         for (float* h : erow_h_) cudaFreeHost(h);
         if (h_next_) cudaFreeHost(h_next_);
         if (h_emb4_) cudaFreeHost(h_emb4_);
@@ -161,6 +186,10 @@ public:
         xcut_ = m_.split_at();
         head_ = m_.head_card();
         drafter_card_ = split_ ? m_.drafter_card() : 0;   // init_drafter lets an explicit --drafter-device override it
+        node_ = m_.node_role();   // a two-node run: this process holds one card, the loops below run over [clo_, chi_)
+        clo_ = m_.live_lo();
+        chi_ = node_ ? m_.live_hi() : nc_;
+        if (node_) node_id_ = m_.node_next_session();
         cs_[(size_t) 0].dev = m_.card_device(0);
         if (split_) {
             cs_[(size_t) 1].dev = m_.card_device(1);
@@ -194,13 +223,13 @@ public:
         // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
         // builds card 1's, and the session is back on card 0 when they are done.
         if (!init_drafter(err)) return false;   // first: the cards' regions hold its feature rows
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             set_card(c);
             if (!init_card(c, err)) return false;
         }
-        set_card(0);
+        set_card(clo_);
         if (drafter_) {
-            for (int c = 0; c < nc_; ++c) {
+            for (int c = clo_; c < chi_; ++c) {
                 set_card(c);
                 if (cudaEventCreateWithFlags(&feat_ev_, cudaEventDisableTiming) != cudaSuccess ||
                     (split_ && cudaEventCreateWithFlags(&feat_xfer_ev_, cudaEventDisableTiming) != cudaSuccess)) {
@@ -208,11 +237,11 @@ public:
                     return false;
                 }
             }
-            set_card(0);
+            set_card(clo_);
         }
         // the shared host rows (on the first card's WindowRows): the drafter's features on their way to it, and the split's
         // hand-off staging, each made once
-        WindowRows& wr = *rows_[0];
+        WindowRows& wr = *rows_[(size_t) clo_];
         if (drafter_ && !wr.h_dfeat && !wr.host(wr.h_dfeat, (size_t) drafter_->feature_floats() * kDsparkWindow)) {
             err = "out of memory for the drafter's feature rows";
             return false;
@@ -423,8 +452,8 @@ public:
         if (!flush_features(pos, err) ||
             !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
             return {model::Status::Error, err};
-        const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
-        for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
+        const int c_end = split_ && split_pipe_overlap_ ? 1 : chi_;
+        for (int c = clo_; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
             ToCard there(*this, c);
             op_[(size_t) c]->commit_window(pos, stream_);
             op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
@@ -490,7 +519,7 @@ public:
         }
         for (int i = 0; i < count; ++i) {
             Session* s = ss[(size_t) i];
-            const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->nc_;
+            const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->chi_;
             for (int c = 0; c < c_end; ++c) {
                 ToCard there(*s, c);
                 s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
@@ -529,7 +558,7 @@ public:
         Session& s;
         int lo, hi, was;
         LossyWindow(Session& s, int lo, int hi) : s(s), lo(lo), hi(hi), was(s.card_) { set(true); }
-        explicit LossyWindow(Session& s) : LossyWindow(s, 0, s.nc_) {}
+        explicit LossyWindow(Session& s) : LossyWindow(s, s.clo_, s.chi_) {}
         ~LossyWindow() { set(false); }
         void set(bool on) {
             for (int c = lo; c < hi; ++c) {
@@ -543,6 +572,7 @@ public:
     };
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        if (node_ == 1) return node_decode(r);
         LossyWindow lossy(*this);
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
@@ -564,6 +594,20 @@ public:
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        if (node_ == 1) {   // a two-node run reads a prompt through its windows for now: kMaxWindow rows a round trip
+            in_prompt_ = r.more;
+            int32_t sink[kMaxWindow];
+            for (int i = 0; i < r.n_tokens; i += kMaxWindow) {
+                model::DecodeRequest q;
+                q.tokens = r.tokens + i;
+                q.n_tokens = std::min(kMaxWindow, r.n_tokens - i);
+                q.pos = r.pos + i;
+                q.row_tokens = sink;
+                if (const model::Result a = node_window(q); !a.ok()) return a;
+                if (r.progress) r.progress(i + q.n_tokens);
+            }
+            return {};
+        }
         if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(r.pos);
         settle_tier();
@@ -654,19 +698,21 @@ public:
 
     model::Result prepare() override {
         std::string e;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
         return {};
     }
 
     size_t running_bytes() const override {
+        if (node_) return 0;   // a two-node run keeps no checkpoints yet: one would hold this node's half only
         size_t n = 0;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
         return n;
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override {
+        if (node_) return {model::Status::NotImplemented, "a two-node run keeps no checkpoints yet"};
         if (!ops_) return {model::Status::NotImplemented, "no state yet"};
         if (save) {
             if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -685,7 +731,7 @@ public:
     model::Result running_restored(int64_t pos, const uint8_t*) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
         if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
-        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
+        for (int c = clo_; c < chi_; ++c) op_[(size_t) c]->turn_restored();
         whole_from_ = 0;
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         feat_n_ = 0;
@@ -698,14 +744,14 @@ public:
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
         std::string e;
         core::ExpertTier* t[2] = {nullptr, nullptr};
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
         }
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         release_short_prompt();
         expert_slots = 0;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (low) {
                 t[c]->lend_all();
@@ -721,14 +767,14 @@ public:
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
         std::string e;
         core::ExpertTier* t[2] = {nullptr, nullptr};
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
         }
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         release_short_prompt();
         expert_slots = 0;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (!t[c]->replan(mib, e)) return {model::Status::Error, e};
             expert_slots += t[c]->gpu_slots();
@@ -738,7 +784,7 @@ public:
 
     model::Result probe_env(program::ProbeEnv& env) override {
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
@@ -754,7 +800,7 @@ public:
     ExpertCounts expert_counts() const override {
         std::string e;
         ExpertCounts n;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
             n.hits += t->hits();
@@ -768,7 +814,7 @@ public:
     std::vector<CardExperts> experts_by_card() const override {
         std::string e;
         std::vector<CardExperts> out;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
             for (const core::ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
@@ -781,7 +827,7 @@ public:
         if (total <= 0) return 0.0;
         std::string e;
         int64_t on_card = 0;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t != nullptr) on_card += t->gpu_slots();
         }
@@ -794,7 +840,7 @@ public:
         total = 0;
         homes.clear();
         routed.clear();
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
             int64_t c_total = 0;
@@ -815,7 +861,7 @@ public:
         int64_t slots = 0, primary = 0, ram_mib = 0;
         program::ExpertSpill spill{};
         bool any = false;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
             slots += (int64_t) t->gpu_slots();
@@ -836,12 +882,13 @@ public:
 
     size_t cells_bytes(int64_t positions) const override {
         size_t n = 0;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->cache_bytes(positions);
         return n;
     }
 
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        if (node_) return {model::Status::NotImplemented, "a two-node run keeps no cells yet"};
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
         std::vector<core::ConversationKv> part;
@@ -855,6 +902,7 @@ public:
 
     // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        if (node_) return {model::Status::NotImplemented, "a two-node run keeps no cells yet"};
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
         if (!ensure_positions(positions, e)) return {model::Status::Error, e};
@@ -1018,10 +1066,10 @@ public:
         }
         if (!vis_borrowed_) return;
         vis_borrowed_ = false;
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         vis_.reset();
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
                 if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
@@ -1060,13 +1108,13 @@ public:
         if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
         std::string e;
         if (ensure_positions(positions, e)) return {};
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
         return {model::Status::Error, e};
     }
     void kv_trim(int64_t positions) override {
         const int64_t keep = std::max<int64_t>(0, positions);
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             op_[(size_t) c]->trim_to(keep);
         }
@@ -1091,7 +1139,7 @@ public:
     uint64_t kv_room_wanted(int64_t) override {
         uint64_t want = 0;
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             size_t free_b = 0, total_b = 0;
@@ -1103,7 +1151,7 @@ public:
     // open again.
     void kv_room_take() override {
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             if (!t || t->closed_wanted(0) == 0) continue;
@@ -1114,7 +1162,7 @@ public:
     }
     int64_t kv_bytes() const override {
         uint64_t n = 0;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->kv_backing();
         return (int64_t) n;
     }
@@ -1148,15 +1196,16 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
+        if (node_ == 1) return true;   // a two-node master: stage 0 here, stage 1 on the worker
         return split_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
     }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
-    cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
+    cudaStream_t batch_stream_stage1() const override { return stream_on(node_ == 1 ? 0 : head_); }
     // a decode window with tensor dumps runs in turn
     bool batch_ready() const override {
         std::string e;
         if (!dump_dir_.empty()) return false;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (!t || !op_[(size_t) c]->graph_capable()) return false;
         }
@@ -1193,6 +1242,7 @@ protected:
         return true;
     }
     bool batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) override {
+        if (node_ == 1) return true;   // the worker's, when the window reaches it
         core::OnDevice on1(cs_[(size_t) head_].dev);
         if (r.pos == 0) op_[(size_t) head_]->reset();
         if (!prepare_draw(r, err)) return false;
@@ -1232,12 +1282,13 @@ protected:
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
         err_.clear();
         LossyWindow lossy(*this, 0, 1);
-        if (batch_layers_stage0(v)) return true;
+        if (batch_layers_stage0(v)) return node_ != 1 || node_send(v, err);   // a two-node master: the rows leave for the worker
         err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
         return false;
     }
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        if (node_ == 1) return node_recv(v, err);   // the worker ran it: its picks
         LossyWindow lossy(*this, head_, head_ + 1);
         if (batch_layers_stage1(v)) return true;
         err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
@@ -1246,6 +1297,15 @@ protected:
     // segment i's head rows into its logits, as its solo window leaves them (every row of a verify window), and its
     // drafter rows' bookkeeping
     void batch_take(const model::BatchView& v, int i) override {
+        if (node_ == 1) {   // the head rows are the worker's: this end keeps the window's place for the drafter
+            if (drafter_) {
+                feat_pos0_ = v.reqs[i].pos;
+                feat_n_ = v.reqs[i].n_tokens;
+            }
+            head_screened_ = false;
+            head_screened_t_ = 0;
+            return;
+        }
         ToCard hc(*this, head_);   // the head rows stand with the head card
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -1274,6 +1334,7 @@ protected:
     }
     // its draws, as step() draws a window's (every row) or one token's
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        if (node_ == 1) return h_next_;   // the worker's draws, as node_recv left them
         ToCard hc(*this, head_);   // the sampler reads the head card's logits
         const int h = v.head[i];
         void* st = v.stream;
@@ -1314,6 +1375,227 @@ protected:
         return ok;
     }
 
+    // ---- a two-node run (docs/architecture/two-node.md): this process runs one card of the split, the other node the other.
+    // The master runs the split pipeline's stage 0 and the worker its stage 1; what crosses is the hand-off's staging
+    // (hand_off_out leaves it, hand_off_in reads it) with the window's tokens, and the head's picks back.
+
+    // One window: stage 0 here, stage 1 on the worker.
+    model::Result node_window(const model::DecodeRequest& q) {
+        model::ModelSession* self = this;
+        const auto t0 = std::chrono::steady_clock::now();
+        const model::Result a = decode_batch_stage0(&self, &q, 1);
+        node_stage0_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return a.ok() ? decode_batch_stage1(&self, &q, 1) : a;
+    }
+    model::Result node_decode(const model::DecodeRequest& r) {
+        in_prompt_ = false;
+        if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+        if (r.logits) return {model::Status::NotImplemented, "deepseek41: a two-node run does not carry the logits yet"};
+        if (r.row_tokens) {
+            if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
+            return node_window(r);
+        }
+        for (int i = 0; i < r.n_tokens; ++i) {   // as decode_window: a token a step, the pick after the last
+            model::DecodeRequest q = r;
+            q.tokens = r.tokens + i;
+            q.n_tokens = 1;
+            q.pos = r.pos + i;
+            if (i + 1 < r.n_tokens) q.next_token = nullptr;
+            if (const model::Result a = node_window(q); !a.ok()) return a;
+        }
+        return {};
+    }
+    // The master's end of a window: after stage 0, its rows (the hand-off's staging) and what the head card needs.
+    bool node_send(const model::BatchView& v, std::string& err) {
+        if (v.n != 1) {
+            err = "deepseek41: a two-node window takes one conversation";
+            return false;
+        }
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        const model::DecodeRequest& r = v.reqs[0];
+        const size_t n = (size_t) g_.n_embd, T = (size_t) r.n_tokens;
+        NodeWin h{};
+        h.session = node_id_;
+        h.T = r.n_tokens;
+        h.head = v.head[0];
+        h.want_rows = r.row_tokens ? 1 : 0;
+        h.hist_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
+        h.has_sampling = r.sampling ? 1 : 0;
+        h.pos = r.pos;
+        std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
+        if (drafter_)
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
+                if (feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_) {
+                    if (h.n_taps == kNodeTaps) {
+                        err = "deepseek41: more of the drafter's target layers on the worker than a window frame names";
+                        return false;
+                    }
+                    h.tap_layer[h.n_taps++] = feat_layers_[sl];
+                }
+        const platform::LinkPart parts[6] = {{&h, sizeof h},
+                                             {r.tokens, T * sizeof(int32_t)},
+                                             {r.sampling, r.sampling ? sizeof(kernels::SamplerParams) : 0},
+                                             {r.history, T * (size_t) h.hist_len * sizeof(int32_t)},
+                                             {h_handoff_, T * kHcMult * n * sizeof(float)},
+                                             {h_coef_, T * kHcCoef * sizeof(float)}};
+        node_t0_ = std::chrono::steady_clock::now();
+        if (link->send_parts(kNodeWindow, parts, 6, err)) return true;
+        err = "node link: " + err;
+        return false;
+    }
+    // ... and its answer: the picks, where batch_draw hands them out.
+    bool node_recv(const model::BatchView& v, std::string& err) {
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        platform::LinkFrame f;
+        if (!link->recv_head(f, err)) {
+            err = "node link: " + err;
+            return false;
+        }
+        if (f.type == kNodeError) {
+            std::string why((size_t) f.bytes, ' ');
+            if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), err)) return false;
+            err = "worker: " + why;
+            return false;
+        }
+        NodeWinReply rep{};
+        size_t taps = 0;
+        if (drafter_)
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) taps += feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_;
+        const size_t feat_floats = taps * (size_t) v.reqs[0].n_tokens * (size_t) g_.n_embd;
+        node_feat_.resize(feat_floats);
+        if (f.type != kNodeWindowReply || f.bytes < sizeof rep || !link->recv_body(&rep, sizeof rep, err) || rep.head != v.head[0] ||
+            f.bytes != sizeof rep + (size_t) rep.head * sizeof(int32_t) + feat_floats * sizeof(float) ||
+            (rep.head > 0 && !link->recv_body(h_next_, (size_t) rep.head * sizeof(int32_t), err)) ||
+            (feat_floats > 0 && !link->recv_body(node_feat_.data(), feat_floats * sizeof(float), err))) {
+            err = "node link: a window answer of another shape";
+            return false;
+        }
+        ++node_windows_;
+        node_worker_ms_ += rep.worker_ms;
+        node_start_ms_ += rep.start_ms;
+        node_prof_sum_[0] += rep.recv_ms;
+        node_prof_sum_[1] += rep.layers_ms;
+        node_prof_sum_[2] += rep.tail_ms;
+        node_trip_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - node_t0_).count();
+        node_rows_ += (uint64_t) v.reqs[0].n_tokens;
+        return true;
+    }
+
+public:
+    // The worker's end of a window, the frame's header read: the rest of it into this session's staging, then stage 1
+    // (the head card's part of the window's start, its layers, the head, the draws). `picks` gets the head's rows.
+    bool node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t bytes, std::vector<int32_t>& picks, std::vector<float>& feats,
+                     std::string& err) {
+        const auto wr0 = std::chrono::steady_clock::now();
+        const size_t n = (size_t) g_.n_embd, T = (size_t) h.T;
+        const size_t want = sizeof h + T * sizeof(int32_t) + (h.has_sampling ? sizeof(kernels::SamplerParams) : 0) +
+                            T * (size_t) h.hist_len * sizeof(int32_t) + T * kHcMult * n * sizeof(float) + T * kHcCoef * sizeof(float);
+        if (h.T < 1 || h.T > kMaxWindow || h.T > m_.batch_rows() || h.hist_len < 0 || h.hist_len > kHistoryCap || bytes != want) {
+            err = "a window of another shape than this worker's";
+            return false;   // (the caller closes the link: the stream is out of step)
+        }
+        node_tok_.resize(T);
+        node_hist_.resize(T * (size_t) h.hist_len);
+        kernels::SamplerParams sp{};
+        std::string le;
+        if (!link.recv_body(node_tok_.data(), T * sizeof(int32_t), le) || (h.has_sampling && !link.recv_body(&sp, sizeof sp, le)) ||
+            (!node_hist_.empty() && !link.recv_body(node_hist_.data(), node_hist_.size() * sizeof(int32_t), le)) ||
+            !link.recv_body(h_handoff_, T * kHcMult * n * sizeof(float), le) || !link.recv_body(h_coef_, T * kHcCoef * sizeof(float), le)) {
+            err = "node link: " + le;
+            return false;
+        }
+        const auto wr1 = std::chrono::steady_clock::now();
+        sp.drafts = nullptr;   // device rows of the master's: not carried
+        sp.q_ids = nullptr;
+        sp.q_p = nullptr;
+        sp.q_n = 0;
+        sp.n_drawn = 0;
+        sp.logit_bias = nullptr;
+        node_n_taps_ = std::clamp(h.n_taps, 0, kNodeTaps);
+        std::copy_n(h.tap_layer, kNodeTaps, node_tap_);
+        if (node_n_taps_ > 0 && node_dfeat_ == nullptr) {   // [tap][row][n_embd] on this card, and its host copy
+            core::OnDevice here(cs_[(size_t) head_].dev);
+            void* d = nullptr;
+            const size_t fb = (size_t) kNodeTaps * kMaxWindow * n * sizeof(float);
+            if (cudaMalloc(&d, fb) != cudaSuccess || cudaHostAlloc((void**) &node_hfeat_, fb, cudaHostAllocDefault) != cudaSuccess) {
+                err = "out of memory for the drafter's target rows";
+                return true;
+            }
+            node_dfeat_ = (float*) d;
+        }
+        int32_t rows[kMaxWindow] = {}, next = 0;
+        model::DecodeRequest r;
+        r.tokens = node_tok_.data();
+        r.n_tokens = h.T;
+        r.pos = h.pos;
+        r.row_tokens = h.want_rows ? rows : nullptr;
+        r.next_token = !h.want_rows && h.head > 0 ? &next : nullptr;
+        r.sampling = h.has_sampling ? &sp : nullptr;
+        r.history = node_hist_.empty() ? nullptr : node_hist_.data();
+        r.history_len = h.hist_len;
+        err_.clear();
+        in_prompt_ = false;
+        const auto ws0 = std::chrono::steady_clock::now();
+        // this card's part of a window's start (batch_prologue's, without card 0's rows): the history and the Engram reads
+        if (!prefillp::may_resume(h.pos, (int64_t) hist_.size(), whole_from_)) { err = kSkippedRows; return true; }
+        if (h.pos > 0 && (int64_t) hist_.size() < h.pos) { err = "positions must be consecutive from 0 (the session keeps one sequence)"; return true; }
+        if (h.pos == 0) whole_from_ = 0;
+        if (!batch_reserve_stage1(r, err)) return true;   // (an error for the master, the link stays in step)
+        fused_ = true;
+        staged_ = false;
+        hist_.resize((size_t) h.pos);
+        hist_.insert(hist_.end(), node_tok_.begin(), node_tok_.end());
+        kv_valid_ = (int64_t) hist_.size();
+        if (!m_.pack().engram.layers.empty()) {
+            engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, true);
+            engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, false);
+        }
+        node_last_start_ms_ = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - ws0).count();
+        model::BatchWindow w;
+        if (!w.build(&r, 1, batch_rows(), batch_context(), err)) return true;
+        model::BatchSession* self = this;
+        const int head = h.head;
+        const cudaStream_t st1 = batch_stream_stage1();
+        const model::BatchView v1{w, &self, &r, &head, 1, st1};
+        const auto wl0 = std::chrono::steady_clock::now();
+        if (!batch_forward_stage1(v1, err)) {
+            cudaStreamSynchronize(st1);
+            batch_end(std::nullopt);
+            if (err.empty()) err = "deepseek41: stage 1 failed";
+            return true;
+        }
+        const auto wl1 = std::chrono::steady_clock::now();
+        batch_take(v1, 0);
+        const int32_t* p = head > 0 ? batch_draw(v1, 0, err) : nullptr;
+        if (node_n_taps_ > 0)   // the taps' rows, behind the window on its stream
+            cudaMemcpyAsync(node_hfeat_, node_dfeat_, (size_t) node_n_taps_ * kMaxWindow * n * sizeof(float), cudaMemcpyDeviceToHost, st1);
+        const cudaError_t synced = cudaStreamSynchronize(st1);
+        if (!batch_end(synced) || synced != cudaSuccess || (head > 0 && p == nullptr)) {
+            if (err.empty()) err = "deepseek41: the worker's window failed";
+            return true;
+        }
+        const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<float, std::milli>(b - a).count();
+        };
+        node_prof_[0] = ms(wr0, wr1);
+        node_prof_[1] = ms(wl0, wl1);
+        node_prof_[2] = ms(wl1, std::chrono::steady_clock::now());
+        picks.assign(p, p + head);
+        feats.clear();   // [tap][row][n_embd], the rows of this window only
+        for (int k = 0; k < node_n_taps_; ++k)
+            feats.insert(feats.end(), node_hfeat_ + (size_t) k * kMaxWindow * n, node_hfeat_ + ((size_t) k * kMaxWindow + T) * n);
+        return true;
+    }
+    float node_start_ms() const { return node_last_start_ms_; }
+    const float* node_prof() const { return node_prof_; }
+    size_t node_taps_held() const {
+        size_t t = 0;
+        for (size_t sl = 0; sl < feat_layers_.size(); ++sl) t += feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_;
+        return t;
+    }
+
 public:
 private:
     // The prompt path's workspaces and the expert tier share the card. The tier opens first; the workspaces size to
@@ -1329,7 +1611,7 @@ private:
         // what every card holds is what the chunk gets: a split sizes to the tighter card
         uint64_t free_b = ~0ull, total_b = 0;
         std::string why;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             uint64_t f = 0;
             if (!core::device_memory(m_.card_device(c), f, total_b, why)) {
                 err = "deepseek41: cannot read the free device memory: " + why;
@@ -1340,7 +1622,7 @@ private:
         // the reserve stays free through the read: the chunk halves to fit above it
         std::string te;
         uint64_t floor_b = 0;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
         const bool beside = short_prompt_;
         const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
@@ -1364,7 +1646,7 @@ private:
             prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
             const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
             bool fits = prefill_ != nullptr;
-            for (int c = 0; fits && c < nc_; ++c) {
+            for (int c = clo_; fits && c < chi_; ++c) {
                 uint64_t f = 0;
                 std::string w;
                 fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
@@ -1384,13 +1666,13 @@ private:
     // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
     void lend_tiers() {
         std::string te;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_all();
         }
     }
     bool ensure_positions(int64_t positions, std::string& err) {
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
         return true;
     }
@@ -1401,11 +1683,11 @@ private:
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error) {
         in_prompt_ = false;
         reopen_plan_ = 0;
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             if (!t) continue;
@@ -1417,7 +1699,7 @@ private:
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err) {
-        for (int c = 0; c < nc_; ++c)
+        for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]->kv_pool_short()) return prompt_no_room(err);
         return prompt_failed(err);
     }
@@ -1429,14 +1711,14 @@ private:
         if (!t || prefill_) return;
         short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
         if (short_prompt_) return;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
         }
     }
     void settle_tier() {
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->settle();
         }
@@ -1445,7 +1727,7 @@ private:
     // again (core::ExpertTier::forget_use; the slots keep their experts).
     void forget_tier_use() {
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
         }
@@ -1453,7 +1735,7 @@ private:
     void release_short_prompt() {
         if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         if (!short_prompt_) return;
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
     }
@@ -1467,9 +1749,9 @@ private:
             if (prefill_) prefill_->close_split_shares();
             return;
         }
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
             if (!tc) continue;
@@ -1527,7 +1809,7 @@ private:
             }
             return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
         }
-        for (int c = 0; c < nc_; ++c) {
+        for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             const float* src = dfeat_on(c);
             const cudaStream_t st = stream_on(c);
@@ -1543,6 +1825,16 @@ private:
             if (core::window_sync::host_sync(st) != cudaSuccess) {
                 err = "deepseek41: cannot read the drafter's features";
                 return false;
+            }
+        }
+        if (node_ == 1) {   // a two-node run: the head card's target rows came back with the window's picks ([tap][row][n_embd])
+            size_t k = 0;
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
+                if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != head_) continue;
+                const size_t rows_held = node_feat_.size() / n / std::max<size_t>(1, node_taps_held());
+                for (int r = 0; r < q && (size_t) r < rows_held; ++r)
+                    std::copy_n(node_feat_.data() + (k * rows_held + (size_t) r) * n, n, h_dfeat_ + (size_t) r * ff + sl * n);
+                ++k;
             }
         }
         return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
@@ -1973,7 +2265,7 @@ private:
             has_sampling_ = false;
         }
         if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
-        for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
+        for (int c = clo_; c < chi_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
             ToCard there(*this, c);
             if (!op_[(size_t) c]) continue;
             op_[(size_t) c]->commit_window(pos, stream_);
@@ -1992,7 +2284,7 @@ private:
         if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
         if (pos > 0 && (int64_t) hist_.size() < pos)
             return fail("positions must be consecutive from 0 (the session keeps one sequence)");
-        const int c_end = card0_only ? 1 : nc_;
+        const int c_end = card0_only ? 1 : chi_;
         if (pos == 0) {
             whole_from_ = 0;
             for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
@@ -2165,6 +2457,11 @@ private:
                     if (!se.empty()) return fail(se);
                 }
             }
+            if (node_ == 2 && node_dfeat_ != nullptr)   // a two-node worker: the drafter's target rows it runs, for the master
+                for (int k = 0; k < node_n_taps_; ++k)
+                    if (node_tap_[k] == il)
+                        for (int i = 0; i < v.n; ++i)
+                            dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, node_dfeat_ + (size_t) k * kMaxWindow * n, (int) n, st);
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
         }
         return true;
@@ -2228,7 +2525,7 @@ private:
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
         batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
-        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+        for (int c = clo_; c < chi_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         return true;   // the leader stays on the head card, where its take and draw are served from
     }
 
@@ -2275,12 +2572,12 @@ private:
             return fail("positions must be consecutive from 0 (the session keeps one sequence)");
         if (pos == 0) {
             whole_from_ = 0;
-            for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
+            for (int c = clo_; c < chi_; ++c) op_[(size_t) c]->reset();
             if (drafter_) drafter_->reset(dwin_);
         }
         {
             std::string se;
-            for (int c = 0; c < nc_; ++c)
+            for (int c = clo_; c < chi_; ++c)
                 if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
         }
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
@@ -2415,8 +2712,8 @@ private:
         if (!want_out && !next && !logits_out) {
             head_screened_ = false;
             head_screened_t_ = 0;
-            for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
-            for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
+            for (int c = clo_; c < chi_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+            for (int c = clo_; c < chi_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
             return true;
         }
 
@@ -2428,7 +2725,7 @@ private:
         const bool want_exact = logits_out != nullptr || needs_exact_head();
         head_screened_ = run_head_logits(normed_, head_q8_, logits_, T, want_exact, st);
         head_screened_t_ = T;
-        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+        for (int c = clo_; c < chi_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         if (T > 1) {
             if (draw_kernel_) {
                 if (sampling_.n_drawn > 0)
@@ -2533,7 +2830,7 @@ private:
         const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
         const int pf = (xcut_ - 1) & 1;
         const CardState& o = cs_[(size_t) head_];
-        if (!peer_ && cs_[0].dev != o.dev) {
+        if (node_ || (!peer_ && cs_[0].dev != o.dev)) {   // (a two-node run: the staging is what crosses the link)
             if (cudaMemcpyAsync(h_handoff_, x_, xb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
                 cudaMemcpyAsync(h_coef_, coef_f_[pf], czb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return fail("the rows' copy to the hand-off staging failed");
@@ -2550,7 +2847,11 @@ private:
         const int pf = (xcut_ - 1) & 1;
         const CardState& c0 = cs_[0];
         const int dst_dev = cs_[(size_t) head_].dev;
-        if (peer_) {
+        if (node_) {   // a two-node run: the rows the link left in the staging
+            if (cudaMemcpyAsync(x_, h_handoff_, xb, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(coef_f_[pf], h_coef_, czb, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return fail("the rows' copy from the hand-off staging failed");
+        } else if (peer_) {
             if (cudaMemcpyPeerAsync(x_, dst_dev, c0.x, c0.dev, xb, stream_) != cudaSuccess ||
                 cudaMemcpyPeerAsync(coef_f_[pf], dst_dev, c0.coef_f[pf], c0.dev, czb, stream_) != cudaSuccess)
                 return fail("the rows' copy over the card link failed");
@@ -2760,9 +3061,145 @@ private:
     cudaEvent_t feat_ev_ = nullptr;          // the last target layer's rows are in dfeat_
     cudaEvent_t feat_xfer_ev_ = nullptr;     // this card's feature rows crossed the cut (order only, never host-synced)
     int tap_rows_ = 0;           // the rows the running prompt chunk leaves in dfeat_
+    // a two-node run: 0 none, 1 master, 2 worker; the cards this process holds are [clo_, chi_)
+    int node_ = 0, clo_ = 0, chi_ = 1, node_id_ = 0;
+    std::vector<int32_t> node_tok_, node_hist_;   // (worker) a window's tokens and penalty histories off the link
+    std::vector<float> node_feat_;                // (master) the head card's target rows of the last window, [tap][row][n_embd]
+    float *node_dfeat_ = nullptr, *node_hfeat_ = nullptr;   // (worker) the same on its card, [tap][kMaxWindow][n_embd], and on the host
+    int node_n_taps_ = 0, node_tap_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    float node_last_start_ms_ = 0, node_prof_[3] = {0, 0, 0};
+    double node_prof_sum_[3] = {0, 0, 0}, node_stage0_ms_ = 0;
+    uint64_t node_windows_ = 0, node_rows_ = 0;
+    double node_worker_ms_ = 0, node_start_ms_ = 0, node_trip_ms_ = 0;
+    std::chrono::steady_clock::time_point node_t0_{};
 };
 
 }  // namespace
+
+// ---- a two-node run: the link (docs/architecture/two-node.md)
+
+std::string DsModel::node_hello(const char* role) const {
+    const size_t slash = path_.find_last_of("/\\");
+    uint64_t size = 0;
+    if (FILE* f = std::fopen(path_.c_str(), "rb")) {
+        if (fseeko(f, 0, SEEK_END) == 0) size = (uint64_t) ftello(f);
+        std::fclose(f);
+    }
+    return std::string("basalt node 1 deepseek41 ") + role + " pack=" + (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" +
+           std::to_string(size) + " layers=" + std::to_string(pack_.geo.n_layers) + " cut=" + std::to_string(cut_) + " n_embd=" +
+           std::to_string(pack_.geo.n_embd) + " rows=" + std::to_string(batch_rows()) + " context=" + std::to_string(context());
+}
+
+platform::NodeLink* DsModel::node_link(std::string& err) const {
+    if (node_link_) return node_link_.get();
+    const char* peer = std::getenv("BASALT_NODE_PEER");
+    std::string host;
+    int port = 0;
+    if (!platform::parse_host_port(peer != nullptr ? peer : "10.0.0.2:8092", host, port)) {
+        err = "deepseek41: BASALT_NODE_PEER is HOST:PORT, the worker's address";
+        return nullptr;
+    }
+    platform::LinkOptions lo;
+    lo.spin_us = 200;
+    lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk
+    std::string hello, lerr;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int tries = 0;; ++tries) {   // the worker listens once its own load is done
+        node_link_ = platform::NodeLink::connect(host, port, lo, node_hello("master"), hello, lerr);
+        if (node_link_) break;
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::minutes(30)) {
+            err = "deepseek41: no worker at " + host + ":" + std::to_string(port) + " after 30 minutes: " + lerr;
+            return nullptr;
+        }
+        if (tries % 15 == 0) basalt::log::info("basalt node", "waiting for the worker at %s:%d (%s)", host.c_str(), port, lerr.c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    if (hello != node_hello("worker")) {
+        err = "deepseek41: the worker at " + host + ":" + std::to_string(port) + " does not hold this run's other half: it says '" + hello +
+              "', expected '" + node_hello("worker") + "'";
+        node_link_.reset();
+        return nullptr;
+    }
+    basalt::log::info("basalt node", "master: layers 0-%d here, %d-%d and the head on %s:%d", cut_ - 1, cut_, pack_.geo.n_layers - 1, host.c_str(), port);
+    return node_link_.get();
+}
+
+int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (node_role_ != 2) return -1;
+    const char* at = std::getenv("BASALT_NODE_LISTEN");
+    std::string host, lerr;
+    int port = 0;
+    if (!platform::parse_host_port(at != nullptr ? at : "0.0.0.0:8092", host, port)) {
+        basalt::log::error("basalt node", "BASALT_NODE_LISTEN is ADDR:PORT");
+        return 2;
+    }
+    std::unique_ptr<platform::NodeListener> listener = platform::NodeListener::open(host, port, lerr);
+    if (!listener) {
+        basalt::log::error("basalt node", "worker: %s", lerr.c_str());
+        return 1;
+    }
+    platform::LinkOptions lo;
+    lo.spin_us = 200;
+    lo.timeout_ms = 0;   // a master may sit idle between requests for as long as it likes
+    basalt::log::info("basalt node", "worker: layers %d-%d and the head", cut_, pack_.geo.n_layers - 1);
+    std::printf("INFO node worker ready on %s:%d\n", host.c_str(), listener->port());
+    std::fflush(stdout);
+    std::vector<int32_t> picks;
+    std::vector<float> feats;
+    for (;;) {
+        std::string hello;
+        std::unique_ptr<platform::NodeLink> link = listener->accept(lo, node_hello("worker"), hello, lerr);
+        if (!link) {
+            basalt::log::warn("basalt node", "worker: %s", lerr.c_str());
+            continue;
+        }
+        if (hello != node_hello("master")) {
+            basalt::log::warn("basalt node", "worker: %s holds another run's half (%s), not served", link->peer().c_str(), hello.c_str());
+            continue;
+        }
+        basalt::log::info("basalt node", "worker: serving %s", link->peer().c_str());
+        uint64_t windows = 0;
+        for (;;) {
+            platform::LinkFrame f;
+            if (!link->recv_head(f, lerr)) {
+                basalt::log::warn("basalt node", "worker: %s (after %llu windows)", lerr.c_str(), (unsigned long long) windows);
+                break;
+            }
+            if (f.type == kNodeBye) break;
+            NodeWin h{};
+            if (f.type != kNodeWindow || f.bytes < sizeof h || !link->recv_body(&h, sizeof h, lerr) || h.session < 0 ||
+                h.session >= (int) sessions.size()) {
+                basalt::log::error("basalt node", "worker: a frame that is not a window of this run, closing");
+                break;
+            }
+            const auto w0 = std::chrono::steady_clock::now();
+            std::string err;
+            picks.clear();
+            if (!static_cast<Session*>(sessions[(size_t) h.session].get())->node_stage1(*link, h, f.bytes, picks, feats, err)) {
+                basalt::log::error("basalt node", "worker: %s, closing", err.c_str());
+                break;
+            }
+            bool sent = false;
+            if (!err.empty()) {
+                sent = link->send(kNodeError, err.data(), err.size(), lerr);
+            } else {
+                const Session* ws = static_cast<Session*>(sessions[(size_t) h.session].get());
+                const NodeWinReply rep{(int32_t) picks.size(), 0, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count(),
+                                       ws->node_start_ms(), ws->node_prof()[0], ws->node_prof()[1], ws->node_prof()[2], 0.0f};
+                const platform::LinkPart parts[3] = {{&rep, sizeof rep},
+                                                     {picks.data(), picks.size() * sizeof(int32_t)},
+                                                     {feats.data(), feats.size() * sizeof(float)}};
+                sent = link->send_parts(kNodeWindowReply, parts, 3, lerr);
+            }
+            if (!sent) {
+                basalt::log::warn("basalt node", "worker: %s", lerr.c_str());
+                break;
+            }
+            ++windows;
+        }
+        if (shared_tier_[1].tier) shared_tier_[1].tier->report("node");   // this card's expert tier over the master's stay
+    }
+}
 
 std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::string& err) {
     auto s = std::make_unique<Session>(model);

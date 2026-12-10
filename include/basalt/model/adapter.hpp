@@ -519,6 +519,9 @@ public:
     virtual Result attach(const LoadRequest& req, std::vector<std::unique_ptr<ModelSession>>& sessions) = 0;
     /// The model's gpu-mode peer (model/peer_hooks.hpp); null for a model that runs no peer.
     virtual PeerHooks* peer() const { return nullptr; }
+    /// A two-node run's worker (docs/architecture/two-node.md): serves the master over the node link with `sessions`, in
+    /// place of the engine's own commands, and returns the process's exit code. -1: this model is not a node worker.
+    virtual int node_serve(std::vector<std::unique_ptr<ModelSession>>& sessions) { (void) sessions; return -1; }
     /// Card `card`'s part of a several-card run once loaded (0 = the main card), for the start line after the load
     /// (model/multi_gpu.hpp gpu_parts_line): the peer's report when the model has one; empty: nothing to say.
     virtual std::string gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
