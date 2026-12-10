@@ -110,6 +110,9 @@ public:
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }
+    /// While on, a window of one row is kept apart like a longer one's rows, until commit_window: a row that follows
+    /// drafts (the second part of a two-node window sent in two) may be refused.
+    virtual void tentative(bool on) { (void) on; }
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}

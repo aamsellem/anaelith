@@ -117,6 +117,29 @@ public:
                               node_worker_ms_ / (double) node_windows_, node_prof_sum_[0] / (double) node_windows_,
                               node_start_ms_ / (double) node_windows_, node_prof_sum_[1] / (double) node_windows_,
                               node_prof_sum_[2] / (double) node_windows_);
+        if (node_ == 1 && node_pipe_n_ > 0) {
+            std::string cal;
+            for (int b = 0; b < 10; ++b)
+                if (pipe_cal_[b][0] > 0) cal += " " + std::to_string(b) + ":" + std::to_string(pipe_cal_[b][1]) + "/" + std::to_string(pipe_cal_[b][0]);
+            basalt::log::info("basalt node", "two-part windows by tenth of the first draft's confidence, skipped/sent:%s", cal.c_str());
+        }
+        if (lprof_) {
+            lprof_collect();
+            for (int b = 0; b < 2; ++b)
+                if (lp_n_[b] > 0)
+                    basalt::log::info("basalt node", "layer profile, windows of %s: %llu windows, %.2f rows; ms a window: expansion and norm "
+                                      "%.2f, attention %.2f, its mix %.2f, router %.2f, shared expert %.2f, routed experts %.2f",
+                                      b ? "several rows" : "one row", (unsigned long long) lp_n_[b], lp_rows_[b] / (double) lp_n_[b],
+                                      lp_sum_[b][0] / (double) lp_n_[b], lp_sum_[b][1] / (double) lp_n_[b], lp_sum_[b][2] / (double) lp_n_[b],
+                                      lp_sum_[b][3] / (double) lp_n_[b], lp_sum_[b][4] / (double) lp_n_[b], lp_sum_[b][5] / (double) lp_n_[b]);
+            for (cudaEvent_t e : lp_ev_) cudaEventDestroy(e);
+        }
+        if (node_ == 1 && node_pipe_n_ + node_whole_n_ > 0)
+            basalt::log::info("basalt node", "windows of drafts: %llu sent in two parts, %.2f ms each (%llu with the second part skipped, "
+                              "%.2f ms each), %llu sent whole, %.2f ms each", (unsigned long long) node_pipe_n_,
+                              node_pipe_n_ ? node_pipe_ms_ / (double) node_pipe_n_ : 0.0, (unsigned long long) node_pipe_skip_,
+                              node_pipe_skip_ ? node_pipe_skip_ms_ / (double) node_pipe_skip_ : 0.0, (unsigned long long) node_whole_n_,
+                              node_whole_n_ ? node_whole_ms_ / (double) node_whole_n_ : 0.0);
         for (int c = clo_; c < chi_; ++c) {
             set_card(c);
             if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
@@ -180,11 +203,15 @@ public:
         clo_ = m_.live_lo();
         chi_ = node_ ? m_.live_hi() : nc_;
         if (node_) node_id_ = m_.node_next_session();
+        if (const char* lp = std::getenv("BASALT_LAYER_PROF"); lp != nullptr && std::atoi(lp) > 0) lprof_ = true;
         if (node_ == 1) {
             const char* e = std::getenv("BASALT_NODE_EARLY");
             node_early_ = e != nullptr && *e ? std::atoi(e) : -1;
             const char* pw = std::getenv("BASALT_NODE_PROMPT");
             node_prompt_windows_ = pw != nullptr && std::string(pw) == "windows";
+            const char* pp = std::getenv("BASALT_NODE_PIPE");
+            node_pipe_ = pp != nullptr ? std::clamp(std::atoi(pp), 0, 2) : 0;
+            if (const char* pb = std::getenv("BASALT_NODE_PIPE_BIAS"); pb != nullptr && std::atof(pb) > 0.0) pipe_bias_ = (float) std::atof(pb);
         } else if (node_ == 2) {
             if (const char* tr = std::getenv("BASALT_NODE_TRACE"); tr != nullptr && *tr && node_trace_file() == nullptr)
                 node_trace_file() = std::fopen(tr, "w");
@@ -1442,13 +1469,86 @@ protected:
         node_stage0_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return a.ok() ? decode_batch_stage1(&self, &q, 1) : a;
     }
+    // A window of drafts in two parts. Row 0's input is a kept token, so its row is kept whatever comes back: it leaves
+    // first, as a window of its own, and the worker runs it while this node runs the drafts' rows (a second window, one
+    // position on, held apart until the next window's start says how many of its rows stay). The worker runs the second
+    // part only when its pick for row 0 is the first draft; otherwise none of those rows can be kept and it answers at
+    // once. The picks and the drafter's target rows come back as one window's.
+    model::Result node_pipe(const model::DecodeRequest& r) {
+        model::ModelSession* self = this;
+        const auto t0 = std::chrono::steady_clock::now();
+        model::DecodeRequest a = r, b = r;
+        a.n_tokens = 1;
+        a.row_tokens = &pipe_pick_;
+        a.next_token = nullptr;
+        b.tokens = r.tokens + 1;
+        b.n_tokens = r.n_tokens - 1;
+        b.pos = r.pos + 1;
+        b.row_tokens = r.row_tokens + 1;
+        if (r.history != nullptr && r.history_len > 0) b.history = r.history + r.history_len;
+        kernels::SamplerParams spb;
+        if (r.sampling) {
+            spb = *r.sampling;
+            spb.counter += 1;   // row 0's draw is the first part's
+            b.sampling = &spb;
+        }
+        if (const model::Result ra = decode_batch_stage0(&self, &a, 1); !ra.ok()) return ra;
+        pipe_pending_ = true;
+        pipe_chain_ = true;
+        op_[0]->tentative(true);
+        const model::Result rb = decode_batch_stage0(&self, &b, 1);
+        op_[0]->tentative(false);
+        pipe_chain_ = false;
+        node_stage0_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!rb.ok()) {   // the first part's answer is on its way: read, so the link stays in step
+            std::string e;
+            bool sk = false;
+            if (platform::NodeLink* link = m_.node_link(e)) node_recv_one(*link, 1, 1, &pipe_pick_, pipe_feat_, sk, e);
+            pipe_pending_ = false;
+            return rb;
+        }
+        const model::Result r1 = decode_batch_stage1(&self, &b, 1);
+        if (!r1.ok()) return r1;
+        r.row_tokens[0] = pipe_pick_;
+        if (drafter_) {   // batch_take left the second part's place: the rows are the whole window's
+            feat_pos0_ = r.pos;
+            feat_n_ = r.n_tokens;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        node_pipe_ms_ += ms;
+        if (pipe_skipped_last_) {
+            ++node_pipe_skip_;
+            node_pipe_skip_ms_ += ms;
+        }
+        if (pipe_conf_ >= 0.0f) {
+            const int bk = std::clamp((int) (pipe_conf_ * 10.0f), 0, 9);
+            ++pipe_cal_[bk][0];
+            pipe_cal_[bk][1] += pipe_skipped_last_ ? 1 : 0;
+        }
+        return {};
+    }
     model::Result node_decode(const model::DecodeRequest& r) {
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
         if (r.logits) return {model::Status::NotImplemented, "deepseek41: a two-node run does not carry the logits yet"};
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
-            return node_window(r);
+            const kernels::SamplerParams* sp = r.sampling;
+            if (node_pipe_ && r.n_tokens >= 2 && !(sp && (sp->think_temperature >= 0.0f || sp->row_offsets))) {
+                // The drafter's confidence in the first draft, when the window carries its drafts: sending the window in
+                // two parts costs a second window's fixed time on both nodes and saves the drafts' rows on the worker
+                // when the first draft is refused, so it pays when that is likely enough for the window's length.
+                pipe_conf_ = last_drawn_.n > 0 && last_drawn_.token[0] == r.tokens[1] ? last_drawn_.conf[0] : -1.0f;
+                static constexpr float kRefuse[kMaxWindow + 1] = {1.0f, 1.0f, 0.48f, 0.24f, 0.12f, 0.08f, 0.055f, 0.055f, 0.055f};
+                if (node_pipe_ == 1 || (pipe_conf_ >= 0.0f && 1.0f - pipe_conf_ > kRefuse[r.n_tokens] * pipe_bias_)) return node_pipe(r);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const model::Result a = node_window(r);
+            if (r.n_tokens >= 2) {
+                node_whole_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                ++node_whole_n_;
+            }
+            return a;
         }
         for (int i = 0; i < r.n_tokens; ++i) {   // as decode_window: a token a step, the pick after the last
             model::DecodeRequest q = r;
@@ -1599,6 +1699,7 @@ private:
         h.hist_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
         h.has_sampling = r.sampling ? 1 : 0;
         h.pos = r.pos;
+        h.chain = pipe_chain_ ? 1 : 0;
         std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
         if (drafter_)
             for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
@@ -1620,33 +1721,34 @@ private:
         err = "node link: " + err;
         return false;
     }
-    // ... and its answer: the picks, where batch_draw hands them out.
-    bool node_recv(const model::BatchView& v, std::string& err) {
-        platform::NodeLink* link = m_.node_link(err);
-        if (!link) return false;
+    // One window's answer off the link: 1 its picks and target rows read (or `skipped`: a chained window the worker did not
+    // run, its picks -1), 0 the worker refused the window (err; the link stays in step), -1 the link broke.
+    int node_recv_one(platform::NodeLink& link, int T, int head, int32_t* picks, std::vector<float>& feat, bool& skipped, std::string& err) {
         platform::LinkFrame f;
-        if (!link->recv_head(f, err)) {
+        if (!link.recv_head(f, err)) {
             err = "node link: " + err;
-            return false;
+            return -1;
         }
         if (f.type == kNodeError) {
             std::string why((size_t) f.bytes, ' ');
-            if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), err)) return false;
+            if (f.bytes != 0 && !link.recv_body(why.data(), why.size(), err)) return -1;
             err = "worker: " + why;
-            return false;
+            return 0;
         }
         NodeWinReply rep{};
-        size_t taps = 0;
-        if (drafter_)
-            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) taps += feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_;
-        const size_t feat_floats = taps * (size_t) v.reqs[0].n_tokens * (size_t) g_.n_embd;
-        node_feat_.resize(feat_floats);
-        if (f.type != kNodeWindowReply || f.bytes < sizeof rep || !link->recv_body(&rep, sizeof rep, err) || rep.head != v.head[0] ||
-            f.bytes != sizeof rep + (size_t) rep.head * sizeof(int32_t) + feat_floats * sizeof(float) ||
-            (rep.head > 0 && !link->recv_body(h_next_, (size_t) rep.head * sizeof(int32_t), err)) ||
-            (feat_floats > 0 && !link->recv_body(node_feat_.data(), feat_floats * sizeof(float), err))) {
+        const size_t feat_floats = (drafter_ ? node_taps_held() : 0) * (size_t) T * (size_t) g_.n_embd;
+        if (f.type != kNodeWindowReply || f.bytes < sizeof rep || !link.recv_body(&rep, sizeof rep, err) || rep.head != head) {
             err = "node link: a window answer of another shape";
-            return false;
+            return -1;
+        }
+        skipped = rep.skipped != 0;
+        const size_t on_link = skipped ? 0 : feat_floats;
+        feat.assign(feat_floats, 0.0f);
+        if (f.bytes != sizeof rep + (size_t) rep.head * sizeof(int32_t) + on_link * sizeof(float) ||
+            (rep.head > 0 && !link.recv_body(picks, (size_t) rep.head * sizeof(int32_t), err)) ||
+            (on_link > 0 && !link.recv_body(feat.data(), on_link * sizeof(float), err))) {
+            err = "node link: a window answer of another shape";
+            return -1;
         }
         ++node_windows_;
         node_worker_ms_ += rep.worker_ms;
@@ -1655,7 +1757,39 @@ private:
         node_prof_sum_[1] += rep.layers_ms;
         node_prof_sum_[2] += rep.tail_ms;
         node_trip_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - node_t0_).count();
-        node_rows_ += (uint64_t) v.reqs[0].n_tokens;
+        if (!skipped) node_rows_ += (uint64_t) T;
+        return 1;
+    }
+    // ... and its answer: the picks, where batch_draw hands them out. A window sent in two parts: the first part's answer
+    // comes first, and the target rows of both stand as one window's.
+    bool node_recv(const model::BatchView& v, std::string& err) {
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        const model::DecodeRequest& r = v.reqs[0];
+        const bool two = pipe_pending_;
+        pipe_pending_ = false;
+        int first = 1;
+        std::string e1;
+        bool skip1 = false, skipped = false;
+        if (two && (first = node_recv_one(*link, 1, 1, &pipe_pick_, pipe_feat_, skip1, e1)) < 0) {
+            err = e1;
+            return false;
+        }
+        const int got = node_recv_one(*link, r.n_tokens, v.head[0], h_next_, node_feat_, skipped, err);
+        if (got < 0) return false;
+        if (first == 0) err = e1;
+        if (first == 0 || got == 0) return false;
+        if (two) {
+            const size_t n = (size_t) g_.n_embd, taps = drafter_ ? node_taps_held() : 0, Tb = (size_t) r.n_tokens;
+            pipe_merge_.resize(taps * (Tb + 1) * n);
+            for (size_t k = 0; k < taps; ++k) {
+                std::copy_n(pipe_feat_.data() + k * n, n, pipe_merge_.data() + k * (Tb + 1) * n);
+                std::copy_n(node_feat_.data() + k * Tb * n, Tb * n, pipe_merge_.data() + (k * (Tb + 1) + 1) * n);
+            }
+            node_feat_.swap(pipe_merge_);
+            ++node_pipe_n_;
+            pipe_skipped_last_ = skipped;
+        }
         return true;
     }
 
@@ -1683,6 +1817,24 @@ public:
             return false;
         }
         const auto wr1 = std::chrono::steady_clock::now();
+        if (h.chain != 0 && (h.pos != node_last_end_ || node_tok_[0] != node_last_pick_)) {
+            // the second part of a window whose first draft the pick before it refused: none of its rows can be kept
+            node_skipped_ = true;
+            picks.assign((size_t) std::max(h.head, 0), -1);
+            feats.clear();
+            node_last_start_ms_ = 0;
+            node_prof_[0] = std::chrono::duration<float, std::milli>(wr1 - wr0).count();
+            node_prof_[1] = node_prof_[2] = 0;
+            return true;
+        }
+        node_skipped_ = false;
+        node_last_pick_ = -1;
+        node_last_end_ = -1;
+        struct Tentative {   // a chained window of one row is held apart like a longer one's rows
+            LayerOps* op;
+            ~Tentative() { op->tentative(false); }
+        } tentative{op_[(size_t) head_].get()};
+        tentative.op->tentative(h.chain != 0);
         if (std::FILE* tf = node_trace_file()) {
             std::fflush(tf);   // the window before, whole
             std::fprintf(tf, "W %lld %d", (long long) h.pos, h.T);
@@ -1765,12 +1917,17 @@ public:
         node_prof_[1] = ms(wl0, wl1);
         node_prof_[2] = ms(wl1, std::chrono::steady_clock::now());
         picks.assign(p, p + head);
+        if (head > 0) {
+            node_last_pick_ = p[head - 1];
+            node_last_end_ = h.pos + h.T;
+        }
         feats.clear();   // [tap][row][n_embd], the rows of this window only
         for (int k = 0; k < node_n_taps_; ++k)
             feats.insert(feats.end(), node_hfeat_ + (size_t) k * kMaxWindow * n, node_hfeat_ + ((size_t) k * kMaxWindow + T) * n);
         return true;
     }
     float node_start_ms() const { return node_last_start_ms_; }
+    bool node_skipped() const { return node_skipped_; }
     const float* node_prof() const { return node_prof_; }
     size_t node_taps_held() const {
         size_t t = 0;
@@ -2575,7 +2732,14 @@ private:
         std::string err;
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
         const int32_t* wpos[2] = {nullptr, nullptr};
+        const bool lp = lprof_ && node_ != 0 && v.n == 1;
+        if (lp) {
+            lprof_collect();
+            lp_R_ = R;
+            lp_layers_ = il_hi - il_lo;
+        }
         for (int il = il_lo; il < il_hi; ++il) {
+            if (lp) lprof_mark(il - il_lo, 0);
             const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
             if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
                 hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
@@ -2638,6 +2802,7 @@ private:
                 for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
                 rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
             }
+            if (lp) lprof_mark(il - il_lo, 1);
             DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
             hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
                      coef_a_, mix_st_);
@@ -2658,8 +2823,10 @@ private:
                 }
                 if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
             }
+            if (lp) lprof_mark(il - il_lo, 2);
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
             hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
+            if (lp) lprof_mark(il - il_lo, 3);
             DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
             DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
             hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
@@ -2680,8 +2847,10 @@ private:
                                          lossy_->route_counts(), st);
             DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
             ops_->stage_ids(R, ids_, st);
+            if (lp) lprof_mark(il - il_lo, 4);
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+            if (lp) lprof_mark(il - il_lo, 5);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
             if (drafter_ && il == feat_last_) {
                 // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
@@ -2709,6 +2878,10 @@ private:
                         for (int i = 0; i < v.n; ++i)
                             dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, node_dfeat_ + (size_t) k * kMaxWindow * n, (int) n, st);
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+            if (lp) {
+                lprof_mark(il - il_lo, 6);
+                if (il + 1 == il_hi) lp_pending_ = true;
+            }
             if (node_ == 1 && il == node_early_ && v.n == 1 && R <= kMaxWindow && pred_hx_ != nullptr) {
                 DS_CUDA(cudaEventSynchronize(pred_ev_));   // behind this layer's router on the stream: reached already
                 std::string le;
@@ -3422,6 +3595,50 @@ private:
     uint64_t node_guesses_ = 0;
     double node_prof_sum_[3] = {0, 0, 0}, node_stage0_ms_ = 0;
     uint64_t node_windows_ = 0, node_rows_ = 0;
+    // a window sent in two parts (BASALT_NODE_PIPE): its first row, whose input is a kept token, leaves for the worker
+    // while this node runs the drafts' rows; the worker runs those only when its pick for the first row is the first draft.
+    // (master) on; the first part's answer is still on the link; the frame being sent is the second part; the first
+    // part's pick and target rows; the windows sent so and those whose second part the worker skipped.
+    // (worker) the last window's last pick and the position after it; whether the last frame was skipped.
+    int node_pipe_ = 0;   // 0 off, 1 every window of drafts, 2 by the drafter's confidence in the first draft
+    float pipe_conf_ = -1.0f, pipe_bias_ = 1.0f;
+    uint32_t pipe_cal_[10][2] = {};   // by tenth of that confidence: the windows sent in two parts, and those skipped
+    bool pipe_pending_ = false, pipe_chain_ = false, node_skipped_ = false, pipe_skipped_last_ = false;
+    int32_t pipe_pick_ = -1, node_last_pick_ = -1;
+    int64_t node_last_end_ = -1;
+    std::vector<float> pipe_feat_, pipe_merge_;
+    uint64_t node_pipe_n_ = 0, node_pipe_skip_ = 0;
+    // BASALT_LAYER_PROF=1 (a measure): where a batch window's time goes on this card's stream, by part of a layer, for
+    // windows of one row and of more. Seven timed events a layer; read at the next window's start.
+    bool lprof_ = false, lp_pending_ = false;
+    std::vector<cudaEvent_t> lp_ev_;
+    int lp_R_ = 0, lp_layers_ = 0;
+    double lp_sum_[2][6] = {{0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}}, lp_rows_[2] = {0, 0};
+    uint64_t lp_n_[2] = {0, 0};
+    void lprof_mark(int layer, int k) {
+        const size_t i = (size_t) layer * 7 + (size_t) k;
+        while (lp_ev_.size() <= i) {
+            cudaEvent_t e = nullptr;
+            cudaEventCreate(&e);
+            lp_ev_.push_back(e);
+        }
+        cudaEventRecord(lp_ev_[i], stream_);
+    }
+    void lprof_collect() {
+        if (!lp_pending_) return;
+        lp_pending_ = false;
+        const int b = lp_R_ > 1 ? 1 : 0;
+        cudaEventSynchronize(lp_ev_[(size_t) (lp_layers_ - 1) * 7 + 6]);
+        for (int l = 0; l < lp_layers_; ++l)
+            for (int k = 0; k < 6; ++k) {
+                float ms = 0;
+                if (cudaEventElapsedTime(&ms, lp_ev_[(size_t) l * 7 + k], lp_ev_[(size_t) l * 7 + k + 1]) == cudaSuccess) lp_sum_[b][k] += ms;
+            }
+        ++lp_n_[b];
+        lp_rows_[b] += lp_R_;
+    }
+    double node_pipe_ms_ = 0, node_pipe_skip_ms_ = 0, node_whole_ms_ = 0;
+    uint64_t node_whole_n_ = 0;
     double node_worker_ms_ = 0, node_start_ms_ = 0, node_trip_ms_ = 0;
     std::chrono::steady_clock::time_point node_t0_{};
 };
@@ -3558,7 +3775,7 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                 sent = link->send(kNodeError, err.data(), err.size(), lerr);
             } else {
                 const Session* ws = static_cast<Session*>(sessions[(size_t) h.session].get());
-                const NodeWinReply rep{(int32_t) picks.size(), 0, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count(),
+                const NodeWinReply rep{(int32_t) picks.size(), ws->node_skipped() ? 1 : 0, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count(),
                                        ws->node_start_ms(), ws->node_prof()[0], ws->node_prof()[1], ws->node_prof()[2], 0.0f};
                 const platform::LinkPart parts[3] = {{&rep, sizeof rep},
                                                      {picks.data(), picks.size() * sizeof(int32_t)},

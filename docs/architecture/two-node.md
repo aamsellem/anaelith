@@ -135,10 +135,11 @@ The second model, and the first whose pack one machine cannot hold in memory: ST
 (24 GB of VRAM, 96 GB of RAM) leaves 9,600 of its 15,360 experts (115 GiB) on the SSD. Its engine (`src/models/deepseek41`)
 already splits its layers over two cards of one machine; a two-node run makes each card a process on its own machine.
 
-- `BASALT_NODE_ROLE=master|worker` and `BASALT_NODE_CUT=20` in the environment (flags are to follow) make a process plan the
-  layer split and hold one card of it: the master card 0 (the embeddings, layers 0 to 19, the DSpark drafter, the server), the
-  worker card 1 (layers 20 to 39, the head, the sampling). The worker listens on `BASALT_NODE_LISTEN`, the master connects to
-  `BASALT_NODE_PEER`. Each loads its own card's tensors and expert tier only: with the cut at 20 every expert of a node's layers
+- `--node-role master|worker` (with `--node-cut 20`, its default here) makes a process plan the layer split and hold one card
+  of it: the master card 0 (the embeddings, layers 0 to 19, the DSpark drafter, the server), the worker card 1 (layers 20 to 39,
+  the head, the sampling). The worker listens on `--node-listen ADDR:PORT`, the master connects to `--node-peer HOST:PORT`
+  (10.0.0.2:8092 when not given). The flags set the environment the model reads (`BASALT_NODE_ROLE`, `BASALT_NODE_CUT`,
+  `BASALT_NODE_LISTEN`, `BASALT_NODE_PEER`, `BASALT_NODE_PIPE`), which works alone too. Each loads its own card's tensors and expert tier only: with the cut at 20 every expert of a node's layers
   is in its VRAM or RAM, none on a disk. A node's tier is alone on its machine, so it counts the machine's whole RAM
   (`ExpertTierSpec::ram_whole`) and homes on the card only what RAM cannot hold (`homes_least`): the master's layers sit whole in
   RAM (53.2 GiB) with 107 copies a layer on the card, the worker's larger ones take 80.0 GiB of RAM, 12 homes and 50 copies a
@@ -185,6 +186,21 @@ of the worker's then find the card). Forced through 1,200 tokens of the exact ru
 second exact run differs on 1.5 to 2.3% (the tiers' placement moves the rounding). They stay opt-in. On a layer split the head
 card's routers read the held-experts table at the model's layer index where its tier counts from 0, so the flags did nothing
 past the cut: fixed here, and the same fix serves two cards in one machine.
+
+During a decode window the two cards still take turns. `--node-pipe on|auto` (master) is a trial at overlapping them
+inside one conversation: a window of drafts leaves in two parts. Row 0's input is a kept token, so its row is kept whatever comes
+back: it goes first, as a window of its own, and the worker runs it while the master runs the drafts' rows (a second window one
+position on, held apart like any refused tail: `LayerOps::tentative` covers the one-row case). The second frame is chained: the
+worker runs it only when its pick for row 0 is the first draft, and answers at once otherwise. The output is the whole window's.
+Measured on the three prompts (400 tokens): 23 to 34% of the windows have their second part skipped and cost 27 ms instead of
+44, but a window that is not skipped costs 51 ms, since each part pays a window's fixed time on both nodes (8.5 ms on the master,
+10.8 ms on the worker, whatever its rows: the attention is 3.9 ms of the master's). `on` gives struct +5% and conv and prose -8%;
+`auto` splits when the drafter's confidence in its first draft is low for the window's length (the confidence is a fair
+predictor: 40 to 60% of first drafts under 0.8 are refused, 1 to 9% above) and lands within the noise of the whole windows
+(four runs each: conv 52.1 against 53.0, struct 80.5 against 82.6, prose 45.9 against 45.1 tokens a second). Off by default. The drafter reads
+the worker's rows of every window, so the master cannot draft ahead of the worker's answer, and what an overlap could give one
+conversation is bounded by those fixed times. Two conversations overlap for free (above). `BASALT_LAYER_PROF=1` prints where a
+window's time goes by part of a layer.
 
 A guess of a window's experts ahead of the window (`ExpertTier::predict`, `BASALT_NODE_GUESS`, `BASALT_NODE_EARLY`,
 `BASALT_NODE_PREFETCH`) is in the tree as a trial: the worker's routers over the rows as the master has them early name 43% of the

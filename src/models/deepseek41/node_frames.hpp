@@ -36,10 +36,12 @@ struct NodeWin {
     int64_t pos;
     /// The drafter's target layers the worker runs, in slot order (-1: none): their rows come back with the picks.
     int32_t n_taps, tap_layer[kNodeTaps];
-    int32_t pad;
+    /// 1: the window continues the one before it on its drafts (a window sent in two parts, its first row ahead): the
+    /// worker runs it only when its last pick is this window's first token, and answers `skipped` otherwise.
+    int32_t chain;
 };
 struct NodeWinReply {
-    int32_t head, pad;
+    int32_t head, skipped;   // skipped: a chained window whose first token the pick before it refused; no rows follow
     float worker_ms, start_ms;   // the worker's time in the window, and the part before its layers (its side of the window's start)
     float recv_ms, layers_ms, tail_ms, pad2;   // reading the frame; its layers and head, as launched; the takes, the draws and the wait
 };

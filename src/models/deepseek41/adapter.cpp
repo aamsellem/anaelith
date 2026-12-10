@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
+#include "basalt/platform/node_link.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -26,6 +27,7 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
+constexpr int kNodeCut = 20;   // a two-node run's cut: the last layer whose compressed rows the layers above read
 constexpr float kRoutePriorBare = 0.1f;   // --route-prior alone: on the biased score, which runs about 0.5 to 3
 
 class Adapter final : public model::ModelAdapter {
@@ -93,6 +95,42 @@ public:
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        // A two-node run (docs/architecture/two-node.md), the flags Flash-Next's engine takes. The model and its sessions
+        // read the run from the environment (BASALT_NODE_ROLE, _CUT, _PEER, _LISTEN, _PIPE), which a flag sets over.
+        else if (a == "--node-role") {
+            const std::string v = args.next("--node-role");
+            if (v != "master" && v != "worker") {
+                basalt::log::error("basalt deepseek41", "--node-role %s: master or worker", v.c_str());
+                code = 2;
+            }
+            ::setenv("BASALT_NODE_ROLE", v.c_str(), 1);
+        } else if (a == "--node-peer" || a == "--node-listen") {
+            const std::string v = args.next(a.c_str());
+            std::string host;
+            int port = 0;
+            if (!platform::parse_host_port(v, host, port)) {
+                basalt::log::error("basalt deepseek41", "%s %s: %s", a.c_str(), v.c_str(),
+                                   a == "--node-peer" ? "HOST:PORT, the worker's address" : "ADDR:PORT, where the worker listens");
+                code = 2;
+            }
+            ::setenv(a == "--node-peer" ? "BASALT_NODE_PEER" : "BASALT_NODE_LISTEN", v.c_str(), 1);
+        } else if (a == "--node-cut") {
+            const std::string v = args.next("--node-cut");
+            if (std::atoi(v.c_str()) != kNodeCut) {
+                basalt::log::error("basalt deepseek41", "--node-cut %s: a two-node run of this model cuts before layer %d (the layers "
+                                   "above read that layer's compressed rows)", v.c_str(), kNodeCut);
+                code = 2;
+            }
+            ::setenv("BASALT_NODE_CUT", v.c_str(), 1);
+        } else if (a == "--node-pipe") {
+            const std::string v = args.next("--node-pipe");
+            if (v != "off" && v != "on" && v != "auto") {
+                basalt::log::error("basalt deepseek41", "--node-pipe %s: off, on (every window of drafts leaves in two parts) or auto "
+                                   "(when the drafter doubts its first draft)", v.c_str());
+                code = 2;
+            }
+            ::setenv("BASALT_NODE_PIPE", v == "on" ? "1" : v == "auto" ? "2" : "0", 1);
+        }
         else return false;
         return true;
     }
@@ -113,6 +151,14 @@ public:
         if (!o.kv_pool) {
             basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
             return 2;
+        }
+        if (const char* role = std::getenv("BASALT_NODE_ROLE"); role != nullptr && *role) {
+            const std::string r = role;
+            if (r != "master" && r != "worker") {
+                basalt::log::error("basalt deepseek41", "BASALT_NODE_ROLE=%s: master or worker", role);
+                return 2;
+            }
+            ::setenv("BASALT_NODE_CUT", std::to_string(kNodeCut).c_str(), 0);
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);

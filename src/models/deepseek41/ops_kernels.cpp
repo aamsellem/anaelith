@@ -396,6 +396,7 @@ public:
     }
 
     void turn_restored() override { win_n_ = 0; }
+    void tentative(bool on) override { tent_ = on; }
 
     void reset() override {
         win_n_ = 0;
@@ -469,7 +470,7 @@ public:
         }
         if (!ensure_tier(err)) return false;
         commit_window(pos, stream);
-        if (T > 1) {
+        if (T > 1 || tent_) {
             win_pos0_ = pos;
             win_n_ = T;
         }
@@ -732,7 +733,7 @@ public:
             for (int i = 0; i < n_segs; ++i) {
                 const CompressArgs ca = seg[i]->compress_args(il);
                 const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+                if (nr[i] > 1 || seg[i]->tent_) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
                 else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
             }
         }
@@ -1655,6 +1656,7 @@ private:
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
     int win_n_ = 0;
+    bool tent_ = false;   // a one-row window is kept apart too (tentative())
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
 };
