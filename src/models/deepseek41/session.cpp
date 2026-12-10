@@ -1275,7 +1275,9 @@ public:
             pr.total_tokens = n_rows;
             pr.pos = pos;
             pr.rows_after = -1;
-            pr.more = true;   // text follows a picture: the worker keeps its prompt state as this node does
+            // the worker closes its side after the picture, as this node does below: its tier takes back the memory it
+            // lent the read (left open, the windows that follow ran with no expert on its card)
+            pr.more = false;
             if (!node_prompt_open(pr, err)) return prompt_failed(err);
         }
         bool ran = prefill_->run_embeddings(rows, n_rows, pos, hist_, err);
