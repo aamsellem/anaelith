@@ -1007,6 +1007,11 @@ public:
             armed.peer = peer;
         }
         await_ids(st, T * K);
+        if (std::FILE* tf = node_trace_file()) {
+            std::fprintf(tf, "L %d %d %d", il, T, K);
+            for (int r = 0; r < T * K; ++r) std::fprintf(tf, " %d", (int) h_ids_[r]);
+            std::fputc('\n', tf);
+        }
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];
         int nu = 0;

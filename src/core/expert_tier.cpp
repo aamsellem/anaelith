@@ -146,7 +146,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     //  - otherwise, if GPU homes take the hottest `dev_homes` experts and the remaining cold experts fit
     //    compactly in RAM, report `n_expert_ - dev_homes` so
     //    plan_homes assigns zero file spill while keeping GPU homes pinned in place.
-    const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
+    int dev_homes = std::min(n_expert_, main_homes + peer_slots);
     auto cold_ram_bytes = [&](int homed) -> uint64_t {
         uint64_t sum = 0;
         for (int l = 0; l < n_layers_; ++l) {
@@ -158,6 +158,23 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         }
         return sum;
     };
+    // (ExpertTierSpec::homes_least) the fewest homes whose cold rest fits in RAM: the card's other slots are copies, which
+    // follow the text where homes stay the profile's
+    bool least_homes = false;
+    if (s_.homes_least && any_per_expert && peers_.empty() && main_homes > 0 && s_.resident_budget == 0 && s_.diag_tier_ram < 0) {
+        const uint64_t room = core::ram_tier_room(avail, tier_reserve, true);
+        int lo = 0, hi = main_homes;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (cold_ram_bytes(mid) <= room) hi = mid;
+            else lo = mid + 1;
+        }
+        if (lo < main_homes && cold_ram_bytes(lo) <= room) {
+            basalt::log::info(s_.area.c_str(), "expert homes: %d a layer on the card instead of %d (RAM holds the rest)", lo, main_homes);
+            main_homes = main_homes_ = dev_homes = lo;
+            least_homes = lo > 0;   // (none left: the plan below finds RAM roomy by itself)
+        }
+    }
     const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
     auto places_in = [&](uint64_t bytes) {
         const uint64_t room = core::ram_tier_room(bytes, tier_reserve, true);
@@ -189,13 +206,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
     const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true);
-    const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
+    const uint64_t slice_room = s_.ram_whole ? whole_room : core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
     const uint64_t cap_places =
         (any_per_expert && slice_room >= compact_ram_total)
             ? (uint64_t) n_expert_ + 1 + (slice_room - compact_ram_total) / one_each_ram
             : slice_room / one_each_ram;
     // (a model that keeps its homes reads it as no room: plan_homes then homes all the card holds)
-    const int ram_cap = ram_given ? -1 : s_.keep_homes ? 0 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    // (the homes cut to the fewest are kept as homes: read as no room, like keep_homes)
+    const int ram_cap = ram_given ? -1 : s_.keep_homes || least_homes ? 0 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;

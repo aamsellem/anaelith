@@ -303,10 +303,17 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         // expert takes the pool ~0.65 ms, a bus copy 0.16 to 0.5 ms); BASALT_TIER_BUS_NEAREST=0|1 says so for any run.
         const char* e = std::getenv("BASALT_TIER_BUS_NEAREST");
         s.bus_nearest = e != nullptr && *e != '\0' ? *e == '1' : node_role_ != 0;
+        s.ram_whole = node_role_ != 0;   // its machine holds this card's tier alone
+        const char* hl = std::getenv("BASALT_TIER_HOMES_LEAST");
+        s.homes_least = hl != nullptr && *hl != '\0' ? *hl == '1' : node_role_ != 0;
     }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // (trials) BASALT_TIER_VICTIM_HALF_LIFE and BASALT_TIER_ADMIT_MARGIN in place of the two above: 0 and 0 make the
+    // card's copies a plain least-recently-used cache
+    if (const char* e = std::getenv("BASALT_TIER_VICTIM_HALF_LIFE"); e != nullptr && *e) s.victim_half_life = std::max(0, std::atoi(e));
+    if (const char* e = std::getenv("BASALT_TIER_ADMIT_MARGIN"); e != nullptr && *e) s.admit_margin = std::max(0, std::atoi(e));
     // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
     // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
     uint64_t max_layer_blob = 0;
@@ -770,6 +777,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         (void) split_spec(req.gpus);   // the layers' bytes split_place counts with (its two-card balance is not used)
         split_ok = split_place(cut, {device_}, err);
         drafter_card_ = 0;   // the master drafts (the split pipeline's stage 0 card)
+        // a node waits out the other node's stage of every window, 17 to 35 ms on two Olares Ones: past the 20 ms the CPU
+        // pool's workers spin before they sleep, so every window began by waking them (kernels::cpu::ExpertPool reads this)
+        ::setenv("BASALT_POOL_SPIN_MS", "100", 0);
         if (split_ok) basalt::log::info("basalt deepseek41", "two-node run: this process is the %s (card %d of the cut before layer %d)",
                                         node_role_ == 1 ? "master" : "worker", node_role_ - 1, cut_);
     } else {

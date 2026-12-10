@@ -98,6 +98,12 @@ struct ExpertTierSpec {
     /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
     /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
     int admit_margin = 0;
+    /// This tier is the only one on its machine although it covers a slice of the model's layers (a two-node run: the other
+    /// slice's tier is on the other machine): the machine's whole RAM room counts for it, not its share by layer count.
+    bool ram_whole = false;
+    /// The card homes only the experts RAM cannot hold (the profile's first), not as many as it has room for: its other
+    /// slots are copies. For a tier whose text routes away from the profile's ranking. False: the way the first model ran.
+    bool homes_least = false;
     /// The bus's count of a layer's misses is rounded to the nearest instead of down (core::policy::nearest_bus_count): for
     /// a machine whose bus carries one expert sooner than its CPU pool computes one. False: rounded down, a layer's single
     /// miss on the CPU, the way the first model ran them.

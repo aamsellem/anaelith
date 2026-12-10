@@ -139,6 +139,11 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    // BASALT_POOL_SPIN_MS: how long a parked worker spins before it sleeps, in place of kSpinBeforeSleep. A two-node run's
+    // windows leave a node idle for the other node's stage, 20 to 35 ms on two Olares Ones: longer than the default, so
+    // every window would start by waking the pool.
+    if (const char* e = std::getenv("BASALT_POOL_SPIN_MS"); e != nullptr && *e)
+        spin_before_sleep_ = std::chrono::milliseconds(std::max(0, std::atoi(e)));
     // --exp umwait=2 (C0.2) or 1 (C0.1): how a parked worker waits, where the processor has WAITPKG
     const int want_umwait = (int) basalt::core::exp_flag("umwait", 0);
     if (want_umwait != 0) {

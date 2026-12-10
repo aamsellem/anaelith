@@ -2,6 +2,8 @@
 // experts and the shared expert. The layer loop calls these; the default implementation reports what is missing.
 #pragma once
 
+#include <cstdio>
+
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 
@@ -14,6 +16,13 @@ class ExpertTier;
 }
 
 namespace basalt::models::deepseek41 {
+
+/// BASALT_NODE_TRACE=<file> (a diagnostic of a two-node worker): each window's tokens ("W pos T tok...") and each of its
+/// layers' routed experts ("L layer T K ids...") as text, for measuring what could guess them ahead.
+inline std::FILE*& node_trace_file() {
+    static std::FILE* f = nullptr;
+    return f;
+}
 
 class DsModel;
 

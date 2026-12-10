@@ -186,6 +186,8 @@ public:
             const char* pw = std::getenv("BASALT_NODE_PROMPT");
             node_prompt_windows_ = pw != nullptr && std::string(pw) == "windows";
         } else if (node_ == 2) {
+            if (const char* tr = std::getenv("BASALT_NODE_TRACE"); tr != nullptr && *tr && node_trace_file() == nullptr)
+                node_trace_file() = std::fopen(tr, "w");
             const char* g = std::getenv("BASALT_NODE_GUESS");
             pred_mode_ = g == nullptr ? 0 : std::string(g) == "handoff" ? 1 : std::string(g) == "early" ? 2 : 0;
             const char* k = std::getenv("BASALT_NODE_GUESS_K");
@@ -385,6 +387,7 @@ public:
     // model, or the device --drafter-device names when it gives one.
     bool init_drafter(std::string& err) {
         if (!m_.tiers().draft || m_.pack().dspark.empty()) return true;
+        if (node_ == 2) return true;   // a two-node worker drafts nothing: the master holds the drafter, its card keeps the room
         if (m_.tiers().drafter_device >= 0) {
             drafter_dev_ = m_.tiers().drafter_device;
             drafter_card_ = split_ && drafter_dev_ == cs_[(size_t) 1].dev   ? 1
@@ -1680,6 +1683,12 @@ public:
             return false;
         }
         const auto wr1 = std::chrono::steady_clock::now();
+        if (std::FILE* tf = node_trace_file()) {
+            std::fflush(tf);   // the window before, whole
+            std::fprintf(tf, "W %lld %d", (long long) h.pos, h.T);
+            for (int32_t t : node_tok_) std::fprintf(tf, " %d", (int) t);
+            std::fputc('\n', tf);
+        }
         sp.drafts = nullptr;   // device rows of the master's: not carried
         sp.q_ids = nullptr;
         sp.q_p = nullptr;
