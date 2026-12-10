@@ -1,0 +1,69 @@
+// src/models/deepseek41/node_frames.hpp - the frames of a two-node run (platform::NodeLink): the master (card 0 of the layer
+// split, the drafter and the server) asks, the worker (card 1, the head and the sampling) answers; kNodeError answers any
+// request with text. One answer per request keeps the stream in step.
+//   kNodeWindow -> kNodeWindowReply        a decode window: the hand-off's rows out, the picks and the drafter's target rows back
+//   kNodeEarly  (no answer)                a window's rows as an early layer of the master has them, for the worker's guess
+//   kNodePrompt -> kNodePromptReady        a prompt read starts: the worker opens its prompt path and says its largest chunk
+//   kNodeChunk  -> kNodeChunkAck           one chunk of it: the hand-off's rows; the worker's target rows of its last rows back
+//   kNodePromptEnd -> kNodePromptDone      the read ends: the worker closes its prompt path as the master does
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::models::deepseek41 {
+
+enum : uint16_t {
+    kNodeWindow = 1,
+    kNodeWindowReply,
+    kNodeError,
+    kNodeBye,
+    kNodeEarly,
+    kNodePrompt,
+    kNodePromptReady,
+    kNodeChunk,
+    kNodeChunkAck,
+    kNodePromptEnd,
+    kNodePromptDone
+};
+
+constexpr int kNodeTaps = 8;
+
+struct NodeEarly {
+    int32_t session, T, layer, pad;
+};
+struct NodeWin {
+    int32_t session, T, head, want_rows, hist_len, has_sampling;
+    int64_t pos;
+    /// The drafter's target layers the worker runs, in slot order (-1: none): their rows come back with the picks.
+    int32_t n_taps, tap_layer[kNodeTaps];
+    int32_t pad;
+};
+struct NodeWinReply {
+    int32_t head, pad;
+    float worker_ms, start_ms;   // the worker's time in the window, and the part before its layers (its side of the window's start)
+    float recv_ms, layers_ms, tail_ms, pad2;   // reading the frame; its layers and head, as launched; the takes, the draws and the wait
+};
+/// A prompt read's request, as the server made it (model::PrefillRequest), and the drafter's target layers the worker runs.
+struct NodePrompt {
+    int32_t session, n_tokens, total_tokens, more, between, n_taps;
+    int64_t pos, rows_after;
+    int32_t tap_layer[kNodeTaps];
+};
+struct NodePromptReady {
+    int32_t cap, pad;   // the most rows a chunk may have on the worker
+};
+/// A chunk: T tokens at pos0, of which the first `cut` stop at the skip layer's compressor, through `n_run` layers; the
+/// next chunk's first tokens follow the chunk's (the Engram reads start a chunk ahead), then the rows when the worker
+/// runs any layer of it: [T][4][n_embd] and the last FFN's pre-mix [T][kHcCoef].
+struct NodeChunk {
+    int32_t session, T, cut, n_run, next_T, has_rows;
+    int64_t pos0;
+};
+/// ... and its answer: the worker's time, and the drafter's target rows of the chunk's last `rows` rows, [tap][rows][n_embd].
+struct NodeChunkAck {
+    int32_t T, rows, taps, pad;
+    int64_t pos0;
+    float ms, pad2;
+};
+
+}  // namespace basalt::models::deepseek41

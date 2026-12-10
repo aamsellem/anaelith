@@ -321,7 +321,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // tier sizes its homes beside what the first pinned. Both cards hold back Engram RAM (locked only in attach(),
     // after both tiers size) and both can open the shared prompt ring if either keeps experts in the file; warm_token_table
     // runs only once every card's tier reports 0 file-backed experts.
-    if (card == 0) {
+    if (card == live_lo()) {   // (a two-node worker's first card is card 1)
         s.host.open = [this](std::string& err) {
             if (tiers_.vision && !vision_blas().open(err)) return false;
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);

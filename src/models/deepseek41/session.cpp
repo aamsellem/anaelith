@@ -31,6 +31,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "models/deepseek41/node_frames.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -50,27 +51,8 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-// ---- a two-node run's frames (platform::NodeLink): a window's request names its answer; kNodeError answers with text
-// kNodeEarly (no answer) carries a window's rows as they stood at one of the master's first layers, for the worker's guess
-// of its experts while the master runs the rest.
-enum : uint16_t { kNodeWindow = 1, kNodeWindowReply, kNodeError, kNodeBye, kNodeEarly };
-struct NodeEarly {
-    int32_t session, T, layer, pad;
-};
+// ---- a two-node run: its frames are in node_frames.hpp
 constexpr int kPredK = 16;   // the widest guess a row gets (kernels::RouterArgs::k's bound)
-constexpr int kNodeTaps = 8;
-struct NodeWin {
-    int32_t session, T, head, want_rows, hist_len, has_sampling;
-    int64_t pos;
-    /// The drafter's target layers the worker runs, in slot order (-1: none): their rows come back with the picks.
-    int32_t n_taps, tap_layer[kNodeTaps];
-    int32_t pad;
-};
-struct NodeWinReply {
-    int32_t head, pad;
-    float worker_ms, start_ms;   // the worker's time in the window, and the part before its layers (its side of the window's start)
-    float recv_ms, layers_ms, tail_ms, pad2;   // reading the frame; its layers and head, as launched; the takes, the draws and the wait
-};
 
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
@@ -200,6 +182,8 @@ public:
         if (node_ == 1) {
             const char* e = std::getenv("BASALT_NODE_EARLY");
             node_early_ = e != nullptr && *e ? std::atoi(e) : -1;
+            const char* pw = std::getenv("BASALT_NODE_PROMPT");
+            node_prompt_windows_ = pw != nullptr && std::string(pw) == "windows";
         } else if (node_ == 2) {
             const char* g = std::getenv("BASALT_NODE_GUESS");
             pred_mode_ = g == nullptr ? 0 : std::string(g) == "handoff" ? 1 : std::string(g) == "early" ? 2 : 0;
@@ -611,18 +595,36 @@ public:
         return {};
     }
 
+    // (a two-node master) A read through decode windows, kMaxWindow rows a round trip: the short reads and tails.
+    bool node_window_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
+                            const std::function<bool()>& stop, std::string& err) {
+        int32_t sink[kMaxWindow];
+        for (int i = 0; i < n;) {
+            model::DecodeRequest q;
+            q.tokens = tokens + i;
+            q.n_tokens = std::min(kMaxWindow, n - i);
+            q.pos = pos + i;
+            q.row_tokens = sink;
+            if (const model::Result a = node_window(q); !a.ok()) {
+                err = a.message;
+                return false;
+            }
+            i += q.n_tokens;
+            if (progress) progress(i);
+            if (stop && stop()) break;
+        }
+        return true;
+    }
+
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
-        if (node_ == 1) {   // a two-node run reads a prompt through its windows for now: kMaxWindow rows a round trip
+        // a two-node master reads a short prompt through its windows, and any prompt with BASALT_NODE_PROMPT=windows;
+        // the others take the chunks' path below on both nodes (node_prompt_open)
+        if (node_ == 1 && (node_prompt_windows_ || !(r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt))) {
             in_prompt_ = r.more;
-            int32_t sink[kMaxWindow];
-            for (int i = 0; i < r.n_tokens; i += kMaxWindow) {
-                model::DecodeRequest q;
-                q.tokens = r.tokens + i;
-                q.n_tokens = std::min(kMaxWindow, r.n_tokens - i);
-                q.pos = r.pos + i;
-                q.row_tokens = sink;
-                if (const model::Result a = node_window(q); !a.ok()) return a;
-                if (r.progress) r.progress(i + q.n_tokens);
+            std::string err;
+            if (!node_window_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+                in_prompt_ = false;
+                return {model::Status::Error, err};
             }
             return {};
         }
@@ -649,7 +651,7 @@ public:
             // a final short tail after a yield boundary runs decode windows on the whole tier
             // instead of reopening a prompt workspace just for a handful of tokens
             const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-            if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+            if (node_ != 2 && !prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                     in_prompt_ = false;
@@ -666,7 +668,7 @@ public:
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                     // a long context's caches left no room: a short prompt/tail runs decode windows
                     // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                    if (r.n_tokens < step_tail) {
+                    if (r.n_tokens < step_tail && node_ != 2) {
                         if (short_prompt_) {
                             short_prompt_ = false;
                             if (!r.more) in_prompt_ = false;
@@ -689,8 +691,38 @@ public:
                 prefill_->live = r.live;
                 prefill_->stop = r.stop;
                 tap_features();
-                if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
-                    return prompt_failed(err);
+                if (node_ == 2) {   // a two-node worker: ready for the master's chunks, each answered, until the read's end frame
+                    prefill_->set_node_link(node_plink_);
+                    const NodePromptReady ready{prefill_->chunk_cap(), 0};
+                    std::string le;
+                    if (!node_plink_ || !node_plink_->send(kNodePromptReady, &ready, sizeof ready, le)) {
+                        node_pbroken_ = true;
+                        return prompt_failed("node link: " + le);
+                    }
+                    node_ready_sent_ = true;
+                    if (!prefill_->run_node(hist_, err)) {
+                        node_pbroken_ = prefill_->node_broken();
+                        return prompt_failed(err);
+                    }
+                } else {
+                    // a two-node master: the worker opens its side first and says its largest chunk
+                    if (node_ == 1 && !node_prompt_open(r, err)) return prompt_failed(err);
+                    bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n);
+                    if (node_ == 1) {
+                        std::string fe;
+                        if (!prefill_->finish_node(fe) && ran) {
+                            ran = false;
+                            err = fe;
+                        }
+                        // the worker left the read when it said a chunk failed (or the link broke); else the end frame
+                        const bool left = !ran && (err.rfind("worker: ", 0) == 0 || err.rfind("node link: ", 0) == 0);
+                        if (!left && !node_prompt_close(fe) && ran) {
+                            ran = false;
+                            err = fe;
+                        }
+                    }
+                    if (!ran) return prompt_failed(err);
+                }
                 kv_valid_ = (int64_t) hist_.size();
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
                 if (!r.more) {
@@ -1423,6 +1455,126 @@ protected:
         }
         return {};
     }
+    // ---- a two-node prompt read (node_frames.hpp)
+    // The drafter's target layers the worker runs, in slot order.
+    bool node_taps(int32_t& n_taps, int32_t* tap_layer, std::string& err) {
+        n_taps = 0;
+        std::fill(tap_layer, tap_layer + kNodeTaps, -1);
+        if (!drafter_) return true;
+        for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
+            if (feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_) {
+                if (n_taps == kNodeTaps) {
+                    err = "deepseek41: more of the drafter's target layers on the worker than a frame names";
+                    return false;
+                }
+                tap_layer[n_taps++] = feat_layers_[sl];
+            }
+        return true;
+    }
+    // (master) The worker opens its side of the read and says the most rows its chunks take.
+    bool node_prompt_open(const model::PrefillRequest& r, std::string& err) {
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        NodePrompt h{};
+        h.session = node_id_;
+        h.n_tokens = r.n_tokens;
+        h.total_tokens = r.total_tokens;
+        h.more = r.more ? 1 : 0;
+        h.between = r.between ? 1 : 0;
+        h.pos = r.pos;
+        h.rows_after = r.rows_after;
+        if (!node_taps(h.n_taps, h.tap_layer, err)) return false;
+        std::string le;
+        platform::LinkFrame f;
+        if (!link->send(kNodePrompt, &h, sizeof h, le) || !link->recv_head(f, le)) {
+            err = "node link: " + le;
+            return false;
+        }
+        if (f.type == kNodeError) {
+            std::string why((size_t) f.bytes, ' ');
+            if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), le)) why = le;
+            err = "worker: " + why;
+            return false;
+        }
+        NodePromptReady ready{};
+        if (f.type != kNodePromptReady || f.bytes != sizeof ready || !link->recv_body(&ready, sizeof ready, le) || ready.cap < 1) {
+            err = "node link: not the worker's answer to a read" + (le.empty() ? std::string() : ": " + le);
+            return false;
+        }
+        prefill_->set_node_link(link);
+        prefill_->set_node_cap(ready.cap);
+        return true;
+    }
+    // (master) The read's end: the worker closes its side as this node does.
+    bool node_prompt_close(std::string& err) {
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        std::string le;
+        platform::LinkFrame f;
+        if (!link->send(kNodePromptEnd, nullptr, 0, le) || !link->recv_head(f, le)) {
+            err = "node link: " + le;
+            return false;
+        }
+        if (f.type == kNodePromptDone && f.bytes == 0) return true;
+        std::string why((size_t) f.bytes, ' ');
+        if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), le)) why = le;
+        err = f.type == kNodeError ? "worker: " + why : "node link: not the worker's answer to a read's end";
+        return false;
+    }
+
+public:
+    // (worker) A read the master opened: this node's side of it, through prefill_chunk as any read. False: the link is
+    // out of step (or gone) and closes; an error the master was told leaves it open.
+    bool node_prompt(platform::NodeLink& link, const NodePrompt& h, std::string& err) {
+        const size_t n = (size_t) g_.n_embd;
+        node_n_taps_ = std::clamp(h.n_taps, 0, kNodeTaps);
+        std::copy_n(h.tap_layer, kNodeTaps, node_tap_);
+        node_tap_rows_ = 0;
+        std::string why;
+        if (node_n_taps_ > 0 && node_pfeat_ == nullptr) {   // [tap][kDsparkWindow][n_embd] on this card, and its host copy
+            core::OnDevice here(cs_[(size_t) head_].dev);
+            void* d = nullptr;
+            const size_t fb = (size_t) kNodeTaps * kDsparkWindow * n * sizeof(float);
+            if (cudaMalloc(&d, fb) != cudaSuccess || cudaHostAlloc((void**) &node_hpfeat_, fb, cudaHostAllocDefault) != cudaSuccess)
+                why = "out of memory for the drafter's target rows";
+            else
+                node_pfeat_ = (float*) d;
+        }
+        model::Result res{model::Status::Error, why};
+        node_ready_sent_ = false;
+        node_pbroken_ = false;
+        if (why.empty()) {
+            model::PrefillRequest r;
+            r.n_tokens = h.n_tokens;
+            r.pos = h.pos;
+            r.rows_after = h.rows_after;
+            r.total_tokens = h.total_tokens;
+            r.more = h.more != 0;
+            r.between = h.between != 0;
+            node_plink_ = &link;
+            res = prefill_chunk(r);
+            node_plink_ = nullptr;
+        }
+        std::string le;
+        if (node_pbroken_) {
+            err = res.message;
+            return false;
+        }
+        if (res.ok()) {
+            if (link.send(kNodePromptDone, nullptr, 0, le)) return true;
+            err = "node link: " + le;
+            return false;
+        }
+        basalt::log::warn("basalt node", "worker: a prompt read failed: %s", res.message.c_str());
+        // before the ready frame the error answers the read's request; after it a chunk's answer carried it already
+        if (!node_ready_sent_ && !link.send(kNodeError, res.message.data(), res.message.size(), le)) {
+            err = "node link: " + le;
+            return false;
+        }
+        return true;
+    }
+
+private:
     // The master's end of a window: after stage 0, its rows (the hand-off's staging) and what the head card needs.
     bool node_send(const model::BatchView& v, std::string& err) {
         if (v.n != 1) {
@@ -1661,7 +1813,43 @@ private:
             std::string e;
             LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
             void* sts[2] = {stream_on(0), stream_on(head_)};
-            prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+            PrefillNode pn;
+            if (node_) {
+                pn.role = node_;
+                pn.session = node_id_;
+                pn.link = node_ == 1 ? m_.node_link(e) : node_plink_;
+                pn.answered = [this](int T, int64_t pos0, int rows, const std::vector<float>& feats, std::string& ferr) {
+                    // (master) the worker ran the chunk: its drafter target rows of the chunk's last rows, as a chunk hands them
+                    if (!drafter_ || rows <= 0) return true;
+                    node_feat_ = feats;
+                    staged_ = false;
+                    feat_pos0_ = pos0 + T - rows;
+                    feat_n_ = rows;
+                    tap_rows_ = 0;
+                    return flush_features(pos0 + T, ferr);
+                };
+                pn.answer = [this](int, int64_t, int& rows, std::vector<float>& feats, std::string& ferr) {
+                    // (worker) the rows the taps took from the chunk, [tap][rows][n_embd]
+                    rows = node_tap_rows_;
+                    node_tap_rows_ = 0;
+                    feats.clear();
+                    if (rows <= 0 || node_n_taps_ <= 0 || node_pfeat_ == nullptr) {
+                        rows = 0;
+                        return true;
+                    }
+                    const size_t n = (size_t) g_.n_embd, per = (size_t) kDsparkWindow * n;
+                    core::OnDevice here(cs_[(size_t) head_].dev);
+                    if (cudaMemcpyAsync(node_hpfeat_, node_pfeat_, (size_t) node_n_taps_ * per * sizeof(float), cudaMemcpyDeviceToHost, stream_on(head_)) != cudaSuccess ||
+                        cudaStreamSynchronize(stream_on(head_)) != cudaSuccess) {
+                        ferr = "deepseek41: cannot read the drafter's target rows";
+                        return false;
+                    }
+                    for (int k = 0; k < node_n_taps_; ++k)
+                        feats.insert(feats.end(), node_hpfeat_ + (size_t) k * per, node_hpfeat_ + (size_t) k * per + (size_t) rows * n);
+                    return true;
+                };
+            }
+            prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e, pn) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
             const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
             bool fits = prefill_ != nullptr;
             for (int c = clo_; fits && c < chi_; ++c) {
@@ -1782,6 +1970,20 @@ private:
     // taps into its own feature rows; the flush assembles the slots across cards (with a split the callback runs on
     // the card whose layer tapped, where the resolver stands for that card's rows).
     void tap_features() {
+        if (node_ == 2) {   // a two-node worker: the master's drafter target layers it runs, the chunk's last rows of each
+            prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
+                if (node_pfeat_ == nullptr || T <= 0) return;
+                const size_t n = (size_t) g_.n_embd;
+                for (int k = 0; k < node_n_taps_; ++k) {
+                    if (node_tap_[k] != il) continue;
+                    node_tap_rows_ = std::min(T, kDsparkWindow);
+                    dspark_hc_mean(x + (size_t) (T - node_tap_rows_) * kHcMult * n, node_tap_rows_, (int) n,
+                                   node_pfeat_ + (size_t) k * kDsparkWindow * n, (int) n, st);
+                }
+            };
+            prefill_->chunk_done = nullptr;
+            return;
+        }
         if (!drafter_) return;
         prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
             const int card = m_.card_of(il);
@@ -2249,6 +2451,7 @@ private:
     // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err) {
+        if (node_ == 1) return node_window_tokens(tokens, n, pos, progress, stop, err);   // (two nodes: through the worker)
         const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                              (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
         const int wmax = can_win ? kMaxWindow : 1;
@@ -3186,6 +3389,12 @@ private:
     int node_ = 0, clo_ = 0, chi_ = 1, node_id_ = 0;
     std::vector<int32_t> node_tok_, node_hist_;   // (worker) a window's tokens and penalty histories off the link
     std::vector<float> node_feat_;                // (master) the head card's target rows of the last window, [tap][row][n_embd]
+    // a two-node prompt read: (worker) the link of the read under way, whether its ready frame left, whether the link broke;
+    // the taps' rows of a chunk [tap][kDsparkWindow][n_embd] on the card and on the host, and how many the last chunk gave
+    platform::NodeLink* node_plink_ = nullptr;
+    bool node_ready_sent_ = false, node_pbroken_ = false, node_prompt_windows_ = false;
+    float *node_pfeat_ = nullptr, *node_hpfeat_ = nullptr;
+    int node_tap_rows_ = 0;
     float *node_dfeat_ = nullptr, *node_hfeat_ = nullptr;   // (worker) the same on its card, [tap][kMaxWindow][n_embd], and on the host
     int node_n_taps_ = 0, node_tap_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     float node_last_start_ms_ = 0, node_prof_[3] = {0, 0, 0};
@@ -3304,6 +3513,16 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                 if (f.bytes < sizeof eh || !link->recv_body(&eh, sizeof eh, lerr) || eh.session < 0 || eh.session >= (int) sessions.size() ||
                     !static_cast<Session*>(sessions[(size_t) eh.session].get())->node_early(*link, eh, f.bytes, perr)) {
                     basalt::log::error("basalt node", "worker: an early frame failed (%s), closing", perr.empty() ? lerr.c_str() : perr.c_str());
+                    break;
+                }
+                continue;
+            }
+            if (f.type == kNodePrompt) {   // a prompt read: this node's side of it, until its end frame
+                NodePrompt ph{};
+                std::string perr;
+                if (f.bytes != sizeof ph || !link->recv_body(&ph, sizeof ph, lerr) || ph.session < 0 || ph.session >= (int) sessions.size() ||
+                    !static_cast<Session*>(sessions[(size_t) ph.session].get())->node_prompt(*link, ph, perr)) {
+                    basalt::log::error("basalt node", "worker: a prompt read broke the link (%s), closing", perr.empty() ? lerr.c_str() : perr.c_str());
                     break;
                 }
                 continue;
