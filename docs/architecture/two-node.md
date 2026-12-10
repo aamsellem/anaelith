@@ -149,7 +149,13 @@ already splits its layers over two cards of one machine; a two-node run makes ea
 - A decode window is the split pipeline's two stages (`batch_forward_stage0` / `batch_forward_stage1`) with the link between
   them: the master sends the hand-off's staging and the window's tokens, the worker answers with the picks and the rows of the
   drafter's target layers it runs. Several conversations (`--max-running N` on both) go through the server's split pipeline
-  unchanged, the master's stage of one overlapping the worker's stage of another.
+  unchanged, the master's stage of one overlapping the worker's stage of another. From three conversations on the pipeline
+  runs several side by side in one window: their frame (`kNodeBatch`) carries each one's header and parts and the hand-off of
+  every row, and the worker leads the batch window on the first one's session, as one machine does.
+- A sampled request's drafts are drawn by the master's drafter and go to the worker with their proposals (`NodeWin.n_drawn`):
+  the worker's sampler keeps each by min(1, p/q), as on one machine, where it would otherwise compare its own draw with the
+  drafter's best guess. On the three prompts at temperature 0.7 and 1.0 the accepted share is the same within the noise
+  (62 to 72% on conv either way), so this is for the output's sake: a request without a seed samples as one machine does.
 - A prompt is read in chunks on both machines (`node_frames.hpp`, `PrefillNode`): the master sends each chunk's rows once its
   layers are done and takes the chunk's answer only before it sends the next, so its layers of a chunk run while the worker runs
   the chunk before. The prompt skip holds: rows far from the read's end stop at layer 20's compressor on the worker.
@@ -167,7 +173,7 @@ Measured on two Olares Ones (RTX 5090 Laptop 24 GB, 96 GB of RAM each) over a Th
 | an 8,000-token prompt | 25.6 s (312 a second) | 7.4 s (1,077 a second) |
 | a 14,000-token prompt | not measured | 9.5 s (1,468 a second) |
 
-(Decode: 128 tokens on one machine, 400 on two. The 16 greedy tokens after the 8,000-token prompt are the same on one machine and on two.) Two conversations at once decode 64 to 67 tokens a second in all. The 16 tokens two machines generate after a 2,000-token prompt, forced through one machine, are its picks too (0 of 16 differ).
+(Decode: 128 tokens on one machine, 400 on two. The 16 greedy tokens after the 8,000-token prompt are the same on one machine and on two.) Two conversations at once decode 64 to 67 tokens a second in all. Through the HTTP server, with other prompts (300 to 600 tokens each): one conversation 40, two 57 to 59, four 62 to 68 tokens a second in all. The 16 tokens two machines generate after a 2,000-token prompt, forced through one machine, are its picks too (0 of 16 differ).
 
 Where a window's time goes: a node's window is its missed experts divided by what its bus and its CPU pool carry together. On
 these machines the pool computes about 1.5 to 1.85 experts a millisecond whatever their count, and a bus copy of one takes 0.16 ms

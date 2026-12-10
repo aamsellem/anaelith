@@ -134,6 +134,11 @@ public:
                                       lp_sum_[b][3] / (double) lp_n_[b], lp_sum_[b][4] / (double) lp_n_[b], lp_sum_[b][5] / (double) lp_n_[b]);
             for (cudaEvent_t e : lp_ev_) cudaEventDestroy(e);
         }
+        if (node_ == 1 && node_batches_ > 0)
+            basalt::log::info("basalt node", "windows of several conversations: %llu, %.2f conversations each",
+                              (unsigned long long) node_batches_, (double) node_batch_convs_ / (double) node_batches_);
+        if (node_ == 1 && node_drawn_rows_ > 0)
+            basalt::log::info("basalt node", "drawn drafts sent with their proposals: %llu", (unsigned long long) node_drawn_rows_);
         if (node_ == 1 && node_pipe_n_ + node_whole_n_ > 0)
             basalt::log::info("basalt node", "windows of drafts: %llu sent in two parts, %.2f ms each (%llu with the second part skipped, "
                               "%.2f ms each), %llu sent whole, %.2f ms each", (unsigned long long) node_pipe_n_,
@@ -1317,6 +1322,17 @@ protected:
         }
         core::OnDevice on0(cs_[0].dev);
         err_.clear();
+        if (node_ == 1) {
+            // a two-node master draws nothing itself (prepare_draw is the worker's), but its drafter draws its drafts from the
+            // request's sampling (draft_begin), for the worker's sampler to keep them by their proposals
+            if (r.sampling != nullptr) {
+                sampling_ = *r.sampling;
+            } else {
+                sampling_ = kernels::SamplerParams{};
+                sampling_.greedy = true;
+            }
+            has_sampling_ = true;
+        }
         if (!flush_features(r.pos, err_) || !batch_prologue(r.tokens, T, r.pos, /*card0_only=*/true)) {
             err = err_.empty() ? "deepseek41: the batch window failed" : err_;
             return false;
@@ -1534,7 +1550,8 @@ protected:
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
             const kernels::SamplerParams* sp = r.sampling;
-            if (node_pipe_ && r.n_tokens >= 2 && !(sp && (sp->think_temperature >= 0.0f || sp->row_offsets))) {
+            const bool drawn = last_drawn_.drawn && r.drawn_drafts && sp && !sp->greedy && sp->temperature > 0.0f && sp->draw_drafts;
+            if (node_pipe_ && r.n_tokens >= 2 && !drawn && !(sp && (sp->think_temperature >= 0.0f || sp->row_offsets))) {
                 // The drafter's confidence in the first draft, when the window carries its drafts: sending the window in
                 // two parts costs a second window's fixed time on both nodes and saves the drafts' rows on the worker
                 // when the first draft is refused, so it pays when that is likely enough for the window's length.
@@ -1683,10 +1700,7 @@ public:
 private:
     // The master's end of a window: after stage 0, its rows (the hand-off's staging) and what the head card needs.
     bool node_send(const model::BatchView& v, std::string& err) {
-        if (v.n != 1) {
-            err = "deepseek41: a two-node window takes one conversation";
-            return false;
-        }
+        if (v.n != 1) return node_send_batch(v, err);
         platform::NodeLink* link = m_.node_link(err);
         if (!link) return false;
         const model::DecodeRequest& r = v.reqs[0];
@@ -1710,16 +1724,150 @@ private:
                     }
                     h.tap_layer[h.n_taps++] = feat_layers_[sl];
                 }
-        const platform::LinkPart parts[6] = {{&h, sizeof h},
+        // the drafts this node's drafter drew for the window's rows, as prepare_draw pairs them on one machine
+        DrawnPack drawn{};
+        const kernels::SamplerParams* sp = r.sampling;
+        if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && sp != nullptr && !sp->greedy && sp->temperature > 0.0f && sp->draw_drafts &&
+            last_drawn_.drawn && last_drawn_.pos == r.pos && last_drawn_.anchor == r.tokens[0]) {
+            const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
+            while (h.n_drawn < lim && last_drawn_.token[h.n_drawn] == r.tokens[1 + h.n_drawn]) ++h.n_drawn;
+            for (int i = 0; i < h.n_drawn; ++i) {
+                drawn.ids[i] = last_drawn_.token[i];
+                std::memcpy(drawn.q_ids + (size_t) i * kDsparkQMax, last_drawn_.q_ids[i], (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(drawn.q_p + (size_t) i * kDsparkQMax, last_drawn_.q_p[i], (size_t) kDsparkQMax * sizeof(float));
+            }
+        }
+        last_drawn_.drawn = false;   // single-use, as on one machine
+        if (h.n_drawn > 0 && node_drawn_rows_ == 0)
+            basalt::log::info("basalt node", "sampled windows: the drafter's drawn drafts go to the worker with their proposals");
+        node_drawn_rows_ += (uint64_t) h.n_drawn;
+        const platform::LinkPart parts[7] = {{&h, sizeof h},
                                              {r.tokens, T * sizeof(int32_t)},
                                              {r.sampling, r.sampling ? sizeof(kernels::SamplerParams) : 0},
                                              {r.history, T * (size_t) h.hist_len * sizeof(int32_t)},
                                              {h_handoff_, T * kHcMult * n * sizeof(float)},
-                                             {h_coef_, T * kHcCoef * sizeof(float)}};
+                                             {h_coef_, T * kHcCoef * sizeof(float)},
+                                             {&drawn, h.n_drawn > 0 ? sizeof drawn : 0}};
         node_t0_ = std::chrono::steady_clock::now();
-        if (link->send_parts(kNodeWindow, parts, 6, err)) return true;
+        if (link->send_parts(kNodeWindow, parts, 7, err)) return true;
         err = "node link: " + err;
         return false;
+    }
+    struct DrawnPack;   // (below, with the sampler's state)
+    // A conversation's header in a frame of several, and its drawn drafts (as node_send's for one).
+    bool node_head(const model::DecodeRequest& r, int head, NodeWin& h, DrawnPack& drawn, std::string& err) {
+        h = NodeWin{};
+        h.session = node_id_;
+        h.T = r.n_tokens;
+        h.head = head;
+        h.want_rows = r.row_tokens ? 1 : 0;
+        h.hist_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
+        h.has_sampling = r.sampling ? 1 : 0;
+        h.pos = r.pos;
+        std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
+        if (drafter_)
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
+                if (feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_) {
+                    if (h.n_taps == kNodeTaps) {
+                        err = "deepseek41: more of the drafter's target layers on the worker than a window frame names";
+                        return false;
+                    }
+                    h.tap_layer[h.n_taps++] = feat_layers_[sl];
+                }
+        const kernels::SamplerParams* sp = r.sampling;
+        if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && sp != nullptr && !sp->greedy && sp->temperature > 0.0f && sp->draw_drafts &&
+            last_drawn_.drawn && last_drawn_.pos == r.pos && last_drawn_.anchor == r.tokens[0]) {
+            const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
+            while (h.n_drawn < lim && last_drawn_.token[h.n_drawn] == r.tokens[1 + h.n_drawn]) ++h.n_drawn;
+            for (int i = 0; i < h.n_drawn; ++i) {
+                drawn.ids[i] = last_drawn_.token[i];
+                std::memcpy(drawn.q_ids + (size_t) i * kDsparkQMax, last_drawn_.q_ids[i], (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(drawn.q_p + (size_t) i * kDsparkQMax, last_drawn_.q_p[i], (size_t) kDsparkQMax * sizeof(float));
+            }
+        }
+        last_drawn_.drawn = false;
+        node_drawn_rows_ += (uint64_t) h.n_drawn;
+        return true;
+    }
+    // Several conversations' windows, which stage 0 ran side by side: one frame, the hand-off of every row at its end.
+    bool node_send_batch(const model::BatchView& v, std::string& err) {
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        const size_t n = (size_t) g_.n_embd, R = (size_t) v.w.rows;
+        const NodeBatch hb{v.n, v.w.rows};
+        std::vector<NodeWin> hs((size_t) v.n);
+        std::vector<DrawnPack> dr((size_t) v.n);
+        std::vector<platform::LinkPart> parts;
+        parts.push_back({&hb, sizeof hb});
+        for (int i = 0; i < v.n; ++i)
+            if (!static_cast<Session*>(v.ss[i])->node_head(v.reqs[i], v.head[i], hs[(size_t) i], dr[(size_t) i], err)) return false;
+        parts.push_back({hs.data(), hs.size() * sizeof(NodeWin)});
+        for (int i = 0; i < v.n; ++i) {
+            const model::DecodeRequest& r = v.reqs[i];
+            const NodeWin& h = hs[(size_t) i];
+            parts.push_back({r.tokens, (size_t) h.T * sizeof(int32_t)});
+            if (h.has_sampling) parts.push_back({r.sampling, sizeof(kernels::SamplerParams)});
+            if (h.hist_len > 0) parts.push_back({r.history, (size_t) h.T * (size_t) h.hist_len * sizeof(int32_t)});
+            if (h.n_drawn > 0) parts.push_back({&dr[(size_t) i], sizeof(DrawnPack)});
+        }
+        parts.push_back({h_handoff_, R * kHcMult * n * sizeof(float)});
+        parts.push_back({h_coef_, R * kHcCoef * sizeof(float)});
+        node_t0_ = std::chrono::steady_clock::now();
+        if (link->send_parts(kNodeBatch, parts.data(), parts.size(), err)) return true;
+        err = "node link: " + err;
+        return false;
+    }
+    // ... and their answer: each conversation's picks where its batch_draw hands them out, and its target rows.
+    bool node_recv_batch(const model::BatchView& v, std::string& err) {
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        platform::LinkFrame f;
+        if (!link->recv_head(f, err)) {
+            err = "node link: " + err;
+            return false;
+        }
+        if (f.type == kNodeError) {
+            std::string why((size_t) f.bytes, ' ');
+            if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), err)) return false;
+            err = "worker: " + why;
+            return false;
+        }
+        const size_t n = (size_t) g_.n_embd, taps = drafter_ ? node_taps_held() : 0;
+        size_t heads = 0, rows = 0;
+        for (int i = 0; i < v.n; ++i) {
+            heads += (size_t) v.head[i];
+            rows += (size_t) v.reqs[i].n_tokens;
+        }
+        NodeWinReply rep{};
+        if (f.type != kNodeBatchReply || f.bytes != sizeof rep + heads * sizeof(int32_t) + taps * rows * n * sizeof(float) ||
+            !link->recv_body(&rep, sizeof rep, err) || (size_t) rep.head != heads) {
+            err = "node link: a window answer of another shape";
+            return false;
+        }
+        for (int i = 0; i < v.n; ++i)
+            if (v.head[i] > 0 && !link->recv_body(static_cast<Session*>(v.ss[i])->h_next_, (size_t) v.head[i] * sizeof(int32_t), err)) {
+                err = "node link: " + err;
+                return false;
+            }
+        for (int i = 0; i < v.n; ++i) {
+            std::vector<float>& feat = static_cast<Session*>(v.ss[i])->node_feat_;
+            feat.resize(taps * (size_t) v.reqs[i].n_tokens * n);
+            if (!feat.empty() && !link->recv_body(feat.data(), feat.size() * sizeof(float), err)) {
+                err = "node link: " + err;
+                return false;
+            }
+        }
+        ++node_windows_;
+        ++node_batches_;
+        node_batch_convs_ += (uint64_t) v.n;
+        node_worker_ms_ += rep.worker_ms;
+        node_start_ms_ += rep.start_ms;
+        node_prof_sum_[0] += rep.recv_ms;
+        node_prof_sum_[1] += rep.layers_ms;
+        node_prof_sum_[2] += rep.tail_ms;
+        node_trip_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - node_t0_).count();
+        node_rows_ += (uint64_t) rows;
+        return true;
     }
     // One window's answer off the link: 1 its picks and target rows read (or `skipped`: a chained window the worker did not
     // run, its picks -1), 0 the worker refused the window (err; the link stays in step), -1 the link broke.
@@ -1763,6 +1911,7 @@ private:
     // ... and its answer: the picks, where batch_draw hands them out. A window sent in two parts: the first part's answer
     // comes first, and the target rows of both stand as one window's.
     bool node_recv(const model::BatchView& v, std::string& err) {
+        if (v.n != 1) return node_recv_batch(v, err);
         platform::NodeLink* link = m_.node_link(err);
         if (!link) return false;
         const model::DecodeRequest& r = v.reqs[0];
@@ -1801,8 +1950,10 @@ public:
         const auto wr0 = std::chrono::steady_clock::now();
         const size_t n = (size_t) g_.n_embd, T = (size_t) h.T;
         const size_t want = sizeof h + T * sizeof(int32_t) + (h.has_sampling ? sizeof(kernels::SamplerParams) : 0) +
-                            T * (size_t) h.hist_len * sizeof(int32_t) + T * kHcMult * n * sizeof(float) + T * kHcCoef * sizeof(float);
-        if (h.T < 1 || h.T > kMaxWindow || h.T > m_.batch_rows() || h.hist_len < 0 || h.hist_len > kHistoryCap || bytes != want) {
+                            T * (size_t) h.hist_len * sizeof(int32_t) + T * kHcMult * n * sizeof(float) + T * kHcCoef * sizeof(float) +
+                            (h.n_drawn > 0 ? sizeof(DrawnPack) : 0);
+        if (h.T < 1 || h.T > kMaxWindow || h.T > m_.batch_rows() || h.hist_len < 0 || h.hist_len > kHistoryCap || bytes != want ||
+            h.n_drawn < 0 || h.n_drawn > kDsparkBlock || (h.n_drawn > 0 && h.n_drawn >= h.T)) {
             err = "a window of another shape than this worker's";
             return false;   // (the caller closes the link: the stream is out of step)
         }
@@ -1815,6 +1966,26 @@ public:
             !link.recv_body(h_handoff_, T * kHcMult * n * sizeof(float), le) || !link.recv_body(h_coef_, T * kHcCoef * sizeof(float), le)) {
             err = "node link: " + le;
             return false;
+        }
+        last_drawn_.drawn = false;
+        if (h.n_drawn > 0) {   // the master's drawn drafts stand as this session's drafter's: prepare_draw pairs them with the rows
+            DrawnPack dp{};
+            if (!link.recv_body(&dp, sizeof dp, le)) {
+                err = "node link: " + le;
+                return false;
+            }
+            if (node_drawn_rows_ == 0)
+                basalt::log::info("basalt node", "worker: sampled windows keep the master's drawn drafts by their proposals");
+            node_drawn_rows_ += (uint64_t) h.n_drawn;
+            last_drawn_.n = h.n_drawn;
+            last_drawn_.drawn = true;
+            last_drawn_.pos = h.pos;
+            last_drawn_.anchor = node_tok_[0];
+            for (int i = 0; i < h.n_drawn; ++i) {
+                last_drawn_.token[i] = dp.ids[i];
+                std::memcpy(last_drawn_.q_ids[i], dp.q_ids + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(last_drawn_.q_p[i], dp.q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));
+            }
         }
         const auto wr1 = std::chrono::steady_clock::now();
         if (h.chain != 0 && (h.pos != node_last_end_ || node_tok_[0] != node_last_pick_)) {
@@ -1852,7 +2023,7 @@ public:
         if (node_n_taps_ > 0 && node_dfeat_ == nullptr) {   // [tap][row][n_embd] on this card, and its host copy
             core::OnDevice here(cs_[(size_t) head_].dev);
             void* d = nullptr;
-            const size_t fb = (size_t) kNodeTaps * kMaxWindow * n * sizeof(float);
+            const size_t fb = (size_t) kNodeTaps * (size_t) node_tap_cap() * n * sizeof(float);
             if (cudaMalloc(&d, fb) != cudaSuccess || cudaHostAlloc((void**) &node_hfeat_, fb, cudaHostAllocDefault) != cudaSuccess) {
                 err = "out of memory for the drafter's target rows";
                 return true;
@@ -1869,6 +2040,7 @@ public:
         r.sampling = h.has_sampling ? &sp : nullptr;
         r.history = node_hist_.empty() ? nullptr : node_hist_.data();
         r.history_len = h.hist_len;
+        r.drawn_drafts = h.n_drawn > 0;
         err_.clear();
         in_prompt_ = false;
         const auto ws0 = std::chrono::steady_clock::now();
@@ -1904,7 +2076,7 @@ public:
         batch_take(v1, 0);
         const int32_t* p = head > 0 ? batch_draw(v1, 0, err) : nullptr;
         if (node_n_taps_ > 0)   // the taps' rows, behind the window on its stream
-            cudaMemcpyAsync(node_hfeat_, node_dfeat_, (size_t) node_n_taps_ * kMaxWindow * n * sizeof(float), cudaMemcpyDeviceToHost, st1);
+            cudaMemcpyAsync(node_hfeat_, node_dfeat_, (size_t) node_n_taps_ * (size_t) node_tap_cap() * n * sizeof(float), cudaMemcpyDeviceToHost, st1);
         const cudaError_t synced = cudaStreamSynchronize(st1);
         if (!batch_end(synced) || synced != cudaSuccess || (head > 0 && p == nullptr)) {
             if (err.empty()) err = "deepseek41: the worker's window failed";
@@ -1923,12 +2095,194 @@ public:
         }
         feats.clear();   // [tap][row][n_embd], the rows of this window only
         for (int k = 0; k < node_n_taps_; ++k)
-            feats.insert(feats.end(), node_hfeat_ + (size_t) k * kMaxWindow * n, node_hfeat_ + ((size_t) k * kMaxWindow + T) * n);
+            feats.insert(feats.end(), node_hfeat_ + (size_t) k * (size_t) node_tap_cap() * n, node_hfeat_ + ((size_t) k * (size_t) node_tap_cap() + T) * n);
+        return true;
+    }
+    // (worker) One conversation's parts of a frame of several, into this session: its tokens, sampling, histories and the
+    // master's drawn drafts. False when the link broke.
+    bool node_read_parts(platform::NodeLink& link, const NodeWin& h, std::string& le) {
+        const size_t T = (size_t) h.T;
+        node_tok_.resize(T);
+        node_hist_.resize(T * (size_t) h.hist_len);
+        node_sp_ = kernels::SamplerParams{};
+        if (!link.recv_body(node_tok_.data(), T * sizeof(int32_t), le) || (h.has_sampling && !link.recv_body(&node_sp_, sizeof node_sp_, le)) ||
+            (!node_hist_.empty() && !link.recv_body(node_hist_.data(), node_hist_.size() * sizeof(int32_t), le)))
+            return false;
+        node_sp_.drafts = nullptr;   // device rows of the master's: not carried
+        node_sp_.q_ids = nullptr;
+        node_sp_.q_p = nullptr;
+        node_sp_.q_n = 0;
+        node_sp_.n_drawn = 0;
+        node_sp_.logit_bias = nullptr;
+        last_drawn_.drawn = false;
+        if (h.n_drawn > 0) {
+            DrawnPack dp{};
+            if (!link.recv_body(&dp, sizeof dp, le)) return false;
+            last_drawn_.n = h.n_drawn;
+            last_drawn_.drawn = true;
+            last_drawn_.pos = h.pos;
+            last_drawn_.anchor = node_tok_[0];
+            for (int i = 0; i < h.n_drawn; ++i) {
+                last_drawn_.token[i] = dp.ids[i];
+                std::memcpy(last_drawn_.q_ids[i], dp.q_ids + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(last_drawn_.q_p[i], dp.q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));
+            }
+        }
+        return true;
+    }
+    // (worker) This conversation's side of a window's start, as node_stage1's for one: its request, the history, the Engram
+    // reads, the head card's staging. False with `err` when the window is refused.
+    bool node_begin(const NodeWin& h, model::DecodeRequest& r, int32_t* next, std::string& err) {
+        r = model::DecodeRequest{};
+        r.tokens = node_tok_.data();
+        r.n_tokens = h.T;
+        r.pos = h.pos;
+        r.row_tokens = h.want_rows ? node_rows_out_ : nullptr;
+        r.next_token = !h.want_rows && h.head > 0 ? next : nullptr;
+        r.sampling = h.has_sampling ? &node_sp_ : nullptr;
+        r.history = node_hist_.empty() ? nullptr : node_hist_.data();
+        r.history_len = h.hist_len;
+        r.drawn_drafts = h.n_drawn > 0;
+        err_.clear();
+        in_prompt_ = false;
+        node_skipped_ = false;
+        node_last_pick_ = -1;
+        node_last_end_ = -1;
+        if (!prefillp::may_resume(h.pos, (int64_t) hist_.size(), whole_from_)) { err = kSkippedRows; return false; }
+        if (h.pos > 0 && (int64_t) hist_.size() < h.pos) { err = "positions must be consecutive from 0 (the session keeps one sequence)"; return false; }
+        if (h.pos == 0) whole_from_ = 0;
+        if (!batch_reserve_stage1(r, err)) {
+            if (err.empty()) err = "deepseek41: stage 1 could not start";
+            return false;
+        }
+        fused_ = true;
+        staged_ = false;
+        hist_.resize((size_t) h.pos);
+        hist_.insert(hist_.end(), node_tok_.begin(), node_tok_.end());
+        kv_valid_ = (int64_t) hist_.size();
+        if (!m_.pack().engram.layers.empty()) {
+            engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, true);
+            engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, false);
+        }
+        return true;
+    }
+    // (worker) A frame of several conversations, its headers read: called on the first one's session, which leads the batch
+    // window as it does on one machine. `ss` are the conversations' sessions in the frame's order. False when the link is
+    // out of step; true with `err` set when the window is refused (the frame was read whole).
+    bool node_stage1_batch(platform::NodeLink& link, const NodeBatch& hb, const std::vector<NodeWin>& hs, uint64_t bytes,
+                           const std::vector<Session*>& ss, std::vector<int32_t>& picks, std::vector<float>& feats, std::string& err) {
+        const auto wr0 = std::chrono::steady_clock::now();
+        const size_t n = (size_t) g_.n_embd, N = hs.size();
+        size_t want = sizeof hb + N * sizeof(NodeWin), rows = 0;
+        bool shape = hb.rows >= 1 && hb.rows <= m_.batch_rows();
+        for (const NodeWin& h : hs) {
+            shape = shape && h.T >= 1 && h.T <= kMaxWindow && h.hist_len >= 0 && h.hist_len <= kHistoryCap && h.chain == 0 && h.head >= 0 &&
+                    h.head <= h.T && h.n_drawn >= 0 && h.n_drawn <= kDsparkBlock && (h.n_drawn == 0 || h.n_drawn < h.T);
+            if (!shape) break;
+            want += (size_t) h.T * sizeof(int32_t) + (h.has_sampling ? sizeof(kernels::SamplerParams) : 0) +
+                    (size_t) h.T * (size_t) h.hist_len * sizeof(int32_t) + (h.n_drawn > 0 ? sizeof(DrawnPack) : 0);
+            rows += (size_t) h.T;
+        }
+        want += rows * kHcMult * n * sizeof(float) + rows * kHcCoef * sizeof(float);
+        if (!shape || rows != (size_t) hb.rows || bytes != want) {
+            err = "a window of several conversations of another shape than this worker's";
+            return false;
+        }
+        std::string le;
+        for (size_t i = 0; i < N; ++i)
+            if (!ss[i]->node_read_parts(link, hs[i], le)) {
+                err = "node link: " + le;
+                return false;
+            }
+        if (!link.recv_body(h_handoff_, rows * kHcMult * n * sizeof(float), le) || !link.recv_body(h_coef_, rows * kHcCoef * sizeof(float), le)) {
+            err = "node link: " + le;
+            return false;
+        }
+        const auto wr1 = std::chrono::steady_clock::now();
+        node_n_taps_ = std::clamp(hs[0].n_taps, 0, kNodeTaps);
+        std::copy_n(hs[0].tap_layer, kNodeTaps, node_tap_);
+        if (node_n_taps_ > 0 && node_dfeat_ == nullptr) {
+            core::OnDevice here(cs_[(size_t) head_].dev);
+            void* d = nullptr;
+            const size_t fb = (size_t) kNodeTaps * (size_t) node_tap_cap() * n * sizeof(float);
+            if (cudaMalloc(&d, fb) != cudaSuccess || cudaHostAlloc((void**) &node_hfeat_, fb, cudaHostAllocDefault) != cudaSuccess) {
+                err = "out of memory for the drafter's target rows";
+                return true;
+            }
+            node_dfeat_ = (float*) d;
+        }
+        const auto ws0 = std::chrono::steady_clock::now();
+        std::vector<model::DecodeRequest> reqs(N);
+        std::vector<int32_t> nexts(N, 0);
+        std::vector<int> heads(N);
+        std::vector<model::BatchSession*> bs(N);
+        for (size_t i = 0; i < N; ++i) {
+            if (!ss[i]->node_begin(hs[i], reqs[i], &nexts[i], err)) return true;
+            heads[i] = hs[i].head;
+            bs[i] = ss[i];
+        }
+        for (size_t i = 1; i < N; ++i)
+            if (cudaStreamSynchronize(ss[i]->batch_stream_stage1()) != cudaSuccess) {
+                err = "deepseek41: a conversation's stage-1 stream failed";
+                return true;
+            }
+        node_last_start_ms_ = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - ws0).count();
+        model::BatchWindow w;
+        if (!w.build(reqs.data(), (int) N, batch_rows(), batch_context(), err)) return true;
+        const cudaStream_t st1 = batch_stream_stage1();
+        const model::BatchView v1{w, bs.data(), reqs.data(), heads.data(), (int) N, st1};
+        const auto wl0 = std::chrono::steady_clock::now();
+        if (!batch_forward_stage1(v1, err)) {
+            cudaStreamSynchronize(st1);
+            batch_end(std::nullopt);
+            if (err.empty()) err = "deepseek41: stage 1 failed";
+            return true;
+        }
+        const auto wl1 = std::chrono::steady_clock::now();
+        std::vector<const int32_t*> p(N, nullptr);
+        for (size_t i = 0; i < N; ++i) {
+            ss[i]->batch_take(v1, (int) i);
+            if (heads[i] > 0 && (p[i] = ss[i]->batch_draw(v1, (int) i, err)) == nullptr) {
+                cudaStreamSynchronize(st1);
+                batch_end(std::nullopt);
+                if (err.empty()) err = "deepseek41: the worker's draws failed";
+                return true;
+            }
+        }
+        if (node_n_taps_ > 0)
+            cudaMemcpyAsync(node_hfeat_, node_dfeat_, (size_t) node_n_taps_ * (size_t) node_tap_cap() * n * sizeof(float), cudaMemcpyDeviceToHost, st1);
+        const cudaError_t synced = cudaStreamSynchronize(st1);
+        if (!batch_end(synced) || synced != cudaSuccess) {
+            if (err.empty()) err = "deepseek41: the worker's window failed";
+            return true;
+        }
+        const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<float, std::milli>(b - a).count();
+        };
+        node_prof_[0] = ms(wr0, wr1);
+        node_prof_[1] = ms(wl0, wl1);
+        node_prof_[2] = ms(wl1, std::chrono::steady_clock::now());
+        picks.clear();
+        feats.clear();
+        for (size_t i = 0; i < N; ++i) {
+            picks.insert(picks.end(), p[i], p[i] + heads[i]);
+            if (heads[i] > 0) {
+                ss[i]->node_last_pick_ = p[i][heads[i] - 1];
+                ss[i]->node_last_end_ = hs[i].pos + hs[i].T;
+            }
+        }
+        for (size_t i = 0; i < N; ++i) {   // each conversation's target rows, [tap][row][n_embd]
+            const size_t r0 = (size_t) w.segs[i].row0, T = (size_t) hs[i].T;
+            for (int k = 0; k < node_n_taps_; ++k)
+                feats.insert(feats.end(), node_hfeat_ + ((size_t) k * (size_t) node_tap_cap() + r0) * n,
+                             node_hfeat_ + ((size_t) k * (size_t) node_tap_cap() + r0 + T) * n);
+        }
         return true;
     }
     float node_start_ms() const { return node_last_start_ms_; }
     bool node_skipped() const { return node_skipped_; }
     const float* node_prof() const { return node_prof_; }
+    int node_tap_cap() const { return std::max(kMaxWindow, m_.batch_rows()); }   // rows a tap holds: a batch window's
     size_t node_taps_held() const {
         size_t t = 0;
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl) t += feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == head_;
@@ -2876,7 +3230,8 @@ private:
                 for (int k = 0; k < node_n_taps_; ++k)
                     if (node_tap_[k] == il)
                         for (int i = 0; i < v.n; ++i)
-                            dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, node_dfeat_ + (size_t) k * kMaxWindow * n, (int) n, st);
+                            dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n,
+                                           node_dfeat_ + ((size_t) k * (size_t) node_tap_cap() + row0(i)) * n, (int) n, st);
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
             if (lp) {
                 lprof_mark(il - il_lo, 6);
@@ -3608,6 +3963,10 @@ private:
     int64_t node_last_end_ = -1;
     std::vector<float> pipe_feat_, pipe_merge_;
     uint64_t node_pipe_n_ = 0, node_pipe_skip_ = 0;
+    uint64_t node_drawn_rows_ = 0;   // (master) the drawn drafts sent with their proposals
+    uint64_t node_batches_ = 0, node_batch_convs_ = 0;   // (master) the frames of several conversations, and those in them
+    kernels::SamplerParams node_sp_{};                   // (worker) a conversation's sampling off a frame of several
+    int32_t node_rows_out_[kMaxWindow] = {};             // (worker) and where its request's row picks land
     // BASALT_LAYER_PROF=1 (a measure): where a batch window's time goes on this card's stream, by part of a layer, for
     // windows of one row and of more. Seven timed events a layer; read at the next window's start.
     bool lprof_ = false, lp_pending_ = false;
@@ -3755,6 +4114,48 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                     basalt::log::error("basalt node", "worker: a prompt read broke the link (%s), closing", perr.empty() ? lerr.c_str() : perr.c_str());
                     break;
                 }
+                continue;
+            }
+            if (f.type == kNodeBatch) {   // several conversations' windows side by side
+                NodeBatch hb{};
+                std::vector<NodeWin> hs;
+                std::vector<Session*> ss;
+                bool ok = f.bytes >= sizeof hb && link->recv_body(&hb, sizeof hb, lerr) && hb.n >= 2 && hb.n <= (int) sessions.size() &&
+                          f.bytes >= sizeof hb + (size_t) hb.n * sizeof(NodeWin);
+                if (ok) {
+                    hs.resize((size_t) hb.n);
+                    ok = link->recv_body(hs.data(), hs.size() * sizeof(NodeWin), lerr);
+                }
+                for (size_t i = 0; ok && i < hs.size(); ++i) {
+                    ok = hs[i].session >= 0 && hs[i].session < (int) sessions.size();
+                    Session* s = ok ? static_cast<Session*>(sessions[(size_t) hs[i].session].get()) : nullptr;
+                    ok = ok && std::find(ss.begin(), ss.end(), s) == ss.end();
+                    ss.push_back(s);
+                }
+                const auto w0 = std::chrono::steady_clock::now();
+                std::string err;
+                picks.clear();
+                if (!ok || !ss[0]->node_stage1_batch(*link, hb, hs, f.bytes, ss, picks, feats, err)) {
+                    basalt::log::error("basalt node", "worker: %s, closing", !ok ? "a frame of several conversations that is not this run's" : err.c_str());
+                    break;
+                }
+                bool sent = false;
+                if (!err.empty()) {
+                    sent = link->send(kNodeError, err.data(), err.size(), lerr);
+                } else {
+                    const NodeWinReply rep{(int32_t) picks.size(), 0, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count(),
+                                           ss[0]->node_start_ms(), ss[0]->node_prof()[0], ss[0]->node_prof()[1], ss[0]->node_prof()[2], 0.0f};
+                    const platform::LinkPart parts[3] = {{&rep, sizeof rep},
+                                                         {picks.data(), picks.size() * sizeof(int32_t)},
+                                                         {feats.data(), feats.size() * sizeof(float)}};
+                    sent = link->send_parts(kNodeBatchReply, parts, 3, lerr);
+                }
+                if (!sent) {
+                    basalt::log::warn("basalt node", "worker: %s", lerr.c_str());
+                    break;
+                }
+                ++windows;
+                busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
                 continue;
             }
             NodeWin h{};

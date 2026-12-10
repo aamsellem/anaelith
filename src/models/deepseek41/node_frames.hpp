@@ -23,7 +23,9 @@ enum : uint16_t {
     kNodeChunk,
     kNodeChunkAck,
     kNodePromptEnd,
-    kNodePromptDone
+    kNodePromptDone,
+    kNodeBatch,        // a window of several conversations: NodeBatch, each one's NodeWin, each one's parts, the hand-off
+    kNodeBatchReply    // NodeWinReply (head: every pick), each conversation's picks, then each one's target rows
 };
 
 constexpr int kNodeTaps = 8;
@@ -39,6 +41,15 @@ struct NodeWin {
     /// 1: the window continues the one before it on its drafts (a window sent in two parts, its first row ahead): the
     /// worker runs it only when its last pick is this window's first token, and answers `skipped` otherwise.
     int32_t chain;
+    /// The drafts the master's drafter drew for rows 0 .. n_drawn-1 (speculative sampling): their ids and proposals follow
+    /// the frame's other parts, and the worker's sampler keeps each by min(1, p/q) instead of comparing it with its own draw.
+    int32_t n_drawn, pad;
+};
+/// A window of several conversations, as the split pipeline's stage 0 ran them side by side: `n` NodeWin follow, then each
+/// conversation's own parts in a window frame's order (tokens, sampling, histories, drawn drafts), then the hand-off of all
+/// `rows` rows in the batch window's row order.
+struct NodeBatch {
+    int32_t n, rows;
 };
 struct NodeWinReply {
     int32_t head, skipped;   // skipped: a chained window whose first token the pick before it refused; no rows follow
