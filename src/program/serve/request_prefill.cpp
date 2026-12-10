@@ -94,7 +94,31 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    // A long stretch of fresh text also stops inside the last message (--prompt-cache-every, 0 = off), so another prompt
+    // that shares only this one's beginning - the same document, another question - does not read it all again. A stop
+    // ends a part of the read, which costs about what a short prompt does (2.2 s on two Olares Ones with DeepSeek), so
+    // there are few and only in a read of kStrideLeast tokens or more: one near the end, on the last chunk edge that
+    // leaves kStrideTail tokens for the question, and one every stride before it, where a read that was cut short resumes. Counted from where the read begins, so they fall on the model's chunks. Text only (a picture's
+    // rows are read as one block), and none close to another stop.
+    stride_at.clear();
+    std::vector<int64_t> stops{root_at, media_prefix_at, media_at, turn_at, n - 1};
+    if (const int64_t stride = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? runtime_.o.prompt_cache_stride : 0; stride > 0) {
+        constexpr int64_t kStrideChunk = 4096, kStrideTail = 512, kStrideLeast = 32768;
+        const auto add = [&](int64_t p, int64_t clear) {
+            for (const int64_t s : stops)
+                if (s > 0 && std::llabs(s - p) < clear) return;
+            for (const int64_t s : stride_at)
+                if (std::llabs(s - p) < clear) return;
+            stride_at.push_back(p);
+        };
+        const int64_t tail = read_from + (n - 1 - kStrideTail - read_from) / kStrideChunk * kStrideChunk;
+        if (n - 1 - read_from >= kStrideLeast) add(tail, kStrideChunk / 2);
+        for (int64_t p = read_from + stride; p < n - 1 && n - 1 - read_from >= kStrideLeast; p += stride) add(p, stride / 2);
+        std::sort(stride_at.begin(), stride_at.end());
+        stops.insert(stops.end(), stride_at.begin(), stride_at.end());
+        std::sort(stops.begin(), stops.end());
+    }
+    for (const int64_t to : stops) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled

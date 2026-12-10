@@ -192,6 +192,10 @@ struct CommonOptions {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
+    /// --serve: a long part of a prompt is also checkpointed near its end and every N freshly read tokens (kPeriodic), so
+    /// another prompt that shares only its beginning - the same document, another question - resumes from the last stop
+    /// they share. 0 = off; -1 = the model's choice (off unless its adapter sets one).
+    int64_t prompt_cache_stride = -1;
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = -1;

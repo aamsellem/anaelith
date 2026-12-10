@@ -86,6 +86,7 @@ public:
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (model::parse_route_flag(a, args, o.route, code)) {}
         else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
+        else if (a == "--prompt-cache-every") o.prompt_cache_stride = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
@@ -146,6 +147,8 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         CacheFormat fmt = CacheFormat::Fp8;
         if (o.kv.empty()) o.kv = "fp8";
+        // a long prompt keeps a checkpoint near its end and one every 131,072 tokens (request_prefill.cpp)
+        if (o.prompt_cache_stride < 0) o.prompt_cache_stride = 131072;
         if (!ctxp::cache_format(o.kv, fmt)) {
             basalt::log::error("basalt deepseek41", "--kv %s: DeepSeek's caches are fp8 (the default: FP8 window rows, FP4 "
                                "compressed rows and index keys) or fp16", o.kv.c_str());

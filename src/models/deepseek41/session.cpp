@@ -1346,6 +1346,7 @@ protected:
         return true;
     }
     bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override {
+        if (node_ == 1 && !pipe_chain_) m_.node_enter(this);
         if (chain_.pending) node_chain_drop();   // (a window run ahead that the server did not ask for)
         const int T = r.n_tokens;
         if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
@@ -1528,6 +1529,7 @@ protected:
     // (master) One state request and its answer's header; the answer's payload stays on the link for the caller.
     bool node_state_ask(int32_t op, int64_t pos, const std::vector<platform::LinkPart>& payload, NodeStateReply& rep, platform::NodeLink*& link,
                         std::string& err) {
+        m_.node_enter(this);
         if (chain_.pending) node_chain_drop();   // (a window run ahead would answer first)
         link = m_.node_link(err);
         if (!link) return false;
@@ -1787,8 +1789,9 @@ private:
     // After window `r` left for the worker: the window that would follow it, run on this node and sent chained, when `r`
     // repeats earlier text. hist_ holds the conversation up to `r`'s last row.
     bool node_chain_try(const model::DecodeRequest& r) {
-        // (one conversation only: a window run ahead leaves its answer on the link, which another session's frames share)
-        if (!chain_.on || m_.sessions() > 1 || chain_.pending || node_pipe_ != 0 || !r.row_tokens || r.n_tokens < kChainRows || r.logits ||
+        // (while this conversation is alone at work: a window run ahead leaves its answer on the link, which another
+        // session's frames share, and another session's next use of the link drops it - model.hpp, node_enter)
+        if (!chain_.on || !m_.node_alone(this) || chain_.pending || node_pipe_ != 0 || !r.row_tokens || r.n_tokens < kChainRows || r.logits ||
             (r.history != nullptr && r.history_len > 0) || !dump_dir_.empty())
             return false;
         const kernels::SamplerParams* sp = r.sampling;
@@ -1837,6 +1840,7 @@ private:
             return false;
         }
         chain_.pending = true;
+        m_.node_chain_own(this, [this] { node_chain_drop(); });
         ++chain_sent_;
         return true;
     }
@@ -1844,6 +1848,7 @@ private:
     void node_chain_drop() {
         if (!chain_.pending) return;
         chain_.pending = false;
+        m_.node_chain_release(this);
         std::string e;
         bool sk = false;
         if (platform::NodeLink* link = m_.node_link(e)) node_recv_one(*link, chain_.T, chain_.T, chain_picks_, chain_feat_, sk, e);
@@ -1869,6 +1874,7 @@ private:
             return false;
         }
         chain_.pending = false;   // taken: every draft of the window before it was kept, so what it took as kept stands
+        m_.node_chain_release(this);
         const int T = r.n_tokens;
         const bool whole = T <= m;
         hist_.resize((size_t) r.pos);
@@ -1981,6 +1987,7 @@ private:
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
         if (r.logits) return {model::Status::NotImplemented, "deepseek41: a two-node run does not carry the logits yet"};
+        m_.node_enter(this);
         if (chain_.pending) {   // a window run ahead: this request is it, or it is dropped
             model::Result res;
             if (r.row_tokens && r.n_tokens <= kMaxWindow) {
@@ -2037,6 +2044,7 @@ private:
     }
     // (master) The worker opens its side of the read and says the most rows its chunks take.
     bool node_prompt_open(const model::PrefillRequest& r, std::string& err) {
+        m_.node_enter(this);
         platform::NodeLink* link = m_.node_link(err);
         if (!link) return false;
         NodePrompt h{};
@@ -2769,7 +2777,13 @@ private:
         // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
         // reads it without lending the VRAM expert tier
         int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        // BASALT_PROMPT_CHUNK=N: no chunk larger than N (a measurement: what a larger chunk is worth)
+        static const int chunk_most = [] {
+            const char* e = std::getenv("BASALT_PROMPT_CHUNK");
+            const int v = e ? std::atoi(e) : 0;
+            return v >= prefillp::kMinChunk ? std::min(v, prefillp::kMaxChunk) : prefillp::kMaxChunk;
+        }();
+        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, chunk_most);
         if (beside && !fit.chunk && tokens < plan_t) {
             plan_t = tokens;
             fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
@@ -2829,6 +2843,9 @@ private:
             if (fits) {
                 cudaGetLastError();   // a larger size that did not fit left its error behind
                 if (short_prompt_) holder = this;
+                if (tokens >= prefillp::kGridChunk)
+                    basalt::log::info("basalt deepseek41", "prompt of %d tokens: chunks of %d (%llu MiB free on the tightest card)", tokens, cap,
+                                      (unsigned long long) (free_b >> 20));
                 return true;
             }
             prefill_.reset();

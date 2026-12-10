@@ -244,6 +244,19 @@ conversation slot: a 61,100-token conversation is read in 26 s, another conversa
 turn starts in 0.3 s (61,112 of its 61,133 tokens taken from the parked state), its answer drawn from the middle of the
 document.
 
+A long prompt also keeps a checkpoint inside its last message (`--prompt-cache-every`, the shared server: `kPeriodic`), on
+the last 4,096-token edge that leaves 512 tokens for the question, and one every 131,072 tokens: the server used to stop only
+at message boundaries, so the same document with another question was read whole again. Only in a read of 32,768 fresh tokens
+or more, because a stop costs about 2.2 s (the read's last rows run the worker's layers once more). Measured through the apps,
+a 61,099-token document in one message: first read 26.3 to 28.8 s without the stop, 29.4 to 31.0 s with it; the same
+document with another question 27.0 to 29.0 s without, 4.2 s with (57,344 tokens taken from the checkpoint), also after an
+unrelated conversation took the slot.
+
+Windows run ahead also run when the server holds several conversation slots (`--max-running 2` or more), while one
+conversation is alone at work: a session says it is about to use the link (`DsModel::node_enter`), which drops another
+session's window run ahead first, and a session runs ahead only after eight link uses in a row of its own. Two slots through
+the apps: a code edit alone 170 to 184 t/s with the same text as with one slot, two conversations at once 83 t/s in all.
+
 A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
 the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
 streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with

@@ -20,6 +20,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -161,6 +162,32 @@ public:
     /// The master's link to the worker (BASALT_NODE_PEER, default 10.0.0.2:8092), opened on first use; null with `err`.
     platform::NodeLink* node_link(std::string& err) const;
     int node_next_session() const { return node_sessions_++; }
+    /// (master) A window run ahead leaves its answer on the link, which every session's frames share. A session says it is
+    /// about to use the link (node_enter): another session's window run ahead is dropped first, its answer read off the
+    /// link. And a session runs windows ahead only while it is alone at work (node_alone): the last uses were all its own.
+    void node_enter(const void* who) const {
+        if (node_chain_owner_ != nullptr && node_chain_owner_ != who) {
+            const std::function<void()> drop = std::move(node_chain_drop_);
+            node_chain_owner_ = nullptr;
+            node_chain_drop_ = nullptr;
+            if (drop) drop();
+        }
+        if (who == node_last_user_) node_user_run_ = std::min(node_user_run_ + 1, 1 << 20);
+        else {
+            node_last_user_ = who;
+            node_user_run_ = 0;
+        }
+    }
+    bool node_alone(const void* who) const { return sessions() == 1 || (who == node_last_user_ && node_user_run_ >= kNodeAloneRuns); }
+    void node_chain_own(const void* who, std::function<void()> drop) const {
+        node_chain_owner_ = who;
+        node_chain_drop_ = std::move(drop);
+    }
+    void node_chain_release(const void* who) const {
+        if (node_chain_owner_ != who) return;
+        node_chain_owner_ = nullptr;
+        node_chain_drop_ = nullptr;
+    }
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
     /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
     int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
@@ -211,6 +238,11 @@ private:
     model::GpuCards gpus_;                    ///< the cards the load received
     mutable std::unique_ptr<platform::NodeLink> node_link_;
     mutable int node_sessions_ = 0;
+    static constexpr int kNodeAloneRuns = 8;   // link uses in a row by one session before it is taken to be alone
+    mutable const void* node_chain_owner_ = nullptr;
+    mutable std::function<void()> node_chain_drop_;
+    mutable const void* node_last_user_ = nullptr;
+    mutable int node_user_run_ = 0;
     int node_role_ = 0;                       ///< a two-node run: 1 master (card 0), 2 worker (card 1); 0: one process
     int device_ = 0, cut_ = 0, second_ = -1;  ///< the split: card 1's first layer and its CUDA device (-1: no split)
     int drafter_card_ = 0;                    ///< gpu-mode split: the card the drafter runs on (0 or 1, the head card by default)
