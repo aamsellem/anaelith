@@ -285,8 +285,10 @@ run ahead began (the head's quantized inputs, the sampling, the histories), and 
 Pictures (`--vision` on the master, which runs the encoder): a picture's rows are read as any chunk, with two things said to
 the worker. The read opens its side as a text read does (`prefill_embeddings` asks for it), and the chunk frame says the rows
 are a picture's (`NodeChunk.pic`): the worker's layers then take no Engram rows for them and route them with the picture
-bias, as the master's layers did. Through two Olares Ones with `--vision dynamic`: a 1200 x 800 card (602 rows) read and
-described in 7.5 s, a second question on it in 3.0 s.
+bias, as the master's layers did. The worker closes its side after the picture, as the master does, so that its tier takes
+back the memory it lent the read (left open, the windows after a picture ran with no expert on the worker's card: 17
+tokens/s in place of 69). Through two Olares Ones with `--vision dynamic` at the full context: a 1200 x 800 card (602
+rows) read and described in 3.6 to 5.1 s, a second question on it in 0.6 s, 69 to 72 tokens/s on the thinking load after it.
 
 Speed options measured on two Olares Ones with a thinking load (three agent tasks, effort high, 700 tokens each, the lighter
 pack on the worker): exact routing 59 tokens/s; `--route-prior 0.25` on both nodes 69; 0.5 72 to 75; 1.0 73 to 78;
