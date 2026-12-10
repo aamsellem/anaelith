@@ -139,7 +139,10 @@ already splits its layers over two cards of one machine; a two-node run makes ea
   layer split and hold one card of it: the master card 0 (the embeddings, layers 0 to 19, the DSpark drafter, the server), the
   worker card 1 (layers 20 to 39, the head, the sampling). The worker listens on `BASALT_NODE_LISTEN`, the master connects to
   `BASALT_NODE_PEER`. Each loads its own card's tensors and expert tier only: with the cut at 20 every expert of a node's layers
-  is in its VRAM or RAM (master: a 48.6 GiB RAM tier; worker: 76 to 78 GiB), none on a disk.
+  is in its VRAM or RAM, none on a disk. A node's tier is alone on its machine, so it counts the machine's whole RAM
+  (`ExpertTierSpec::ram_whole`) and homes on the card only what RAM cannot hold (`homes_least`): the master's layers sit whole in
+  RAM (53.2 GiB) with 107 copies a layer on the card, the worker's larger ones take 80.0 GiB of RAM, 12 homes and 50 copies a
+  layer. The worker creates no drafter.
 - The cut is 20 and nothing else for now: every layer reads its kv source's compressed caches through device pointers (layers
   2, 8, 14 and 20 own them), and layers 20 to 39 all read layer 20's.
 - A decode window is the split pipeline's two stages (`batch_forward_stage0` / `batch_forward_stage1`) with the link between
@@ -156,9 +159,9 @@ Measured on two Olares Ones (RTX 5090 Laptop 24 GB, 96 GB of RAM each) over a Th
 
 | | One machine | Two machines |
 |---|---:|---:|
-| conv, tokens a second | 10.9 | 43.9 |
-| struct | 12.3 | 64.4 |
-| prose | 10.5 | 39.8 |
+| conv, tokens a second | 10.9 | 52.1 |
+| struct | 12.3 | 82 |
+| prose | 10.5 | 45.5 |
 | a 2,000-token prompt | 24.4 s (82 a second) | 5.0 s (399 a second) |
 | an 8,000-token prompt | 25.6 s (312 a second) | 7.4 s (1,077 a second) |
 | a 14,000-token prompt | not measured | 9.5 s (1,468 a second) |
@@ -169,13 +172,19 @@ Where a window's time goes: a node's window is its missed experts divided by wha
 these machines the pool computes about 1.5 to 1.85 experts a millisecond whatever their count, and a bus copy of one takes 0.16 ms
 (PCIe 5.0) to 0.5 ms (4.0), so a two-node run rounds the bus's count of a layer's misses to the nearest instead of down
 (`ExpertTierSpec::bus_nearest`, `BASALT_TIER_BUS_NEAREST=0|1` for any run): rounded down, every layer paid one CPU expert.
-The second machine's BIOS (1.05) holds its GPU's link at PCIe 4.0 where the first's (1.01) runs 5.0, which is why the worker's
-window is the longer one (32 ms against 22).
+A layer with one expert left to the CPU costs the pool about 0.6 ms whatever else it holds, so what counts is the layers with
+none: the master, with 82% of its lookups on the card and a PCIe 5.0 link, sends almost every miss over the bus (2.6% of its
+lookups reach the CPU) and runs its stage of a window in 16.8 ms; the worker (69% on the card, larger experts) takes 29.9 ms.
+The second machine's BIOS (1.05) holds its GPU's link at PCIe 4.0 where the first's (1.01) runs 5.0, which is part of that gap.
+A node's pool spins for 100 ms before its workers sleep (`BASALT_POOL_SPIN_MS`): its idle gap is the other node's stage, longer
+than the default 20 ms.
 
 The lossy routing flags work on both nodes (each biases its own layers' routers towards the experts its card holds):
-`--route-prior 0.25` decodes conv at 46 to 57, struct at 55 to 81 and prose at 43 to 50 tokens a second. Forced through 1,200
-tokens of the exact run's text, 5.3% of its picks differ, where a second exact run differs on 1.5% (the tiers' placement moves the
-rounding). They stay opt-in.
+`--route-prior 0.25` decodes conv at 61.5, struct at 103.8 and prose at 56.5 tokens a second (95% of the master's lookups and 82%
+of the worker's then find the card). Forced through 1,200 tokens of the exact run's text, 5.3% of its picks differ, where a
+second exact run differs on 1.5 to 2.3% (the tiers' placement moves the rounding). They stay opt-in. On a layer split the head
+card's routers read the held-experts table at the model's layer index where its tier counts from 0, so the flags did nothing
+past the cut: fixed here, and the same fix serves two cards in one machine.
 
 A guess of a window's experts ahead of the window (`ExpertTier::predict`, `BASALT_NODE_GUESS`, `BASALT_NODE_EARLY`,
 `BASALT_NODE_PREFETCH`) is in the tree as a trial: the worker's routers over the rows as the master has them early name 43% of the
