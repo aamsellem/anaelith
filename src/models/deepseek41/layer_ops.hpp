@@ -113,6 +113,14 @@ public:
     /// While on, a window of one row is kept apart like a longer one's rows, until commit_window: a row that follows
     /// drafts (the second part of a two-node window sent in two) may be refused.
     virtual void tentative(bool on) { (void) on; }
+    /// A window run ahead of the last one's answer (a two-node master's chained window) takes the last window's rows as kept
+    /// before anyone knows how many are, and its own rows land in the windows' ring past the room of one window. spec_save
+    /// keeps what that changes on this card (the compressors' carried state, the last window's rows and place, the rings);
+    /// spec_restore puts it back, as if the window run ahead had never started. While spec_hold is on, a commit that takes
+    /// none of the pending window's rows leaves it pending.
+    virtual bool spec_save(void* stream) { (void) stream; return false; }
+    virtual void spec_restore(void* stream) { (void) stream; }
+    virtual void spec_hold(bool on) { (void) on; }
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}

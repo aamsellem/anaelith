@@ -397,6 +397,49 @@ public:
 
     void turn_restored() override { win_n_ = 0; }
     void tentative(bool on) override { tent_ = on; }
+    bool spec_save(void* stream) override {
+        core::OnDevice here(dev_);
+        const size_t ring_b = (size_t) kWindowSlots * win_row_bytes(fmt_), ws_b = compress_workspace_bytes();
+        if (spec_buf_ == nullptr) {
+            size_t total = 0;
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (m_.card_of(il) == card_)
+                    total += ring_b + (st_kv_[(size_t) il] ? 2 * (size_t) g_.compress_ratio[(size_t) il] * kLatent * 4 + ws_b : 0);
+            void* v = nullptr;
+            if (cudaMalloc(&v, total) != cudaSuccess) return false;
+            allocs_.push_back(v);
+            spec_buf_ = (uint8_t*) v;
+        }
+        spec_copy(stream, /*save=*/true);
+        spec_pos0_ = win_pos0_;
+        spec_n_ = win_n_;
+        return true;
+    }
+    void spec_restore(void* stream) override {
+        if (spec_buf_ == nullptr) return;
+        core::OnDevice here(dev_);
+        spec_copy(stream, /*save=*/false);
+        win_pos0_ = spec_pos0_;
+        win_n_ = spec_n_;
+    }
+    void spec_hold(bool on) override { hold_ = on; }
+    void spec_copy(void* stream, bool save) {
+        const size_t ring_b = (size_t) kWindowSlots * win_row_bytes(fmt_), ws_b = compress_workspace_bytes();
+        uint8_t* b = spec_buf_;
+        const auto cp = [&](void* live, size_t bytes) {
+            cudaMemcpyAsync(save ? (void*) b : live, save ? live : (void*) b, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+            b += bytes;
+        };
+        for (int il = 0; il < g_.n_layers; ++il) {
+            if (m_.card_of(il) != card_) continue;
+            cp(ring_[(size_t) il], ring_b);
+            if (!st_kv_[(size_t) il]) continue;
+            const size_t sb = (size_t) g_.compress_ratio[(size_t) il] * kLatent * 4;
+            cp(st_kv_[(size_t) il], sb);
+            cp(st_sc_[(size_t) il], sb);
+            cp(cws_l_[(size_t) il], ws_b);
+        }
+    }
 
     void reset() override {
         win_n_ = 0;
@@ -480,6 +523,7 @@ public:
     void commit_window(int64_t next_pos, void* stream) override {
         if (!win_n_) return;
         const int q = (int) std::clamp<int64_t>(next_pos - win_pos0_, 0, win_n_);
+        if (hold_ && q == 0) return;   // a window run ahead: pending until its rows are taken or dropped (spec_hold)
         win_n_ = 0;
         for (int il = 0; il < g_.n_layers; ++il)
             if (m_.card_of(il) == card_ && g_.compress_ratio[(size_t) il] && kv_source(il) == il)
@@ -1657,6 +1701,10 @@ private:
     int staged_T_ = 1;
     int win_n_ = 0;
     bool tent_ = false;   // a one-row window is kept apart too (tentative())
+    bool hold_ = false;   // a commit that takes no row leaves the window pending (spec_hold)
+    uint8_t* spec_buf_ = nullptr;   // spec_save's copy of this card's rings, compressor states and window rows
+    int64_t spec_pos0_ = 0;
+    int spec_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
 };

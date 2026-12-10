@@ -122,6 +122,13 @@ public:
                 code = 2;
             }
             ::setenv("BASALT_NODE_CUT", v.c_str(), 1);
+        } else if (a == "--node-chain") {
+            const std::string v = args.next("--node-chain");
+            if (v != "off" && v != "on") {
+                basalt::log::error("basalt deepseek41", "--node-chain %s: on (the default) or off", v.c_str());
+                code = 2;
+            }
+            ::setenv("BASALT_NODE_CHAIN", v == "on" ? "1" : "0", 1);
         } else if (a == "--node-pipe") {
             const std::string v = args.next("--node-pipe");
             if (v != "off" && v != "on" && v != "auto") {

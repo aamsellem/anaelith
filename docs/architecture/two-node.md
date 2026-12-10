@@ -208,6 +208,22 @@ the worker's rows of every window, so the master cannot draft ahead of the worke
 conversation is bounded by those fixed times. Two conversations overlap for free (above). `BASALT_LAYER_PROF=1` prints where a
 window's time goes by part of a layer.
 
+Where one conversation does overlap the two cards: windows run ahead (`--node-chain`, on by default on a master with
+`--max-running 1`). The drafter cannot draft ahead of the worker, but copied text needs no drafter. When a window of drafts
+repeats earlier text (its end stands 16 tokens or more earlier in the conversation), the tokens that followed that text are
+the likely next window, the one the server's prompt lookup will ask for. The master runs its stage of that window and sends
+it, chained, behind the first, while the worker runs the first; when the server asks for that very window its answer is on
+its way, and the window after it has left before the answer is read. So while text is copied the worker never waits for the
+master. What keeps it exact: the worker runs a chained window only when every draft of the window before it was kept and its
+last pick is the chained window's first token (it draws the picks, so it knows), and answers `skipped` otherwise; the
+master keeps what a window run ahead changes on its card (`LayerOps::spec_save`: the compressors' carried state, the last
+window's rows, the windows' rings, which hold one unanswered window and not two, and its own target rows for the drafter)
+and puts it back when the server asks for anything else. After windows run ahead for nothing the next ones wait (2, 4, 8, 16
+windows). Measured through the HTTP server, a code edit (a 1,246-token prompt, the module returned with one change, 1,205
+tokens): 128 to 132 tokens a second instead of 85 to 87, greedy and at temperature 0.7, the same text; a second edit in the
+same conversation the same; the three bench prompts and their sampled runs as before (21 windows run ahead on the struct
+prompt, none held).
+
 A prompt's last rows climb the layers past the skip layer in stairs (`prefill.cpp`, both on one machine and on two; `BASALT_PROMPT_STAIRS=0`
 turns it off). The rows more than 2,668 positions from a read's end already stopped at layer 20's compressor
 (`prefillp::far_below`: a window for each of the 20 layers from it, since a row near the cut reads window rows that were never made
