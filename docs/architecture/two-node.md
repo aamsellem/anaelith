@@ -166,7 +166,7 @@ Measured on two Olares Ones (RTX 5090 Laptop 24 GB, 96 GB of RAM each) over a Th
 | an 8,000-token prompt | 25.6 s (312 a second) | 7.4 s (1,077 a second) |
 | a 14,000-token prompt | not measured | 9.5 s (1,468 a second) |
 
-(Decode: 128 tokens on one machine, 400 on two. The 16 greedy tokens after the 8,000-token prompt are the same on one machine and on two.) Two conversations at once decode 51 to 55 tokens a second in all.
+(Decode: 128 tokens on one machine, 400 on two. The 16 greedy tokens after the 8,000-token prompt are the same on one machine and on two.) Two conversations at once decode 64 to 67 tokens a second in all. The 16 tokens two machines generate after a 2,000-token prompt, forced through one machine, are its picks too (0 of 16 differ).
 
 Where a window's time goes: a node's window is its missed experts divided by what its bus and its CPU pool carry together. On
 these machines the pool computes about 1.5 to 1.85 experts a millisecond whatever their count, and a bus copy of one takes 0.16 ms
