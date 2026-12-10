@@ -27,7 +27,9 @@ enum : uint16_t {
     kNodeBatch,        // a window of several conversations: NodeBatch, each one's NodeWin, each one's parts, the hand-off
     kNodeBatchReply,   // NodeWinReply (head: every pick), each conversation's picks, then each one's target rows
     kNodeState,        // a conversation's state, the worker's half: NodeState and, on a restore, the bytes
-    kNodeStateReply    // NodeStateReply and, on a save, the bytes
+    kNodeStateReply,   // NodeStateReply and, on a save, the bytes
+    kNodeDraw,         // a draw or a read on the head's rows of the last window: NodeDraw, then a mask, a bias or picks
+    kNodeDrawReply     // NodeDrawReply, then the floats it announces
 };
 
 constexpr int kNodeTaps = 8;
@@ -70,6 +72,19 @@ struct NodeCell {
     int32_t format, pad;
     int64_t cells, page_size;
     uint64_t k_bytes, v_bytes;
+};
+/// The head, its logits and its draws live on the worker. What the server asks of a window's rows after the window (a pick
+/// drawn again under a grammar's mask, a row's logits, the picks' log probabilities) and the request's logit bias cross as
+/// one frame. `prev`: the row belongs to the window before a window run ahead, whose rows the worker may hold in its place.
+struct NodeDraw {
+    int32_t session, op;   // op: kNodeDrawResample, kNodeDrawLogits, kNodeDrawLogprobs, kNodeDrawBias
+    int32_t row, n, top;   // the row (or the first of `n`), the log probabilities kept a row
+    int32_t has_mask, has_bias, prev;
+};
+enum : int32_t { kNodeDrawResample = 1, kNodeDrawLogits, kNodeDrawLogprobs, kNodeDrawBias };
+struct NodeDrawReply {
+    int32_t token, pad;
+    uint64_t floats;   // the floats that follow: a row's logits, or the rows' log probabilities
 };
 struct NodeWinReply {
     int32_t head, skipped;   // skipped: a chained window whose first token the pick before it refused; no rows follow

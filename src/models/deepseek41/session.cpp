@@ -1060,6 +1060,21 @@ public:
     }
 
     model::Result set_logit_bias(const float* bias) override {
+        if (node_ == 1) {   // the draws are the worker's: the bias goes to it, when there is one or was one
+            const bool was = bias_on_;
+            bias_on_ = bias != nullptr;
+            if (!was && !bias_on_) return {};
+            NodeDraw h{};
+            h.session = node_id_;
+            h.op = kNodeDrawBias;
+            h.has_bias = bias_on_ ? 1 : 0;
+            NodeDrawReply rep{};
+            std::string ne;
+            std::vector<platform::LinkPart> parts;
+            if (bias_on_) parts.push_back({bias, (size_t) g_.n_vocab * sizeof(float)});
+            if (!node_draw_ask(h, parts, rep, nullptr, 0, ne)) return {model::Status::Error, ne};
+            return {};
+        }
         bias_on_ = bias != nullptr;
         if (!bias_on_) return {};
         std::string e;
@@ -1068,6 +1083,22 @@ public:
     }
 
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
+        if (node_ == 1) {   // the logits and the draws live on the worker
+            NodeDraw h{};
+            h.session = node_id_;
+            h.op = kNodeDrawResample;
+            h.row = row;
+            h.has_mask = allow_mask ? 1 : 0;
+            h.has_bias = bias ? 1 : 0;
+            std::vector<platform::LinkPart> parts;
+            if (allow_mask) parts.push_back({allow_mask, (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t)});
+            if (bias) parts.push_back({bias, (size_t) g_.n_vocab * sizeof(float)});
+            NodeDrawReply rep{};
+            std::string ne;
+            if (!node_draw_ask(h, parts, rep, nullptr, 0, ne)) return {model::Status::Error, ne};
+            token = rep.token;
+            return {};
+        }
         ToCard hc(*this, head_);   // the logits and draws live with the head card
         const cudaStream_t st = stream_;
         ensure_exact_head(st);
@@ -1094,6 +1125,19 @@ public:
 
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
         if (n <= 0 || row0 < 0 || row0 + n > kMaxWindow) return {model::Status::Error, "row_logprobs: rows out of range"};
+        if (node_ == 1) {
+            NodeDraw h{};
+            h.session = node_id_;
+            h.op = kNodeDrawLogprobs;
+            h.row = row0;
+            h.n = n;
+            h.top = top;
+            NodeDrawReply rep{};
+            std::string ne;
+            if (!node_draw_ask(h, {{picks, (size_t) n * sizeof(int32_t)}}, rep, out, (size_t) n * kernels::kLogprobStride, ne))
+                return {model::Status::Error, ne};
+            return {};
+        }
         ToCard hc(*this, head_);   // the head rows stand with the head card
         const cudaStream_t st = stream_;
         ensure_exact_head(st);
@@ -1109,6 +1153,16 @@ public:
     }
 
     model::Result copy_logits(int row, float* out) override {
+        if (node_ == 1) {
+            NodeDraw h{};
+            h.session = node_id_;
+            h.op = kNodeDrawLogits;
+            h.row = row;
+            NodeDrawReply rep{};
+            std::string ne;
+            if (!node_draw_ask(h, {}, rep, out, (size_t) g_.n_vocab, ne)) return {model::Status::Error, ne};
+            return {};
+        }
         ToCard hc(*this, head_);
         const cudaStream_t st = stream_;
         ensure_exact_head(st);
@@ -1525,6 +1579,137 @@ protected:
         }
         return decode_batch_stage1(&self, &q, 1);
     }
+    // ---- the head's rows from the master (node_frames.hpp, NodeDraw)
+    // (master) One request about the last window's rows and its answer: `floats` floats into `out` when it carries some.
+    // A window run ahead has put its own rows in the worker's head: it is dropped first, and the worker answers from the
+    // rows it set aside when that window began.
+    bool node_draw_ask(NodeDraw h, const std::vector<platform::LinkPart>& payload, NodeDrawReply& rep, float* out, size_t floats, std::string& err) {
+        m_.node_enter(this);
+        if (h.op != kNodeDrawBias && chain_.pending) {
+            node_chain_drop();
+            h.prev = 1;
+        }
+        platform::NodeLink* link = m_.node_link(err);
+        if (!link) return false;
+        std::vector<platform::LinkPart> parts;
+        parts.push_back({&h, sizeof h});
+        parts.insert(parts.end(), payload.begin(), payload.end());
+        platform::LinkFrame f;
+        if (!link->send_parts(kNodeDraw, parts.data(), parts.size(), err) || !link->recv_head(f, err)) {
+            err = "node link: " + err;
+            return false;
+        }
+        if (f.type == kNodeError) {
+            std::string why((size_t) f.bytes, ' ');
+            if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), err)) return false;
+            err = "worker: " + why;
+            return false;
+        }
+        if (f.type != kNodeDrawReply || f.bytes < sizeof rep || !link->recv_body(&rep, sizeof rep, err) || rep.floats != floats ||
+            f.bytes != sizeof rep + floats * sizeof(float) || (floats != 0 && !link->recv_body(out, floats * sizeof(float), err))) {
+            err = "node link: not the worker's answer to a request about the head's rows";
+            return false;
+        }
+        return true;
+    }
+
+public:
+    // (worker) The head's inputs, the sampling and the histories of the window before a chained one, set aside as the
+    // chained window begins: a draw the master asks for on that window's rows is made from them.
+    void node_prev_stash(int T) {
+        node_prev_ran_ = false;
+        if (T < 1 || T > kMaxWindow || head_q8_ == nullptr) return;
+        ToCard hc(*this, head_);
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        const size_t xrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
+        if (node_prev_q8_ == nullptr) {
+            void *a = nullptr, *b = nullptr;
+            if (cudaMalloc(&a, (size_t) kMaxWindow * xrow) != cudaSuccess || cudaMalloc(&b, (size_t) kHistoryCap * kMaxWindow * sizeof(int32_t)) != cudaSuccess) {
+                cudaGetLastError();
+                if (a) cudaFree(a);
+                return;
+            }
+            allocs_.push_back(a);
+            allocs_.push_back(b);
+            node_prev_q8_ = a;
+            node_prev_hist_ = (int32_t*) b;
+        }
+        bool ok = cudaMemcpyAsync(node_prev_q8_, head_q8_, (size_t) T * xrow, cudaMemcpyDeviceToDevice, stream_) == cudaSuccess;
+        if (ok && history_len_ > 0 && d_hist_ != nullptr)
+            ok = cudaMemcpyAsync(node_prev_hist_, d_hist_, (size_t) T * (size_t) history_len_ * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_) == cudaSuccess;
+        ok = ok && cudaStreamSynchronize(stream_) == cudaSuccess;
+        node_prev_sp_ = sampling_;
+        node_prev_hist_len_ = history_len_;
+        node_prev_T_ = T;
+        node_prev_ran_ = ok;
+    }
+    // (worker) The head's rows put back as they stood for that window: its exact logits and what its draws read.
+    bool node_prev_restore() {
+        if (!node_prev_ran_) return true;
+        node_prev_ran_ = false;
+        ToCard hc(*this, head_);
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        const DevTensor* head = m_.tensor("output.weight");
+        if (head == nullptr) return false;
+        kernels::native_mmvq(head->type, head->ptr, node_prev_q8_, logits_, g_.n_embd, g_.n_vocab, node_prev_T_, stream_);
+        head_screened_ = false;
+        sampling_ = node_prev_sp_;
+        history_len_ = node_prev_hist_len_;
+        if (history_len_ > 0 && d_hist_ != nullptr &&
+            cudaMemcpyAsync(d_hist_, node_prev_hist_, (size_t) node_prev_T_ * (size_t) history_len_ * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            return false;
+        return true;
+    }
+    // (worker) A request about the head's rows, its header read. False: the link is out of step. True with `err`: refused,
+    // the frame read whole. On success the answer has been sent.
+    bool node_draw(platform::NodeLink& link, const NodeDraw& h, uint64_t bytes, std::string& err) {
+        const size_t V = (size_t) g_.n_vocab, mask_b = ((V + 31u) / 32u) * sizeof(uint32_t), bias_b = V * sizeof(float);
+        const size_t picks_b = h.op == kNodeDrawLogprobs && h.n > 0 && h.n <= kMaxWindow ? (size_t) h.n * sizeof(int32_t) : 0;
+        const size_t want = sizeof h + (h.has_mask ? mask_b : 0) + (h.has_bias ? bias_b : 0) + picks_b;
+        std::string le;
+        if (bytes != want || (h.op == kNodeDrawLogprobs && picks_b == 0)) return false;
+        node_draw_mask_.resize(h.has_mask ? mask_b / sizeof(uint32_t) : 0);
+        node_draw_bias_.resize(h.has_bias ? V : 0);
+        int32_t picks[kMaxWindow] = {};
+        if ((h.has_mask && !link.recv_body(node_draw_mask_.data(), mask_b, le)) || (h.has_bias && !link.recv_body(node_draw_bias_.data(), bias_b, le)) ||
+            (picks_b != 0 && !link.recv_body(picks, picks_b, le)))
+            return false;
+        const auto reply = [&](const NodeDrawReply& rep, const float* f) {
+            const platform::LinkPart parts[2] = {{&rep, sizeof rep}, {f, (size_t) rep.floats * sizeof(float)}};
+            if (link.send_parts(kNodeDrawReply, parts, 2, le)) return true;
+            err = "node link: " + le;
+            return false;
+        };
+        if (h.op == kNodeDrawBias) {
+            const model::Result r = set_logit_bias(h.has_bias ? node_draw_bias_.data() : nullptr);
+            if (!r.ok()) { err = r.message; return true; }
+            return reply(NodeDrawReply{}, nullptr);
+        }
+        if (h.row < 0 || h.row >= kMaxWindow) { err = "deepseek41: a draw on a row this worker does not hold"; return true; }
+        if (h.prev != 0 && !node_prev_restore()) { err = "deepseek41: the rows of the window before could not be put back"; return true; }
+        if (h.op == kNodeDrawResample) {
+            int32_t token = -1;
+            const model::Result r = resample_row(h.row, h.has_mask ? node_draw_mask_.data() : nullptr, h.has_bias ? node_draw_bias_.data() : nullptr, token);
+            if (!r.ok()) { err = r.message; return true; }
+            return reply(NodeDrawReply{token, 0, 0}, nullptr);
+        }
+        if (h.op == kNodeDrawLogits) {
+            node_draw_out_.resize(V);
+            const model::Result r = copy_logits(h.row, node_draw_out_.data());
+            if (!r.ok()) { err = r.message; return true; }
+            return reply(NodeDrawReply{0, 0, (uint64_t) V}, node_draw_out_.data());
+        }
+        if (h.op == kNodeDrawLogprobs) {
+            node_draw_out_.resize((size_t) h.n * kernels::kLogprobStride);
+            const model::Result r = row_logprobs(h.row, h.n, picks, h.top, node_draw_out_.data());
+            if (!r.ok()) { err = r.message; return true; }
+            return reply(NodeDrawReply{0, 0, (uint64_t) node_draw_out_.size()}, node_draw_out_.data());
+        }
+        err = "deepseek41: a request about the head's rows this worker does not know";
+        return true;
+    }
+
+private:
     // ---- a conversation's state on two nodes (node_frames.hpp, NodeState)
     // (master) One state request and its answer's header; the answer's payload stays on the link for the caller.
     bool node_state_ask(int32_t op, int64_t pos, const std::vector<platform::LinkPart>& payload, NodeStateReply& rep, platform::NodeLink*& link,
@@ -2441,6 +2626,7 @@ public:
         if (h.chain != 0 && (h.pos != node_last_end_ || node_tok_[0] != node_last_pick_ || !node_last_full_)) {
             // the second part of a window whose first draft the pick before it refused: none of its rows can be kept
             node_skipped_ = true;
+            node_prev_ran_ = false;   // (the head still holds the rows of the window before)
             picks.assign((size_t) std::max(h.head, 0), -1);
             feats.clear();
             node_last_start_ms_ = 0;
@@ -2449,6 +2635,9 @@ public:
             return true;
         }
         node_skipped_ = false;
+        // a window run ahead takes the head's rows: the ones of the window before it are set aside for a draw on them
+        if (h.chain != 0) node_prev_stash(node_last_T_);
+        else node_prev_ran_ = false;
         node_last_pick_ = -1;
         node_last_end_ = -1;
         node_last_full_ = false;
@@ -2543,6 +2732,7 @@ public:
         if (head > 0) {
             node_last_pick_ = p[head - 1];
             node_last_end_ = h.pos + h.T;
+            node_last_T_ = h.T;
             node_last_full_ = head == h.T;   // a chained window after this one runs only when every draft here was kept
             for (int i = 0; node_last_full_ && i + 1 < h.T; ++i) node_last_full_ = p[i] == node_tok_[(size_t) i + 1];
         }
@@ -4460,6 +4650,15 @@ private:
     // after windows run ahead for nothing, the next ones wait: 2, 4, 8 then 16 windows of drafts, until one is held again
     int chain_miss_streak_ = 0, chain_wait_ = 0;
     bool node_last_full_ = false;   // (worker) every draft of the last window was kept
+    int node_last_T_ = 0;           // (worker) the rows of the last window
+    // (worker) the head's rows of the window before a chained one (node_prev_stash)
+    void* node_prev_q8_ = nullptr;
+    int32_t* node_prev_hist_ = nullptr;
+    kernels::SamplerParams node_prev_sp_{};
+    int node_prev_hist_len_ = 0, node_prev_T_ = 0;
+    bool node_prev_ran_ = false;
+    std::vector<uint32_t> node_draw_mask_;
+    std::vector<float> node_draw_bias_, node_draw_out_;
     static constexpr int kChainMatch = 16, kChainRows = 4;
     uint64_t node_batches_ = 0, node_batch_convs_ = 0;   // (master) the frames of several conversations, and those in them
     kernels::SamplerParams node_sp_{};                   // (worker) a conversation's sampling off a frame of several
@@ -4614,6 +4813,20 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                 if (f.bytes != sizeof ph || !link->recv_body(&ph, sizeof ph, lerr) || ph.session < 0 || ph.session >= (int) sessions.size() ||
                     !static_cast<Session*>(sessions[(size_t) ph.session].get())->node_prompt(*link, ph, perr)) {
                     basalt::log::error("basalt node", "worker: a prompt read broke the link (%s), closing", perr.empty() ? lerr.c_str() : perr.c_str());
+                    break;
+                }
+                continue;
+            }
+            if (f.type == kNodeDraw) {   // a draw or a read on the head's rows
+                NodeDraw dh{};
+                std::string serr;
+                if (f.bytes < sizeof dh || !link->recv_body(&dh, sizeof dh, lerr) || dh.session < 0 || dh.session >= (int) sessions.size() ||
+                    !static_cast<Session*>(sessions[(size_t) dh.session].get())->node_draw(*link, dh, f.bytes, serr)) {
+                    basalt::log::error("basalt node", "worker: a request about the head's rows broke the link (%s), closing", serr.empty() ? lerr.c_str() : serr.c_str());
+                    break;
+                }
+                if (!serr.empty() && !link->send(kNodeError, serr.data(), serr.size(), lerr)) {
+                    basalt::log::warn("basalt node", "worker: %s", lerr.c_str());
                     break;
                 }
                 continue;
