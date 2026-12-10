@@ -383,6 +383,25 @@ public:
         return total;
     }
 
+    size_t turn_bytes_of(int lo, int hi) const override {
+        const size_t ring_b = (size_t) kWindowSlots * win_row_bytes(fmt_);
+        size_t total = 0;
+        for (int il = std::max(lo, 0); il < hi && il < g_.n_layers; ++il) {
+            total += ring_b;
+            const int ratio = g_.compress_ratio[(size_t) il];
+            if (ratio && kv_source(il) == il) total += 2 * (size_t) ratio * kLatent * 4;
+        }
+        return total;
+    }
+    size_t cache_bytes_of(int lo, int hi, int64_t positions) const override {
+        size_t total = 0;
+        for (int il = std::max(lo, 0); il < hi && il < g_.n_layers; ++il) {
+            const int ratio = g_.compress_ratio[(size_t) il];
+            if (ratio && kv_source(il) == il) total += ((size_t) positions / (size_t) ratio + 1) * (lat_b_ + idx_b_);
+        }
+        return total;
+    }
+
     void turn_regions(std::vector<core::DeviceRegion>& out) const override {
         const size_t ring_b = (size_t) kWindowSlots * win_row_bytes(fmt_);
         for (size_t il = 0; il < ring_.size(); ++il) {

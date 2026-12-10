@@ -94,6 +94,9 @@ public:
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.
     virtual size_t turn_bytes() const { return 0; }
+    /// turn_bytes and cache_bytes of layers [lo, hi) whichever card runs them: a two-node master counts the worker's half.
+    virtual size_t turn_bytes_of(int lo, int hi) const { (void) lo; (void) hi; return 0; }
+    virtual size_t cache_bytes_of(int lo, int hi, int64_t positions) const { (void) lo; (void) hi; (void) positions; return 0; }
     virtual void turn_regions(std::vector<core::DeviceRegion>& out) const { (void) out; }
     /// The regions hold a checkpoint's bytes again: the ring starts empty.
     virtual void turn_restored() {}

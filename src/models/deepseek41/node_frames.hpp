@@ -25,7 +25,9 @@ enum : uint16_t {
     kNodePromptEnd,
     kNodePromptDone,
     kNodeBatch,        // a window of several conversations: NodeBatch, each one's NodeWin, each one's parts, the hand-off
-    kNodeBatchReply    // NodeWinReply (head: every pick), each conversation's picks, then each one's target rows
+    kNodeBatchReply,   // NodeWinReply (head: every pick), each conversation's picks, then each one's target rows
+    kNodeState,        // a conversation's state, the worker's half: NodeState and, on a restore, the bytes
+    kNodeStateReply    // NodeStateReply and, on a save, the bytes
 };
 
 constexpr int kNodeTaps = 8;
@@ -50,6 +52,24 @@ struct NodeWin {
 /// `rows` rows in the batch window's row order.
 struct NodeBatch {
     int32_t n, rows;
+};
+/// A conversation's state lives on both nodes; the server keeps it whole on the master. A checkpoint's running state (the
+/// windows' rings, the compressors' carried rows) and a parked conversation's caches each cross the link: up on a save,
+/// back on a restore. `pos`: the position of a running state, the positions of the caches.
+struct NodeState {
+    int32_t session, op;   // op: kNodeTurnSave, kNodeTurnRestore, kNodeCellsSave, kNodeCellsRestore
+    int64_t pos;
+};
+enum : int32_t { kNodeTurnSave = 1, kNodeTurnRestore, kNodeCellsSave, kNodeCellsRestore };
+struct NodeStateReply {
+    int32_t n, pad;    // the caches that follow (a cells save); a cells restore's payload starts with one too
+    uint64_t bytes;    // the running state's bytes that follow (a turn save)
+};
+/// One cache of a parked conversation: its entry's fields, then its latents (`k_bytes`) and its index keys (`v_bytes`).
+struct NodeCell {
+    int32_t format, pad;
+    int64_t cells, page_size;
+    uint64_t k_bytes, v_bytes;
 };
 struct NodeWinReply {
     int32_t head, skipped;   // skipped: a chained window whose first token the pick before it refused; no rows follow

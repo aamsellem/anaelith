@@ -235,6 +235,15 @@ to 7.0 instead of 7.3 to 7.4, same tokens after; one One (its experts off the SS
 chunk's cost on a node is mostly the distinct experts its rows name at each layer, which is why the gain is less than the rows
 saved.
 
+A conversation's state is kept whole on the master (`NodeState`, `kNodeTurnSave` / `kNodeTurnRestore` / `kNodeCellsSave` /
+`kNodeCellsRestore`). The server's checkpoints and parked conversations work as on one machine: the master's session answers
+for both halves. A checkpoint's running state (the windows' rings, the compressors' carried rows) has the worker's half in its
+host bytes, read off the link on a save and sent back on a restore; a parked conversation's caches end with the worker's
+(layer 20's), fetched the same way. The worker keeps nothing between requests but what it runs. Through the two apps, with one
+conversation slot: a 61,100-token conversation is read in 26 s, another conversation takes the slot, and the first one's next
+turn starts in 0.3 s (61,112 of its 61,133 tokens taken from the parked state), its answer drawn from the middle of the
+document.
+
 A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
 the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
 streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with

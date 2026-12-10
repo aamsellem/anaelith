@@ -797,16 +797,20 @@ public:
         return {};
     }
 
+    // A two-node master's state holds both halves: the worker's crosses the link on a save and goes back on a restore, so
+    // the server keeps a checkpoint or a parked conversation whole. The worker itself keeps none.
+    size_t node_worker_turn_bytes() const { return op_[0] ? op_[0]->turn_bytes_of(xcut_, g_.n_layers) : 0; }
     size_t running_bytes() const override {
-        if (node_) return 0;   // a two-node run keeps no checkpoints yet: one would hold this node's half only
+        if (node_ == 2) return 0;
         size_t n = 0;
         for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
+        if (node_ == 1) n += node_worker_turn_bytes();
         return n;
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override {
-        if (node_) return {model::Status::NotImplemented, "a two-node run keeps no checkpoints yet"};
+        if (node_ == 2) return {model::Status::NotImplemented, "a two-node worker keeps no checkpoints: its half is the master's to keep"};
         if (!ops_) return {model::Status::NotImplemented, "no state yet"};
         if (save) {
             if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -814,6 +818,12 @@ public:
         }
         op_[(size_t) 0]->turn_regions(s.regions);
         s.stream = stream_on(0);
+        if (node_ == 1) {   // the worker's half rides the checkpoint's host bytes: read off the link on a save
+            s.head.resize(node_worker_turn_bytes());
+            std::string err;
+            if (save && !node_turn_save(pos, s.head, err)) return {model::Status::Error, err};
+            return {};
+        }
         if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
             op_[(size_t) head_]->turn_regions(s.peer_regions);
             s.peer_stream = stream_on(head_);
@@ -822,9 +832,13 @@ public:
         return {};
     }
 
-    model::Result running_restored(int64_t pos, const uint8_t*) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
         if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+        if (node_ == 1) {   // the worker's half goes back to it
+            std::string err;
+            if (!node_turn_restore(pos, head, node_worker_turn_bytes(), err)) return {model::Status::Error, err};
+        }
         for (int c = clo_; c < chi_; ++c) op_[(size_t) c]->turn_restored();
         whole_from_ = 0;
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -978,15 +992,20 @@ public:
         size_t n = 0;
         for (int c = clo_; c < chi_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->cache_bytes(positions);
+        if (node_ == 1 && op_[0]) n += op_[0]->cache_bytes_of(xcut_, g_.n_layers, positions);
         return n;
     }
 
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
-        if (node_) return {model::Status::NotImplemented, "a two-node run keeps no cells yet"};
+        if (node_ == 2) return {model::Status::NotImplemented, "a two-node worker keeps no cells: its caches are the master's to keep"};
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
         std::vector<core::ConversationKv> part;
         if (!op_[(size_t) 0]->save_cache(stream_on(0), positions, kv, e)) return {model::Status::Error, e};
+        if (node_ == 1) {   // the worker's caches follow this node's, in the layers' order
+            if (!node_cells_save(positions, kv, e)) return {model::Status::Error, e};
+            return {};
+        }
         if (split_) {   // each card saves its own caches, in the global layer order the two lists keep together
             if (!op_[(size_t) head_]->save_cache(stream_on(head_), positions, part, e)) return {model::Status::Error, e};
             kv.insert(kv.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
@@ -996,12 +1015,17 @@ public:
 
     // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
-        if (node_) return {model::Status::NotImplemented, "a two-node run keeps no cells yet"};
+        if (node_ == 2) return {model::Status::NotImplemented, "a two-node worker keeps no cells: its caches are the master's to keep"};
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
         if (!ensure_positions(positions, e)) return {model::Status::Error, e};
         if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
-        if (split_) {
+        if (node_ == 1) {
+            size_t n0 = 0;   // this node's caches come first
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (m_.card_of(il) == 0 && ctxp::owns_cache(il, g_.compress_ratio[(size_t) il])) ++n0;
+            if (!node_cells_restore(positions, kv, std::min(n0, kv.size()), e)) return {model::Status::Error, e};
+        } else if (split_) {
             size_t n0 = 0;
             for (int il = 0; il < g_.n_layers; ++il)
                 if (m_.card_of(il) == 0 && ctxp::owns_cache(il, g_.compress_ratio[(size_t) il])) ++n0;
@@ -1500,6 +1524,213 @@ protected:
         }
         return decode_batch_stage1(&self, &q, 1);
     }
+    // ---- a conversation's state on two nodes (node_frames.hpp, NodeState)
+    // (master) One state request and its answer's header; the answer's payload stays on the link for the caller.
+    bool node_state_ask(int32_t op, int64_t pos, const std::vector<platform::LinkPart>& payload, NodeStateReply& rep, platform::NodeLink*& link,
+                        std::string& err) {
+        if (chain_.pending) node_chain_drop();   // (a window run ahead would answer first)
+        link = m_.node_link(err);
+        if (!link) return false;
+        const NodeState h{node_id_, op, pos};
+        std::vector<platform::LinkPart> parts;
+        parts.push_back({&h, sizeof h});
+        parts.insert(parts.end(), payload.begin(), payload.end());
+        platform::LinkFrame f;
+        if (!link->send_parts(kNodeState, parts.data(), parts.size(), err) || !link->recv_head(f, err)) {
+            err = "node link: " + err;
+            return false;
+        }
+        if (f.type == kNodeError) {
+            std::string why((size_t) f.bytes, ' ');
+            if (f.bytes != 0 && !link->recv_body(why.data(), why.size(), err)) return false;
+            err = "worker: " + why;
+            return false;
+        }
+        if (f.type != kNodeStateReply || f.bytes < sizeof rep || !link->recv_body(&rep, sizeof rep, err)) {
+            err = "node link: not the worker's answer to a state request";
+            return false;
+        }
+        return true;
+    }
+    bool node_turn_save(int64_t pos, std::vector<uint8_t>& head, std::string& err) {
+        NodeStateReply rep{};
+        platform::NodeLink* link = nullptr;
+        if (!node_state_ask(kNodeTurnSave, pos, {}, rep, link, err)) return false;
+        if (rep.bytes != head.size() || (rep.bytes != 0 && !link->recv_body(head.data(), head.size(), err))) {
+            err = "node link: the worker's running state has another size than this node counts";
+            return false;
+        }
+        return true;
+    }
+    bool node_turn_restore(int64_t pos, const uint8_t* head, size_t bytes, std::string& err) {
+        NodeStateReply rep{};
+        platform::NodeLink* link = nullptr;
+        return node_state_ask(kNodeTurnRestore, pos, {{head, bytes}}, rep, link, err);
+    }
+    bool node_cells_save(int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) {
+        NodeStateReply rep{};
+        platform::NodeLink* link = nullptr;
+        if (!node_state_ask(kNodeCellsSave, positions, {}, rep, link, err)) return false;
+        for (int i = 0; i < rep.n; ++i) {
+            core::ConversationKv k;
+            if (!node_cell_recv(*link, k, err)) return false;
+            kv.push_back(std::move(k));
+        }
+        return true;
+    }
+    bool node_cells_restore(int64_t positions, const std::vector<core::ConversationKv>& kv, size_t from, std::string& err) {
+        const NodeStateReply pre{(int32_t) (kv.size() - from), 0, 0};
+        std::vector<NodeCell> meta;
+        meta.reserve(kv.size() - from);
+        std::vector<platform::LinkPart> parts;
+        parts.push_back({&pre, sizeof pre});
+        for (size_t i = from; i < kv.size(); ++i) node_cell_parts(kv[i], meta, parts);
+        NodeStateReply rep{};
+        platform::NodeLink* link = nullptr;
+        return node_state_ask(kNodeCellsRestore, positions, parts, rep, link, err);
+    }
+    // One cache as the parts of a frame (its fields, its latents, its index keys), and read back off the link.
+    static void node_cell_parts(const core::ConversationKv& k, std::vector<NodeCell>& meta, std::vector<platform::LinkPart>& parts) {
+        meta.push_back(NodeCell{k.format, 0, k.cells, k.page_size, (uint64_t) k.k.size(), (uint64_t) k.v.size()});
+        parts.push_back({&meta.back(), sizeof(NodeCell)});
+        const auto add = [&](const core::ConversationBuffer& b) {
+            b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) {
+                parts.push_back({p, n});
+                return true;
+            });
+        };
+        add(k.k);
+        add(k.v);
+    }
+    static bool node_cell_recv(platform::NodeLink& link, core::ConversationKv& k, std::string& err) {
+        NodeCell c{};
+        if (!link.recv_body(&c, sizeof c, err)) return false;
+        k.format = c.format;
+        k.cells = c.cells;
+        k.page_size = c.page_size;
+        k.k.resize_for_overwrite((size_t) c.k_bytes);
+        k.v.resize_for_overwrite((size_t) c.v_bytes);
+        const auto take = [&](core::ConversationBuffer& b) {
+            return b.visit(0, b.size(), [&](uint8_t* p, size_t n, size_t) { return link.recv_body(p, n, err); });
+        };
+        if (!take(k.k) || !take(k.v)) {
+            if (err.empty()) err = "a cache's bytes did not arrive";
+            return false;
+        }
+        return true;
+    }
+
+public:
+    // (worker) A state request, its header read: this node's half of a save or of a restore. False: the link is out of
+    // step. True with `err`: refused, the frame read whole. On success the answer has been sent.
+    bool node_state(platform::NodeLink& link, const NodeState& h, uint64_t bytes, std::string& err) {
+        const size_t payload = (size_t) bytes - sizeof h;
+        LayerOps* op = op_[(size_t) head_].get();
+        const cudaStream_t st = stream_on(head_);
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        std::string le;
+        const auto reply = [&](const NodeStateReply& rep, const std::vector<platform::LinkPart>& more) {
+            std::vector<platform::LinkPart> parts;
+            parts.push_back({&rep, sizeof rep});
+            parts.insert(parts.end(), more.begin(), more.end());
+            if (link.send_parts(kNodeStateReply, parts.data(), parts.size(), le)) return true;
+            err = "node link: " + le;
+            return false;
+        };
+        const auto drain = [&](size_t n) {   // a refused request's payload leaves the link
+            std::vector<uint8_t> sink(std::min<size_t>(n, 1u << 20));
+            while (n > 0) {
+                const size_t take = std::min(n, sink.size());
+                if (!link.recv_body(sink.data(), take, le)) return false;
+                n -= take;
+            }
+            return true;
+        };
+        if (h.op == kNodeTurnSave || h.op == kNodeTurnRestore) {
+            std::vector<core::DeviceRegion> regions;
+            op->turn_regions(regions);
+            size_t total = 0;
+            for (const core::DeviceRegion& r : regions) total += r.bytes;
+            node_state_buf_.resize(total);
+            if (h.op == kNodeTurnSave) {
+                if (payload != 0) return false;
+                sync_rewind(h.pos);
+                if (cudaStreamSynchronize(st) != cudaSuccess) { err = "deepseek41: the worker's stream failed before a state save"; return true; }
+                size_t at = 0;
+                for (const core::DeviceRegion& r : regions) {
+                    if (basalt::core::device_copy(node_state_buf_.data() + at, r.dev, r.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        err = "deepseek41: reading the worker's running state failed";
+                        return true;
+                    }
+                    at += r.bytes;
+                }
+                return reply(NodeStateReply{0, 0, (uint64_t) total}, {{node_state_buf_.data(), total}});
+            }
+            if (payload != total) {
+                if (!drain(payload)) return false;
+                err = "deepseek41: a running state of another size than this worker's";
+                return true;
+            }
+            if (total != 0 && !link.recv_body(node_state_buf_.data(), total, le)) return false;
+            if (cudaStreamSynchronize(st) != cudaSuccess) { err = "deepseek41: the worker's stream failed before a state restore"; return true; }
+            size_t at = 0;
+            for (const core::DeviceRegion& r : regions) {
+                if (basalt::core::device_copy(r.dev, node_state_buf_.data() + at, r.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "deepseek41: writing the worker's running state failed";
+                    return true;
+                }
+                at += r.bytes;
+            }
+            op->turn_restored();
+            node_state_restored(h.pos);
+            return reply(NodeStateReply{}, {});
+        }
+        if (h.op == kNodeCellsSave) {
+            if (payload != 0) return false;
+            std::vector<core::ConversationKv> kv;
+            std::string e;
+            if (!op->save_cache(st, h.pos, kv, e)) { err = e.empty() ? "deepseek41: the worker's caches could not be read" : e; return true; }
+            std::vector<NodeCell> meta;
+            meta.reserve(kv.size());
+            std::vector<platform::LinkPart> parts;
+            for (const core::ConversationKv& k : kv) node_cell_parts(k, meta, parts);
+            return reply(NodeStateReply{(int32_t) kv.size(), 0, 0}, parts);
+        }
+        if (h.op == kNodeCellsRestore) {
+            NodeStateReply pre{};
+            if (payload < sizeof pre || !link.recv_body(&pre, sizeof pre, le) || pre.n < 0 || pre.n > g_.n_layers) return false;
+            std::vector<core::ConversationKv> kv((size_t) pre.n);
+            for (core::ConversationKv& k : kv)
+                if (!node_cell_recv(link, k, le)) return false;
+            std::string e;
+            if (!ensure_positions(h.pos, e) || !op->restore_cache(st, kv, e)) {
+                err = e.empty() ? "deepseek41: the worker's caches could not be written" : e;
+                return true;
+            }
+            kv_valid_ = h.pos;
+            node_state_restored(h.pos);
+            return reply(NodeStateReply{}, {});
+        }
+        if (!drain(payload)) return false;
+        err = "deepseek41: a state request this worker does not know";
+        return true;
+    }
+    // (worker) After a restore: the session stands at `pos` of a sequence whose tokens only the master holds.
+    void node_state_restored(int64_t pos) {
+        whole_from_ = 0;
+        hist_.resize((size_t) pos, 0);
+        if (kv_valid_ < pos) kv_valid_ = pos;
+        feat_n_ = 0;
+        staged_ = false;
+        in_prompt_ = false;
+        last_drawn_.drawn = false;
+        has_sampling_ = false;
+        node_last_pick_ = -1;
+        node_last_end_ = -1;
+        node_last_full_ = false;
+    }
+
+private:
     // One conversation's window answered, as decode_batch_stage1 does it on a master: the picks where the request wants them.
     model::Result node_finish(const model::DecodeRequest& q) {
         std::string err;
@@ -4187,6 +4418,7 @@ private:
     std::vector<float> pipe_feat_, pipe_merge_;
     uint64_t node_pipe_n_ = 0, node_pipe_skip_ = 0;
     uint64_t node_drawn_rows_ = 0;   // (master) the drawn drafts sent with their proposals
+    std::vector<uint8_t> node_state_buf_;   // (worker) its running state between the card and the link
     // Chained windows (BASALT_NODE_CHAIN=1; one conversation). When a window of drafts repeats earlier text (its end stands
     // kChainMatch tokens or more earlier in the conversation), the tokens that followed that text are the likely next window:
     // the master runs its stage of that window and sends it, chained, behind the first, while the worker runs the first.
@@ -4365,6 +4597,20 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                 if (f.bytes != sizeof ph || !link->recv_body(&ph, sizeof ph, lerr) || ph.session < 0 || ph.session >= (int) sessions.size() ||
                     !static_cast<Session*>(sessions[(size_t) ph.session].get())->node_prompt(*link, ph, perr)) {
                     basalt::log::error("basalt node", "worker: a prompt read broke the link (%s), closing", perr.empty() ? lerr.c_str() : perr.c_str());
+                    break;
+                }
+                continue;
+            }
+            if (f.type == kNodeState) {   // a conversation's state, this node's half
+                NodeState sh{};
+                std::string serr;
+                if (f.bytes < sizeof sh || !link->recv_body(&sh, sizeof sh, lerr) || sh.session < 0 || sh.session >= (int) sessions.size() ||
+                    !static_cast<Session*>(sessions[(size_t) sh.session].get())->node_state(*link, sh, f.bytes, serr)) {
+                    basalt::log::error("basalt node", "worker: a state request broke the link (%s), closing", serr.empty() ? lerr.c_str() : serr.c_str());
+                    break;
+                }
+                if (!serr.empty() && !link->send(kNodeError, serr.data(), serr.size(), lerr)) {
+                    basalt::log::warn("basalt node", "worker: %s", lerr.c_str());
                     break;
                 }
                 continue;
