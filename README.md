@@ -1,207 +1,221 @@
 # anaelith
 
-anaelith is a fork of [Basalt](https://github.com/jesdga95/basalt), a local inference engine for mixture-of-experts
-models on NVIDIA Blackwell GPUs. The fork is worked on and measured on one machine, an Olares One: a mini PC with an
-RTX 5090 Laptop GPU (24 GB), a Core Ultra 9 275HX (8 performance cores and 16 efficient cores, no SMT) and 96 GB of
-DDR5. Its changes are for machines of that kind: one 24 GB card, a hybrid Intel processor, and a processor and a GPU
-that share a cooler and a power budget.
+anaelith is a local inference engine for large mixture-of-experts models on NVIDIA Blackwell GPUs. It is a fork of
+[Basalt](https://github.com/jesdga95/basalt), worked on and measured on the Olares One: a mini PC with an RTX 5090 Laptop
+GPU (24 GB), a Core Ultra 9 275HX and 96 GB of DDR5.
 
-Everything else is Basalt as upstream wrote it: the models, the `.basalt` packs, the server with its OpenAI and
-Anthropic APIs, the flags, and the documentation under [docs](docs). The binaries keep the name `basalt`. The fork
-publishes no release archives and no packs; upstream's are at
-[its releases](https://github.com/jesdga95/basalt/releases) and on
-[Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt).
+The fork follows upstream closely and adds what a machine of that size needs: more context on a 24 GB card, faster drafts,
+and one model split over two machines joined by a Thunderbolt cable.
 
-## Branches
+| On the Olares One | Speed |
+|---|---|
+| Qwen4-35B-A3B, code | 453 tokens/s |
+| Qwen4-35B-A3B, 200,000 tokens into a conversation | 185 tokens/s |
+| Qwen3.8-27B, 242,000 tokens into a conversation | 77 tokens/s (8 before `--kv-select`) |
+| DeepSeek-V4.1-Flash on **two** Ones, chat | 51 to 69 tokens/s depending on the pack (11 on one One) |
+| DeepSeek-V4.1-Flash on two Ones, a conversation of one million tokens | set aside and resumed in 1.4 s |
 
-- `one`: the fork. It starts from upstream 0.4.0.
-- `main`: upstream's `main` as it was when the fork was made, unchanged.
-- `tier-across-sizes`: a measured change that did not win and is not in `one` (see [below](#tried-and-not-kept)).
+Every figure on this page was measured on that hardware. The method is at the [end](#how-things-are-measured).
 
-## What differs from upstream
+## Contents
 
-All figures on this page were measured on the One with Qwen3.8-Flash-Next, pack `Qwen3.8-FN-UD-IQ3_XXS`, the GPU's
-power limit at 175 W. During decode the GPU sits at its thermal limit (86 C, fans at their maximum) and draws 130 to
-150 W.
+- [What the fork adds](#what-the-fork-adds)
+- [Two machines, one model](#two-machines-one-model)
+- [Build and run](#build-and-run)
+- [On an Olares One](#on-an-olares-one)
+- [How things are measured](#how-things-are-measured)
+- [Tried and not kept](#tried-and-not-kept)
+- [Branches and releases](#branches-and-releases)
 
-### Hybrid Intel processors are recognized on Linux
+## What the fork adds
 
-Upstream reads a core's class from `/sys/devices/system/cpu/cpuN/cpu_capacity`. x86 kernels do not publish that file
-(it comes from the arch_topology driver, which x86 does not build), so a hybrid Intel processor counted as one class
-and the pool started with every core but one: 23 workers on a 275HX. The fork falls back to the CPU lists of the
-kernel's two hybrid PMUs, `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus` (Linux 5.13 and later), and
-the documented rule then gives the performance cores minus one plus half the efficient cores: 15 here, with no
-`--pool-workers`.
+Everything else is Basalt as upstream wrote it: the models, the `.basalt` packs, the server with its OpenAI and Anthropic
+APIs, the flags, and the documentation under [docs](docs). The binaries keep the name `basalt`.
 
-Measured with upstream 0.3.3 (800 tokens a prompt): 23 workers 149.3 tok/s greedy and 136.0 sampled, 15 workers
-164.3 and 167.8. `tests/platform/cpu_test.cpp` checks the topology against the kernel's lists where they exist.
+### One model on two machines
 
-### A tool call that quotes tool-call markup is read as it is written
+A model whose weights do not fit one machine runs on two, each holding half of the layers and their experts in its own VRAM
+and RAM. DeepSeek-V4.1-Flash (a 299 GB pack) goes from 11 tokens/s on one One to 51 to 54 on two. See
+[below](#two-machines-one-model) and [docs/architecture/two-node.md](docs/architecture/two-node.md).
 
-A model that edits a chat template or a parser writes a line of tool-call markup as an argument, for instance
-`<parameter=limit>25</parameter>` as the new text of an edit. It then often takes the quoted closing tag for its
-value's own and writes the next parameter or the function's end straight after it. Upstream's parser ended the value
-before that tag (`<parameter=limit>25`), and its grammar refused the function's end at its last character, where the
-model could only add a stray one (`</function≥`).
+### Long conversations on a 24 GB card
 
-- The parser (`serve/frontend.py`, `param_close`) follows the parameters a value quotes. The tag that closes a
-  quoted one belongs to the value; where the call's structure follows it directly and the tag does not start a line,
-  the value ends with it. After a quoted parameter, a parameter the function does not declare or already has, and a
-  function end that the call's end does not follow, stay in the value. Nothing is added to the model's text or
-  changed in it: the rule only decides which closing tag ends the value.
-- The grammar (`src/program/grammar/schema.cpp`) lets a text value hold its closing tag and close at the tag with or
-  without the line break before it. It follows the quoted parameters and lets the text go on after their tag,
-  except with a function end that the call's end or a new call follows.
+- **`--kv-select N`** (Qwen3.6 and Qwen3.8 dense models). The card keeps the recent tokens of each attention layer, the rest
+  of the cache stays in RAM, and each window reads only the N blocks its queries score highest. Qwen3.8-27B at 242,000
+  tokens: 8.2 tokens/s reading the whole cache, 77 with `--kv-select 32`, the prompt read at the same speed. A known limit:
+  on free text continuation, a small budget can make the model copy a passage it read earlier, so the Olares app pairs the
+  selection with a large resident window. Notes: [docs/precision/qwen38-27b.md](docs/precision/qwen38-27b.md).
+- **Qwen4 keeps its speed deep into a conversation.** Once the conversation's cache pushes experts out of VRAM, the engine
+  switches to its device-planned path. After 64,000 tokens: 181 to 221 tokens/s. After 200,000: 163 to 190.
+- **A checkpoint inside a long message** (`--prompt-cache-every`). The server used to keep a prompt's state only at message
+  boundaries, so a document pasted in one message was read again for every new question. A second question on the same
+  61,000-token document now starts after 4.2 s where it took 27 s.
 
-Measured with 40 two-turn sequences that ask for an edit of a template line and a test run, checked on whether the
-edit gives the right file and both calls are made:
+### Faster drafts
 
-| | sequences right, of 40 |
-|---|---:|
-| upstream parser, no grammar | 15 |
-| fork's parser, no grammar | 27 |
-| fork's parser and grammar | 30 |
+The DFlash 2 drafter of Qwen4 was profiled and its draft pass cut from 2.35 ms to 1.2 ms (FP8 matrices rounded once at
+load, a lighter head). Greedy code went from 460 to 518 tokens/s with the same text. Upstream has since moved the same way,
+and the fork tracks it.
 
-What is left is the model's own: it makes one call of the two (9 to 12 sequences), or writes the tags as HTML
-entities. The grammar's last rule, the new call after a function end, was added after these runs. Tests:
-`serve/tests/test_quoted_parameter_values.py`, `tests/program/grammar_schema_test.cpp`.
+### A control vector a request can switch
 
-### The CPU tier's warm-up runs on packs whose layers differ in format
+`--control-vector-scaled FILE:SCALE` adds a control vector (llama.cpp's GGUF format) to the residual stream. A request turns
+it off with `"uncensored": false` or `"control_vector": false`, also accepted inside `chat_template_kwargs`, so one running
+model serves both behaviours.
 
-Between two doorbells the idle pool scores the next layer's router and reads the likeliest CPU-held expert into its
-caches. Upstream turns this off unless every layer's blobs have the same size, which leaves out every Unsloth Dynamic
-pack (UD-IQ3_XXS mixes IQ2_S, IQ3_XXS and IQ4_XS gate and up rows with IQ4_NL and Q2_0 down rows). The fork keeps a
-size and a down-row offset per layer. `--exp warm_n=N` sets how many predicted experts are read, likeliest first
-(default 1, at most 4, 0 turns the warm-up off), and `--decode-timing` prints how the predictions turned out.
+### Fixes for this kind of machine
 
-Measured: the prediction is right for 43 to 51% of its picks on `conv`, 32 to 40% on `prose` and 15% on `struct`.
-End to end that is +2% on `conv` at best, inside the run-to-run noise. It repairs a feature that was off by accident;
-it is not a speed-up on this machine.
+- **Hybrid Intel processors on Linux.** x86 kernels do not publish `cpu_capacity`, so upstream counted a 275HX as one class
+  of cores and started 23 workers. The fork reads the kernel's two hybrid PMUs and gets 15. Measured on upstream 0.3.3:
+  149 to 164 tokens/s greedy.
+- **Tool calls that quote tool-call markup.** A model that edits a chat template writes tags as argument text. The parser
+  and the grammar now follow the quoted tags. On 40 two-turn edit sequences: 15 right with upstream's parser, 30 with the
+  fork's parser and grammar.
+- **Waiting threads that sleep lightly** (`--exp umwait=2`, `--exp host_tpause=1`). The processor draws 11 W less during
+  decode, and the GPU, which shares its cooler, takes part of it back.
 
-### Waiting threads can sleep lightly (`--exp umwait`, `--exp host_tpause`)
+The measurements behind these three are in [docs/one-notes.md](docs/one-notes.md).
 
-The pool's workers wait for the GPU about two thirds of the time during decode, pausing at full clock. With
-`--exp umwait=2` a parked worker arms UMONITOR on the word the host writes to publish a batch and waits in C0.2 with
-UMWAIT (`umwait=1`: C0.1). With `--exp host_tpause=1` the host thread pauses in C0.2 for about a microsecond between
-two polls of the GPU's ring (TPAUSE). Both need WAITPKG and do nothing without it. Off by default.
+## Two machines, one model
 
-| | CPU package | GPU | SM clock | struct tok/s |
-|---|---:|---:|---:|---:|
-| pause (upstream) | 61.6 W | 137.3 W | 1930 MHz | 285.5 |
-| workers in C0.2 | 52.3 W | 142.4 W | 1981 MHz | 289.0 |
-| workers in C0.2, host TPAUSE | 50.6 W | 142.8 W | 1988 MHz | 289.0 |
+Two Olares Ones joined by a Thunderbolt 5 cable hold 48 GB of VRAM and 192 GB of RAM.
 
-The processor draws 11 W less and the GPU takes about half of it back at the same temperature. `struct` gains nothing
-on a cold first repetition and 2 to 2.7% on the next two.
+```
+        first One (master)                           second One (worker)
+  API, embeddings, drafter, layers 0-19  <-------->  layers 20-39, head, sampling
+        24 GB VRAM, 96 GB RAM            Thunderbolt       24 GB VRAM, 96 GB RAM
+```
+
+The master runs the server and the first half of the layers. The worker runs the second half and picks the tokens. Each
+machine loads only the experts of its own layers, so nothing is read from the SSD while the model runs.
+
+DeepSeek-V4.1-Flash, pack `STQ-FullLoopCoda` (299 GB) on both machines, exact routing:
+
+| | One One | Two Ones |
+|---|---:|---:|
+| Chat | 10.9 tokens/s | 51 to 54 |
+| Structured output | 12.3 | 82 to 84 |
+| Prose | 10.5 | 45 to 47 |
+| Returning a file with one small change | | 128 to 132 |
+| Reading an 8,000-token prompt | 25.6 s | 6 to 7 s |
+
+With the lighter `STQ-1.75bpw-Q8Trunk` pack on the worker only (the first 24 layers of the two packs are the same): chat
+63 to 69, structured output 110 to 112, prose 55 to 57, the file edit 184 to 191.
+
+A long conversation stays usable:
+
+| | |
+|---|---|
+| Reading 253,000 tokens | 110 s |
+| Reading 1,014,260 tokens | 602 s |
+| Decoding at that depth | 40 to 49 tokens/s |
+| The same conversation after another one took the slot | resumes in 1.4 s |
+
+What makes it work:
+
+- **Both cards busy at once.** While the worker finishes a window, the master already runs the next one when the text
+  repeats something the conversation holds (`--node-chain`, on by default). That takes the file edit from 85 to 130
+  tokens/s.
+- **A prompt read in chunks that cross the link once.** The rows far from the prompt's end cross collapsed, since the
+  worker's layers only read them through one compressed cache.
+- **State kept whole on the master.** A checkpoint or a conversation set aside carries the worker's half, fetched over
+  the link, so the server's prompt cache works as on one machine.
+
+Start the worker, then the master:
+
+```sh
+# second machine
+bin/basalt --serve --model PACK --max-context 1048576 --max-running 1 \
+    --node-role worker --node-listen 0.0.0.0:8092
+
+# first machine
+bin/basalt serve PACK --port 8080 --max-context 1048576 --max-running 1 \
+    --node-role master --node-peer 10.0.0.2:8092
+```
+
+Both must name the same context and the same number of conversations. When the two machines run two packs that differ
+only in the worker's layers, set `BASALT_NODE_PACK_ID` to the same value on both.
 
 ## Build and run
 
-The requirements and the build are upstream's ([building](docs/building.md), [platforms](docs/platforms.md)): Linux
-x86-64 with AVX2 or Windows x64, a Blackwell GPU with CUDA 13, CMake 3.24+, GCC 13+, Python 3.10+.
+The requirements are upstream's ([building](docs/building.md), [platforms](docs/platforms.md)): Linux x86-64 with AVX2 or
+Windows x64, a Blackwell GPU with CUDA 13, CMake 3.24+, GCC 13+, Python 3.10+.
 
 ```sh
-git clone -b one https://github.com/aamsellem/anaelith && cd anaelith
+git clone https://github.com/aamsellem/anaelith && cd anaelith
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
                                         # one model only: -DBASALT_MODELS=qwen4exp, deepseek41 or qwen35
 pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ3_XXS.basalt --local-dir models
 ```
+
+The fork publishes no release archives. Upstream's packs are on [Hugging Face](https://huggingface.co/jesdga); the model
+guides under [docs/models](docs/models/index.md) say which pack each model takes.
 
 On a 24 GB card with 96 GB of RAM:
 
 ```sh
+hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ3_XXS.basalt --local-dir models
 bin/basalt serve models/Qwen3.8-FN-UD-IQ3_XXS.basalt --port 8080 --max-context 65536 --kv int8 \
     --resident-budget-gib 48 --ram-reserve-mib 12288
 ```
 
-The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). The models and their
-guides: [models](docs/models/index.md).
+The server listens on 127.0.0.1 and speaks the OpenAI and Anthropic APIs. Every setting is in
+[docs/configuration](docs/configuration/index.md).
 
-## How things were measured
+## On an Olares One
 
-`bin/basalt-bench --model PACK -t conv,struct,prose -r N -o json --logs DIR -- FLAGS --decode-timing`, with
-`--resident-budget-gib 48 --ram-reserve-mib 12288 --pool-workers 15`. `conv` and `prose` are sampled and differ from
-run to run. `struct` is greedy and gives the same 7,230 tokens every time, so it is the fixture a small difference
-can be read on.
+The engine is packaged as Olares apps in a separate market source,
+[olares-one-market](https://github.com/aamsellem/olares-one-market). Add
+`https://orales-one-market.aamsellem.workers.dev` under Market, Settings, Add source. Each app downloads its pack, starts
+the engine with settings measured on the One, and registers the model with Olares Router so that the other apps can call
+it. The image is `aamsellem/basalt:<version>-cuda13` on Docker Hub.
 
-The GPU loses 15% of its clock between a cold and a hot repetition. Two settings are therefore compared in one
-session in a balanced order (A B B A), each arm starts once the GPU is back near 55 C or after a fixed wait, and a
-setting is judged on both of its arms. The processor's package power comes from RAPL and the GPU's power and clock
-from NVML, read every second while the GPU is busy.
+## How things are measured
 
-Upstream 0.4.0 on this machine, two sessions:
+`bin/basalt-bench --model PACK -t conv,struct,prose -r N -o json --logs DIR -- FLAGS --decode-timing` for the engine alone,
+and requests against the running server for everything that involves a prompt, a conversation or two machines. `conv` and
+`prose` are sampled and differ from run to run. `struct` is greedy and gives the same tokens every time, so a small
+difference can be read on it.
 
-| | tok/s |
-|---|---:|
-| `conv` | 178.4, 179.3 |
-| `struct` | 301.4, 301.6 |
-| `prose` | 151.6, 153.6 |
-| prompt read, 16K tokens | 2,780, 2,743 |
-| prompt read, 32K tokens | 2,774, 2,748 |
+The GPU of a One sits at its thermal limit under load. Between a card that has cooled for a minute and a warm one, the
+same request loses 15 to 25 % of its speed. Two settings are therefore compared in one session in a balanced order
+(A B B A), on cards in the same state. The two-machine figures above were taken on cool cards; warm, the file edit gives
+135 to 150 tokens/s.
 
-## What sets the speed on this machine
-
-- **The window.** A verify window of T token rows takes about 9.3 + 1.9 T ms: 16 ms at T 3.6 on `conv`, 24 ms at
-  T 7.7 on `struct`, for 2.8 and 7.4 tokens. The first term is the pass over the dense weights, shared by the rows;
-  each row then reads its own experts.
-- **The GPU's clock.** At its thermal limit the GPU runs its SM clock between 1.7 and 2.6 GHz, 2.0 GHz on average,
-  of 3.09. Speed follows the clock, which is why a watt less in the processor shows. Heat builds up: three
-  repetitions of `struct` back to back give 306, 292 and 270 tok/s.
-- **The experts on the GPU.** The stage profile (`--profile`) puts the GPU's own experts at 5.5 of 16.8 ms a window
-  on `conv` and 12.7 of 27.1 ms on `struct`, the largest stage in both. On one layer's weights with the clock
-  locked, the chain that computes 36 experts (71 MB) takes 157 us at 1.48 GHz, 121 at 1.96, 100 at 2.29 and 97 at
-  2.56: its time follows the clock up to 2.3 GHz, and at the 2.0 GHz the heat allows it reads 586 GB/s. A kernel
-  that only reads the same 71 MB gets 840 GB/s at 2.0 GHz and 850 at 2.8, so at that clock the card's memory is not
-  what holds the experts back. Nsight Compute has the gate/up kernel issue 1.7 instructions a cycle on an SM that
-  can issue 4, with no warp ready to issue 55% of the time.
-- **Not the CPU tier.** Three changes cut the CPU's expert work and left the speed where it was: the tier ranked
-  across layers (18% fewer experts on the CPU in `conv`), every expert of layer 0 resident (that layer's wait on the
-  CPU gone), and huge pages under the experts in RAM. Fewer workers do cost speed, so the tier is sized about right.
-- **The drafts.** On sampled text 78% of the MTP's drafts are kept. Drawing the drafts and keeping them with the
-  min(1, p/q) rule would keep 79 to 79.5%: the head is confident where the model is not. Upstream's
-  `--relaxed-drafting`, which changes what is sampled, keeps more: `conv` 167.0 to 173.2 tok/s and `prose` 158.2 to
-  167.0 at 0.5, 183.7 and 167.5 at 0.3 (six runs each).
+Speeds on prompts and conversations go through the server and count what the client sees.
 
 ## Tried and not kept
 
-- **The VRAM tier ranked across layers** on a pack whose layers differ in blob size (upstream does it where they do
-  not). Branch `tier-across-sizes`, `--exp tier_across=1`. Experts on the CPU per layer and window: `conv` 3.30 to
-  2.70, `prose` 2.05 to 1.65, `struct` 4.64 to 4.21; package power 52.4 to 50.2 W; speed unchanged (`conv` 168.0 to
-  167.4 tok/s, `struct` 297.2 to 298.3).
-- **Every expert of layer 0 resident.** In `conv` and `prose` the first three layers route the most varied experts
-  and the device waits longest for the CPU there (0.43 ms a window for layer 0). With layer 0 whole in VRAM that
-  wait is zero and the speed the same: 166.2 to 166.7 tok/s on `conv`, 158.1 to 158.4 on `prose`, six runs each.
-- **Huge pages under the experts in RAM.** The arena is aligned for them but not requested, so with transparent
-  huge pages in `madvise` mode it sits on 4 KiB pages. Requested, all 33 GiB are on 2 MiB pages; the CPU's time per
-  expert stays within 1% and the start is a second faster.
-- **Other builds of the gate/up kernel**, each bitwise equal and timed at 2.0 GHz on one layer of each format for
-  windows of 1, 3 and 8 rows (upstream's build on an IQ2_S layer: 29.8, 59.1 and 122.2 us). Branch
-  `gu-kernel-builds`. Three or four blocks an SM instead of two: 0 to 8% slower, and with the row's passes kept as
-  a loop so that the registers fit, 2% faster to 7% slower. The grid read from the device table instead of shared
-  memory: 5 to 12% slower. A group's activation rows staged in shared memory: 1% faster to 20% slower. The next
-  rows prefetched: 2.5 to 4% slower. Every SM given to the kernel instead of seven in eight takes 4% off windows of
-  3 and 8 rows in this bench, where a decode's side streams do not run; it was not tried in a decode.
-- **A locked GPU clock** (`nvidia-smi -lgc`). On `struct`, six runs each: 291.6 tok/s at 2150 MHz and 283.0 at
-  2000 MHz against 289.7 with the driver's own control. Under sustained heat the clock falls below the lock either
-  way.
-- **The pool on the efficient cores only.** Same speed, 3.7 W more package power.
-- **Fewer pool workers.** 5, 7 and 11 lose to 15, although the GPU clocks 5 to 9% higher with 5.
-- **Exact speculative sampling for the MTP drafter**, estimated from `--exp spec_log=1`: 78.1% of drafts kept
-  today, 78.9 to 79.5% with drawn drafts.
-- **Predicting the experts a layer routes next**, to bring them to the GPU in time. A table of which experts follow
-  which, learned as the text goes, finds the experts that were not routed lately no better than their frequency
-  does; a token's experts one layer up find 19% of them among three candidates.
-- **Two requests at once** (`--parallel 2`): 187 to 199 tok/s in all against 175 to 186 one after the other, each of
-  the two at about 100.
+Each of these was built and measured before it was dropped.
+
+- **A lighter trunk for DeepSeek.** The layers' 8-bit matrices requantized to 4 bits: half the bytes, the same speed. A
+  window's fixed cost is compute, and the bytes do not set it.
+- **Windows of 16 rows** in place of 8 on two machines: the same text, no gain.
+- **A window sent in two parts**, so that the worker starts on the first row while the master runs the others: a quarter
+  of the windows get shorter, and each part pays the window's fixed cost again.
+- **Guessing the experts a layer will route**, to bring them to the card early. The best of three predictors finds 43 % of
+  them.
+- **A locked GPU clock, fewer workers, the pool on the efficient cores, huge pages under the experts, the VRAM tier ranked
+  across layers.** The details and the numbers are in [docs/one-notes.md](docs/one-notes.md#tried-and-not-kept).
+
+More on the two-machine trials: [docs/architecture/two-node.md](docs/architecture/two-node.md).
+
+## Branches and releases
+
+- `one`: the default branch.
+- `one-0NN`: one branch a release of the Olares apps. Each starts from the one before it with upstream's `main` merged
+  in.
+- `main`: upstream's `main` as it was when the fork was made, unchanged.
+- Changes that make sense for every Basalt user go upstream as pull requests.
 
 ## Credits
 
 - [Basalt](https://github.com/jesdga95/basalt) (MIT): the engine this repository forks. Its own credits are in
   [its README](https://github.com/jesdga95/basalt#credits) and in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 - [Strata](https://github.com/Niko1221/Strata) (MIT): the project Basalt forks.
-- [Qwen](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and the other model authors: the models. Their packs carry
-  the models' own licences.
+- [BasinKV](https://github.com/zellige-ai/basinkv) (Apache 2.0): the block selection `--kv-select` is ported from.
+- The model authors, and the authors of the packs the figures above use. Their packs carry the models' own licences.
 
 ## License
 
