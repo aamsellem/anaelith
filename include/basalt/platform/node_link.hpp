@@ -27,6 +27,9 @@ struct LinkOptions {
     int spin_us = 0;           ///< a receive polls without sleeping for this long before it blocks; 0 blocks at once
     int timeout_ms = 30000;    ///< a connect, an accept or a receive that waits longer fails; 0 waits for ever
     int buffer_bytes = 0;      ///< the socket's send and receive buffers; 0 leaves the system's
+    /// A descriptor (a listener's) that, readable while a receive waits for a frame's header, ends that wait: a node
+    /// that serves one peer at a time hands its link over to the one that connects next. -1: none.
+    int wake_fd = -1;
 };
 
 /// A frame's header as the receiver sees it.
@@ -85,6 +88,8 @@ public:
     /// the system pick one, which `port()` then names.
     static std::unique_ptr<NodeListener> open(const std::string& bind, int port, std::string& err);
     virtual int port() const = 0;
+    /// The listening descriptor, readable when a node is waiting to be accepted (LinkOptions::wake_fd); -1 if none.
+    virtual int fd() const { return -1; }
     /// Waits for one node and exchanges hellos with it, as `NodeLink::connect` does from the other end.
     virtual std::unique_ptr<NodeLink> accept(const LinkOptions& opt, const std::string& hello, std::string& peer_hello,
                                              std::string& err) = 0;
