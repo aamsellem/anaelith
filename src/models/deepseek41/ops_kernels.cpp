@@ -934,6 +934,12 @@ public:
     }
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
+    void predict_round() override {
+        if (tier_) tier_->predict_round();
+    }
+    int predict_experts(int il, const int32_t* ids, int k, int budget) override {
+        return tier_ ? tier_->predict(il - tier_lo_, ids, k, budget) : 0;
+    }
 
     // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
     void stage_rows(int T, const float* x, void* stream) override {

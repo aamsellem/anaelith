@@ -284,6 +284,19 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
+/// The same split rounded to the nearest count instead of down, for a machine whose bus carries one expert sooner than
+/// its CPU pool computes one (a laptop CPU beside a PCIe 5.0 x16 link): a layer's single miss goes over the bus, and with
+/// a share of 0.85 every miss of a layer does up to three. The CPU still keeps every file-backed miss.
+inline int nearest_bus_count(int pinned, int file, float share) {
+    const float s = std::clamp(share, kBusShareMin, kBusShareMax);
+    const int m = pinned + file;
+    int want_bus = (int) ((float) m * s + 0.5f);
+    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
+    const int cpu = std::max(file, m - want_bus);
+    const int n = m - cpu;
+    return n < 0 ? 0 : n > pinned ? pinned : n;
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax].
 inline float update_bus_share(float share, bool bus_busy) {

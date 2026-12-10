@@ -30,6 +30,7 @@
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -50,7 +51,13 @@ namespace basalt::models::deepseek41 {
 namespace {
 
 // ---- a two-node run's frames (platform::NodeLink): a window's request names its answer; kNodeError answers with text
-enum : uint16_t { kNodeWindow = 1, kNodeWindowReply, kNodeError, kNodeBye };
+// kNodeEarly (no answer) carries a window's rows as they stood at one of the master's first layers, for the worker's guess
+// of its experts while the master runs the rest.
+enum : uint16_t { kNodeWindow = 1, kNodeWindowReply, kNodeError, kNodeBye, kNodeEarly };
+struct NodeEarly {
+    int32_t session, T, layer, pad;
+};
+constexpr int kPredK = 16;   // the widest guess a row gets (kernels::RouterArgs::k's bound)
 constexpr int kNodeTaps = 8;
 struct NodeWin {
     int32_t session, T, head, want_rows, hist_len, has_sampling;
@@ -190,6 +197,17 @@ public:
         clo_ = m_.live_lo();
         chi_ = node_ ? m_.live_hi() : nc_;
         if (node_) node_id_ = m_.node_next_session();
+        if (node_ == 1) {
+            const char* e = std::getenv("BASALT_NODE_EARLY");
+            node_early_ = e != nullptr && *e ? std::atoi(e) : -1;
+        } else if (node_ == 2) {
+            const char* g = std::getenv("BASALT_NODE_GUESS");
+            pred_mode_ = g == nullptr ? 0 : std::string(g) == "handoff" ? 1 : std::string(g) == "early" ? 2 : 0;
+            const char* k = std::getenv("BASALT_NODE_GUESS_K");
+            const char* b = std::getenv("BASALT_NODE_PREFETCH");
+            pred_budget_ = b != nullptr ? std::max(0, std::atoi(b)) : 0;
+            pred_k_ = k != nullptr ? std::atoi(k) : 0;   // (the pack's own count once the geometry is read, below)
+        }
         cs_[(size_t) 0].dev = m_.card_device(0);
         if (split_) {
             cs_[(size_t) 1].dev = m_.card_device(1);
@@ -2124,7 +2142,7 @@ private:
         ra.k = g_.n_used;
         ra.weight_scale = g_.weight_scale;
         if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
-            ra.held = lossy_->held_tabs(il);
+            ra.held = lossy_->held_tabs(il - m_.tier_lo((int) m_.card_of(il)));   // the card's tier knows its layers from 0
             ra.prior = lossy_->route_prior();
         }
 
@@ -2383,6 +2401,19 @@ private:
                     for (int i = 0; i < v.n; ++i)
                         dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
             }
+            if (node_ == 1 && il == node_early_ && v.n == 1 && R <= kMaxWindow && node_early_open()) {
+                // a two-node master: the rows as they stand here, for the worker's guess of its experts
+                for (int i = 0; i < v.n; ++i)
+                    dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, pred_x_ + row0(i) * n, (int) n, st);
+                DS_CUDA(cudaMemcpyAsync(pred_hx_, pred_x_, (size_t) R * n * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+                DS_CUDA(cudaEventRecord(pred_ev_, stream_));
+            }
+            if (node_ == 2 && il == xcut_ && pred_mode_ == 1 && R <= kMaxWindow && node_pred_open()) {
+                // a two-node worker guessing from the hand-off itself (a measure: no lead over the window)
+                for (int i = 0; i < v.n; ++i)
+                    dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, pred_x_ + row0(i) * n, (int) n, st);
+                if (!node_predict(R, stream_)) return fail("the worker's guess of its experts failed");
+            }
             const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
             float* coef_f = coef_f_[il & 1];
             DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
@@ -2425,7 +2456,7 @@ private:
             ops_->stage_rows(R, normed_, row_st_);
             DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
             if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
-                ra.held = lossy_->held_tabs(il);
+                ra.held = lossy_->held_tabs(il - m_.tier_lo((int) m_.card_of(il)));   // the card's tier knows its layers from 0
                 ra.prior = lossy_->route_prior();
             }
             router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
@@ -2463,10 +2494,100 @@ private:
                         for (int i = 0; i < v.n; ++i)
                             dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, node_dfeat_ + (size_t) k * kMaxWindow * n, (int) n, st);
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+            if (node_ == 1 && il == node_early_ && v.n == 1 && R <= kMaxWindow && pred_hx_ != nullptr) {
+                DS_CUDA(cudaEventSynchronize(pred_ev_));   // behind this layer's router on the stream: reached already
+                std::string le;
+                platform::NodeLink* link = m_.node_link(le);
+                const NodeEarly eh{node_id_, R, il, 0};
+                const platform::LinkPart parts[2] = {{&eh, sizeof eh}, {pred_hx_, (size_t) R * n * sizeof(float)}};
+                if (!link || !link->send_parts(kNodeEarly, parts, 2, le)) return fail("node link: " + le);
+            }
         }
         return true;
     }
 
+    // ---- a two-node run's guess of a window's experts ahead of the window
+    // The master's rows for it (their mean over the hc streams, [row][n_embd]) on its card and on the host.
+    bool node_early_open() {
+        if (pred_hx_ != nullptr) return true;
+        if (node_early_ < 0) return false;
+        const size_t fb = (size_t) kMaxWindow * (size_t) g_.n_embd * sizeof(float);
+        void* d = nullptr;
+        if (cudaMalloc(&d, fb) != cudaSuccess || cudaHostAlloc((void**) &pred_hx_, fb, cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&pred_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            node_early_ = -1;
+            return false;
+        }
+        pred_x_ = (float*) d;
+        return true;
+    }
+    // The worker's: the rows, and each of its layers' guessed ids ([layer][row][kPredK]) on its card and on the host.
+    bool node_pred_open() {
+        if (pred_ids_ != nullptr) return true;
+        if (pred_mode_ == 0) return false;
+        const size_t fb = (size_t) kMaxWindow * (size_t) g_.n_embd * sizeof(float);
+        const size_t ib = (size_t) (g_.n_layers - xcut_) * kMaxWindow * kPredK * sizeof(int32_t);
+        void *d = nullptr, *di = nullptr, *dw = nullptr, *dn = nullptr, *dl = nullptr;
+        // (rows of its own for the norm and the logits: a window's workspaces are the window's)
+        if (cudaMalloc(&d, fb) != cudaSuccess || cudaMalloc(&di, ib) != cudaSuccess || cudaMalloc(&dn, fb) != cudaSuccess ||
+            cudaMalloc(&dl, (size_t) kMaxWindow * (size_t) g_.n_expert * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&dw, (size_t) kMaxWindow * kPredK * sizeof(float)) != cudaSuccess ||
+            cudaHostAlloc((void**) &pred_hids_, ib, cudaHostAllocDefault) != cudaSuccess) {
+            pred_mode_ = 0;
+            return false;
+        }
+        pred_x_ = (float*) d;
+        pred_ids_ = (int32_t*) di;
+        pred_w_ = (float*) dw;
+        pred_n_ = (float*) dn;
+        pred_l_ = (float*) dl;
+        return true;
+    }
+    // Each of this node's layers' routers over the T rows in pred_x_, as if the rows reached the layer unchanged: the
+    // experts it names are the guess (the tier stamps them and, with a budget, copies those the card lacks now).
+    bool node_predict(int T, cudaStream_t st) {
+        const int n = g_.n_embd, K = pred_k_ > 0 ? std::min(pred_k_, kPredK) : g_.n_used;
+        RouterArgs ra;
+        ra.n_expert = g_.n_expert;
+        ra.n_embd = n;
+        ra.k = K;
+        ra.weight_scale = g_.weight_scale;
+        const size_t per = (size_t) kMaxWindow * kPredK;
+        for (int il = xcut_; il < g_.n_layers; ++il) {
+            rms_norm(pred_x_, wf(il, "ffn_norm.weight"), T, n, g_.rms_eps, pred_n_, st);
+            router(pred_n_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, pred_l_, pred_ids_ + (size_t) (il - xcut_) * per,
+                   pred_w_, st);
+        }
+        if (cudaMemcpyAsync(pred_hids_, pred_ids_, (size_t) (g_.n_layers - xcut_) * per * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess)
+            return false;
+        ops_->predict_round();
+        int left = pred_budget_;
+        for (int il = xcut_; il < g_.n_layers; ++il)
+            left -= ops_->predict_experts(il, pred_hids_ + (size_t) (il - xcut_) * per, T * K, left);
+        ++node_guesses_;
+        return true;
+    }
+
+public:
+    // (worker) An early frame of the master's: its rows at one of its first layers, read from the link.
+    bool node_early(platform::NodeLink& link, const NodeEarly& h, uint64_t bytes, std::string& err) {
+        const size_t n = (size_t) g_.n_embd;
+        if (h.T < 1 || h.T > kMaxWindow || bytes != sizeof h + (size_t) h.T * n * sizeof(float)) {
+            err = "an early frame of another shape than this worker's";
+            return false;
+        }
+        node_early_rows_.resize((size_t) h.T * n);
+        if (!link.recv_body(node_early_rows_.data(), node_early_rows_.size() * sizeof(float), err)) return false;
+        if (pred_mode_ != 2 || !node_pred_open()) return true;   // not asked for: read and dropped
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        if (cudaMemcpyAsync(pred_x_, node_early_rows_.data(), node_early_rows_.size() * sizeof(float), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            !node_predict(h.T, stream_))
+            err = "the worker's guess of its experts failed";
+        return err.empty();
+    }
+
+private:
     bool run_head_logits(const float* normed, void* xq, float* out, int ncols, bool want_exact, void* st) {
         const DevTensor* head = m_.tensor("output.weight");
         const int n = g_.n_embd, V = g_.n_vocab;
@@ -3068,6 +3189,15 @@ private:
     float *node_dfeat_ = nullptr, *node_hfeat_ = nullptr;   // (worker) the same on its card, [tap][kMaxWindow][n_embd], and on the host
     int node_n_taps_ = 0, node_tap_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     float node_last_start_ms_ = 0, node_prof_[3] = {0, 0, 0};
+    // the guess of a window's experts ahead of it: (master) the layer whose rows go to the worker early (-1: none);
+    // (worker) 0 no guess, 1 from the hand-off (a measure), 2 from the early frame; the experts a row is guessed
+    // (BASALT_NODE_GUESS_K), and the copies a guess may start (BASALT_NODE_PREFETCH; 0: the guess is only scored)
+    int node_early_ = -1, pred_mode_ = 0, pred_k_ = 0, pred_budget_ = 0;
+    float *pred_x_ = nullptr, *pred_hx_ = nullptr, *pred_w_ = nullptr, *pred_n_ = nullptr, *pred_l_ = nullptr;
+    int32_t *pred_ids_ = nullptr, *pred_hids_ = nullptr;
+    cudaEvent_t pred_ev_ = nullptr;
+    std::vector<float> node_early_rows_;
+    uint64_t node_guesses_ = 0;
     double node_prof_sum_[3] = {0, 0, 0}, node_stage0_ms_ = 0;
     uint64_t node_windows_ = 0, node_rows_ = 0;
     double node_worker_ms_ = 0, node_start_ms_ = 0, node_trip_ms_ = 0;
@@ -3159,6 +3289,8 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
         }
         basalt::log::info("basalt node", "worker: serving %s", link->peer().c_str());
         uint64_t windows = 0;
+        const int64_t gw0 = core::window_clock::side_gpu_wait.load(), sc0 = core::window_clock::side_cpu.load();
+        double busy_ms = 0;
         for (;;) {
             platform::LinkFrame f;
             if (!link->recv_head(f, lerr)) {
@@ -3166,6 +3298,16 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                 break;
             }
             if (f.type == kNodeBye) break;
+            if (f.type == kNodeEarly) {   // the rows of the window to come, as an early layer of the master's has them
+                NodeEarly eh{};
+                std::string perr;
+                if (f.bytes < sizeof eh || !link->recv_body(&eh, sizeof eh, lerr) || eh.session < 0 || eh.session >= (int) sessions.size() ||
+                    !static_cast<Session*>(sessions[(size_t) eh.session].get())->node_early(*link, eh, f.bytes, perr)) {
+                    basalt::log::error("basalt node", "worker: an early frame failed (%s), closing", perr.empty() ? lerr.c_str() : perr.c_str());
+                    break;
+                }
+                continue;
+            }
             NodeWin h{};
             if (f.type != kNodeWindow || f.bytes < sizeof h || !link->recv_body(&h, sizeof h, lerr) || h.session < 0 ||
                 h.session >= (int) sessions.size()) {
@@ -3196,7 +3338,13 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                 break;
             }
             ++windows;
+            busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
         }
+        if (windows > 0)
+            basalt::log::info("basalt node", "worker: %llu windows, %.2f ms each of which %.2f ms waiting for the card and %.2f ms the host's "
+                              "share of the CPU experts and its launches", (unsigned long long) windows, busy_ms / (double) windows,
+                              (double) (core::window_clock::side_gpu_wait.load() - gw0) / 1e6 / (double) windows,
+                              (double) (core::window_clock::side_cpu.load() - sc0) / 1e6 / (double) windows);
         if (shared_tier_[1].tier) shared_tier_[1].tier->report("node");   // this card's expert tier over the master's stay
     }
 }

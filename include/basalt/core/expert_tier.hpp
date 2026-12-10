@@ -98,6 +98,10 @@ struct ExpertTierSpec {
     /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
     /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
     int admit_margin = 0;
+    /// The bus's count of a layer's misses is rounded to the nearest instead of down (core::policy::nearest_bus_count): for
+    /// a machine whose bus carries one expert sooner than its CPU pool computes one. False: rounded down, a layer's single
+    /// miss on the CPU, the way the first model ran them.
+    bool bus_nearest = false;
     /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
     /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
@@ -294,6 +298,13 @@ public:
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
+    /// A predictor's guess of the experts the next lookups ask for, made while the card's bus is idle (a two-node run: the
+    /// other node holds the window). predict_round starts a guess; predict names `layer`'s experts (ids may repeat, a
+    /// negative one is skipped): they are stamped as in use, and with `budget` > 0 up to that many of those the card does
+    /// not hold (pinned in RAM) are copied into slots now, whole, in the order given; they land before the layer's next
+    /// lookup, which also counts what the guess got right (report). Returns the copies started.
+    void predict_round();
+    int predict(int layer, const int32_t* ids, int k, int budget);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
@@ -610,6 +621,12 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's sample, counted from the first expert_map()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    // predict(): the round that named / copied each expert ([layer * n_expert]), the round each layer's next lookup scores
+    // (0: none), and the tallies report() prints
+    std::vector<uint32_t> pred_at_, pref_at_, pred_live_;
+    std::vector<int64_t> pred_looked_l_, pred_right_l_;
+    uint32_t pred_round_ = 0;
+    int64_t pred_looked_ = 0, pred_right_ = 0, pred_named_ = 0, pref_started_ = 0, pref_used_ = 0, pred_missed_ = 0, pred_missed_right_ = 0;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

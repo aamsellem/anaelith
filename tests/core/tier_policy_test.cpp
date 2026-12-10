@@ -101,6 +101,28 @@ int main() {
     CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
     CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
 
+    // the same split rounded to the nearest: never below the rounded-down one, the same bounds, and a layer's single
+    // miss on the bus from the even share on
+    for (int p = 0; p <= 24; ++p)
+        for (int f = 0; f <= 12; ++f) {
+            int prev = -1;
+            for (int i = 0; i <= 100; ++i) {
+                const float sh = 0.01f * (float) i;
+                const int b = nearest_bus_count(p, f, sh);
+                CHECK(b >= 0 && b <= p);
+                CHECK(p + f - b >= f);
+                CHECK(b >= adaptive_bus_count(p, f, sh));
+                CHECK(b >= prev);
+                prev = b;
+            }
+        }
+    CHECK(nearest_bus_count(1, 0, kBusShareInit) == 1);
+    CHECK(nearest_bus_count(1, 0, kBusShareMin) == 0);
+    CHECK(nearest_bus_count(3, 0, kBusShareMax) == 3);   // 2.55 rounds up: every miss of the layer over the bus
+    CHECK(nearest_bus_count(4, 0, kBusShareMax) == 3);
+    CHECK(nearest_bus_count(2, 2, kBusShareMax) == 2);   // the file-backed misses stay with the CPU
+    CHECK(nearest_bus_count(0, 5, kBusShareMax) == 0);
+
     // one fetch observation nudges one step toward the idle side and the share never leaves the band
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);

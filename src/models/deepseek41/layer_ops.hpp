@@ -61,6 +61,9 @@ public:
     virtual void close_batch() {}
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
+    /// A guess of the experts layer `il`'s next window routes to (core::ExpertTier::predict); predict_round starts one.
+    virtual void predict_round() {}
+    virtual int predict_experts(int il, const int32_t* ids, int k, int budget) { (void) il; (void) ids; (void) k; (void) budget; return 0; }
     /// Backs the per-position state (the compressed caches) for positions below `positions`; the layer calls need it
     /// before they reach those positions.
     virtual bool ensure_positions(int64_t positions, std::string& err) {

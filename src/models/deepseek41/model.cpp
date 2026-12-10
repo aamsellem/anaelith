@@ -298,6 +298,12 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
+    {
+        // A two-node run rounds the bus's count of a layer's misses to the nearest (measured on two Olares Ones: a CPU
+        // expert takes the pool ~0.65 ms, a bus copy 0.16 to 0.5 ms); BASALT_TIER_BUS_NEAREST=0|1 says so for any run.
+        const char* e = std::getenv("BASALT_TIER_BUS_NEAREST");
+        s.bus_nearest = e != nullptr && *e != '\0' ? *e == '1' : node_role_ != 0;
+    }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;

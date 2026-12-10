@@ -1198,6 +1198,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    const uint32_t guess = pred_live_.empty() ? 0 : pred_live_[(size_t) layer];   // a guess this lookup scores
+    if (guess) pred_live_[(size_t) layer] = 0;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -1217,6 +1219,18 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
+        if (guess) {
+            const bool right = pred_at_[idx] == guess;
+            ++pred_looked_;
+            ++pred_looked_l_[(size_t) layer];
+            pred_right_ += right;
+            pred_right_l_[(size_t) layer] += right;
+            pref_used_ += pref_at_[idx] == guess;
+            if (s < 0) {   // a miss all the same: what a copy ahead of every guess would still leave
+                ++pred_missed_;
+                pred_missed_right_ += right;
+            }
+        }
         lk.peer[i] = nullptr;
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
@@ -1720,7 +1734,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // fetch_scratch only as overflow when claim() returns < 0; wide speculative bursts (T >= 4: struct) gate
     // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
-    int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    int left = s_.bus_nearest ? core::policy::nearest_bus_count(np, nf, share) : core::policy::adaptive_bus_count(np, nf, share);
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
@@ -1842,6 +1857,54 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (fetch_done_ev_[bank])
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
+}
+
+void ExpertTier::predict_round() {
+    if (pred_at_.empty()) {
+        const size_t all = (size_t) n_layers_ * (size_t) n_expert_;
+        pred_at_.assign(all, 0);
+        pref_at_.assign(all, 0);
+        pred_live_.assign((size_t) n_layers_, 0);
+        pred_looked_l_.assign((size_t) n_layers_, 0);
+        pred_right_l_.assign((size_t) n_layers_, 0);
+    }
+    ++pred_round_;
+    claims_ = 0;   // the copies of a guess count from here, as a window's do from its start
+}
+
+int ExpertTier::predict(int layer, const int32_t* ids, int k, int budget) {
+    if (pred_at_.empty() || layer < 0 || layer >= n_layers_) return 0;
+    const uint32_t round = pred_round_;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    pred_live_[(size_t) layer] = round;
+    const uint64_t now = ++tick_;
+    // the stamps first: a guessed expert the card holds is no victim of the copies below
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || pred_at_[base + (size_t) e] == round) continue;
+        pred_at_[base + (size_t) e] = round;
+        stamp_[base + (size_t) e] = now;
+        ++pred_named_;
+    }
+    if (budget <= 0 || s_.diag_tier_frozen || reads_.is_open()) return 0;
+    int started = 0;
+    for (int i = 0; i < k && started < budget; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const size_t idx = base + (size_t) e;
+        if (res_[idx] >= 0 || pref_at_[idx] == round || !pinned(layer, e)) continue;
+        if (!peers_.empty() && peer_for(layer) != nullptr && peer_for(layer)->slot_ptr(layer, e) != nullptr) continue;
+        bool under_way = false;   // a copy of it already claimed a slot
+        for (const Pending& p : pending_) under_way = under_way || (p.layer == layer && p.expert == e);
+        for (const Queued& q : queue_) under_way = under_way || (q.p.layer == layer && q.p.expert == e);
+        if (under_way) continue;
+        if (claim(layer, e, blob_of(layer, e), copy_stream_, /*homes_too=*/false, /*whole=*/true) < 0) break;
+        pref_at_[idx] = round;
+        ++pref_started_;
+        ++started;
+    }
+    if (started) (void) cudaStreamQuery(copy_stream_);   // submit them now
+    return started;
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
@@ -2488,6 +2551,22 @@ void ExpertTier::report(const char* tag) const {
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
+    if (pool_ && pool_->multi_bytes > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: CPU experts: %.2f s for %.1f GB of experts (%.1f GB/s while the pool ran)", tag,
+                          (pool_->ms_multi_gu + pool_->ms_multi_down) / 1e3, (double) pool_->multi_bytes / 1e9,
+                          (double) pool_->multi_bytes / 1e6 / std::max(1e-9, pool_->ms_multi_gu + pool_->ms_multi_down));
+    if (pred_looked_ > 0) {
+        basalt::log::info(s_.area.c_str(), "TIER %s: guesses: %.1f%% of %lld lookups were guessed (%.1f%% of the %lld guessed experts came); of the "
+                          "%lld misses %.1f%% were guessed; %lld copied ahead, %.1f%% of them looked up",
+                          tag, 100.0 * (double) pred_right_ / (double) pred_looked_, (long long) pred_looked_,
+                          pred_named_ > 0 ? 100.0 * (double) pred_right_ / (double) pred_named_ : 0.0, (long long) pred_named_,
+                          (long long) pred_missed_, pred_missed_ > 0 ? 100.0 * (double) pred_missed_right_ / (double) pred_missed_ : 0.0,
+                          (long long) pref_started_, pref_started_ > 0 ? 100.0 * (double) pref_used_ / (double) pref_started_ : 0.0);
+        std::string by;
+        for (int l = 0; l < n_layers_; ++l)
+            by += (l ? " " : "") + std::to_string(pred_looked_l_[(size_t) l] > 0 ? (int) (100.0 * (double) pred_right_l_[(size_t) l] / (double) pred_looked_l_[(size_t) l] + 0.5) : 0);
+        basalt::log::info(s_.area.c_str(), "TIER %s: guessed lookups by layer, %%: %s", tag, by.c_str());
+    }
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
