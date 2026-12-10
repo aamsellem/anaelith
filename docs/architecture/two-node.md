@@ -9,7 +9,7 @@ side it grows from is [several GPUs](multi-gpu.md).
 Two Olares Ones joined by a cable hold 48 GB of VRAM and 192 GB of RAM. A layer split over the two lets a model run whose weights do
 not fit one machine, with each machine holding the experts of its own layers in VRAM and RAM instead of reading them from disk. The
 first model is Qwen3.8-Flash-Next, which already runs `gpu-mode split` on two cards of one machine and whose 87.6 GB pack does not
-fit one One's RAM; DeepSeek-V4.1-Flash is to follow.
+fit one One's RAM; DeepSeek-V4.1-Flash is the second ([below](#deepseek-v41-flash)).
 
 A plain split has one flaw: a window runs on the first machine, then on the second, so each card waits half the time. The plan ends
 with both cards working at once (step 4).
@@ -128,6 +128,57 @@ minimum, the median and the 99th percentile. Give both ends the same `--spin-us`
    and nothing calls them yet. What the overlap is worth depends on how often a window is kept whole: the master's log line counts it
    (`kept whole`), 45% of the windows over three greedy prompts at seven drafts (4.3 rows a window, 3.3 kept). A missed guess costs the
    first stage's rewind, so that figure is the one to weigh against the link's round trip once two machines run.
+
+## DeepSeek-V4.1-Flash
+
+The second model, and the first whose pack one machine cannot hold in memory: STQ-FullLoopCoda is 299 GB, and one Olares One
+(24 GB of VRAM, 96 GB of RAM) leaves 9,600 of its 15,360 experts (115 GiB) on the SSD. Its engine (`src/models/deepseek41`)
+already splits its layers over two cards of one machine; a two-node run makes each card a process on its own machine.
+
+- `BASALT_NODE_ROLE=master|worker` and `BASALT_NODE_CUT=20` in the environment (flags are to follow) make a process plan the
+  layer split and hold one card of it: the master card 0 (the embeddings, layers 0 to 19, the DSpark drafter, the server), the
+  worker card 1 (layers 20 to 39, the head, the sampling). The worker listens on `BASALT_NODE_LISTEN`, the master connects to
+  `BASALT_NODE_PEER`. Each loads its own card's tensors and expert tier only: with the cut at 20 every expert of a node's layers
+  is in its VRAM or RAM (master: a 48.6 GiB RAM tier; worker: 76 to 78 GiB), none on a disk.
+- The cut is 20 and nothing else for now: every layer reads its kv source's compressed caches through device pointers (layers
+  2, 8, 14 and 20 own them), and layers 20 to 39 all read layer 20's.
+- A decode window is the split pipeline's two stages (`batch_forward_stage0` / `batch_forward_stage1`) with the link between
+  them: the master sends the hand-off's staging and the window's tokens, the worker answers with the picks and the rows of the
+  drafter's target layers it runs. Several conversations (`--max-running N` on both) go through the server's split pipeline
+  unchanged, the master's stage of one overlapping the worker's stage of another.
+- A prompt is read in chunks on both machines (`node_frames.hpp`, `PrefillNode`): the master sends each chunk's rows once its
+  layers are done and takes the chunk's answer only before it sends the next, so its layers of a chunk run while the worker runs
+  the chunk before. The prompt skip holds: rows far from the read's end stop at layer 20's compressor on the worker.
+- Not there yet: checkpoints and saved cells (a conversation parked for another is read again), logits and log-probabilities on
+  the master, a reconnect after the worker restarts.
+
+Measured on two Olares Ones (RTX 5090 Laptop 24 GB, 96 GB of RAM each) over a Thunderbolt 5 cable, greedy, context 16,384:
+
+| | One machine | Two machines |
+|---|---:|---:|
+| conv, tokens a second | 10.9 | 43.9 |
+| struct | 12.3 | 64.4 |
+| prose | 10.5 | 39.8 |
+| a 2,000-token prompt | 24.4 s (82 a second) | 5.0 s (399 a second) |
+| a 14,000-token prompt | about 170 s | 9.5 s (1,468 a second) |
+
+(Decode: 128 tokens on one machine, 400 on two.) Two conversations at once decode 51 to 55 tokens a second in all.
+
+Where a window's time goes: a node's window is its missed experts divided by what its bus and its CPU pool carry together. On
+these machines the pool computes about 1.5 to 1.85 experts a millisecond whatever their count, and a bus copy of one takes 0.16 ms
+(PCIe 5.0) to 0.5 ms (4.0), so a two-node run rounds the bus's count of a layer's misses to the nearest instead of down
+(`ExpertTierSpec::bus_nearest`, `BASALT_TIER_BUS_NEAREST=0|1` for any run): rounded down, every layer paid one CPU expert.
+The second machine's BIOS (1.05) holds its GPU's link at PCIe 4.0 where the first's (1.01) runs 5.0, which is why the worker's
+window is the longer one (32 ms against 22).
+
+The lossy routing flags work on both nodes (each biases its own layers' routers towards the experts its card holds):
+`--route-prior 0.25` decodes conv at 46 to 57, struct at 55 to 81 and prose at 43 to 50 tokens a second. Forced through 1,200
+tokens of the exact run's text, 5.3% of its picks differ, where a second exact run differs on 1.5% (the tiers' placement moves the
+rounding). They stay opt-in.
+
+A guess of a window's experts ahead of the window (`ExpertTier::predict`, `BASALT_NODE_GUESS`, `BASALT_NODE_EARLY`,
+`BASALT_NODE_PREFETCH`) is in the tree as a trial: the worker's routers over the rows as the master has them early name 43% of the
+experts the window then asks for (77% at the worker's first layer, 25% at its last), which does not yet pay for the copies.
 
 ## What is not planned
 
