@@ -282,6 +282,16 @@ and the engine stopped ("the masked draw failed", then an illegal memory access 
 has already taken the head's rows, the worker answers from the rows of the window before, which it set aside as the window
 run ahead began (the head's quantized inputs, the sampling, the histories), and the master drops the window run ahead.
 
+Pictures (`--vision` on the master, which runs the encoder): a picture's rows are read as any chunk, with two things said to
+the worker. The read opens its side as a text read does (`prefill_embeddings` asks for it), and the chunk frame says the rows
+are a picture's (`NodeChunk.pic`): the worker's layers then take no Engram rows for them and route them with the picture
+bias, as the master's layers did. Through two Olares Ones with `--vision dynamic`: a 1200 x 800 card (602 rows) read and
+described in 7.5 s, a second question on it in 3.0 s.
+
+Speed options measured on two Olares Ones with a thinking load (three agent tasks, effort high, 700 tokens each, the lighter
+pack on the worker): exact routing 59 tokens/s; `--route-prior 0.25` on both nodes 69; 0.5 72 to 75; 1.0 73 to 78;
+`--draft-experts 64` 60 (more drafts kept, 2.46 tokens a window against 2.2, and as many more expert misses).
+
 A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
 the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
 streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with

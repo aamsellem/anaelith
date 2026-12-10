@@ -1269,7 +1269,29 @@ public:
         }
         if (split_) prefill_->open_split_shares(n_rows);
         tap_features();
-        if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
+        if (node_ == 1) {   // a two-node master: the worker opens its side of the read, as for text
+            model::PrefillRequest pr;
+            pr.n_tokens = n_rows;
+            pr.total_tokens = n_rows;
+            pr.pos = pos;
+            pr.rows_after = -1;
+            pr.more = true;   // text follows a picture: the worker keeps its prompt state as this node does
+            if (!node_prompt_open(pr, err)) return prompt_failed(err);
+        }
+        bool ran = prefill_->run_embeddings(rows, n_rows, pos, hist_, err);
+        if (node_ == 1) {
+            std::string fe;
+            if (!prefill_->finish_node(fe) && ran) {
+                ran = false;
+                err = fe;
+            }
+            const bool left = !ran && (err.rfind("worker: ", 0) == 0 || err.rfind("node link: ", 0) == 0);
+            if (!left && !node_prompt_close(fe) && ran) {
+                ran = false;
+                err = fe;
+            }
+        }
+        if (!ran) return prompt_failed(err);
         kv_valid_ = (int64_t) hist_.size();
         close_prompt_path(/*reset_prompt=*/false);
         return {};
