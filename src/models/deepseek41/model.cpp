@@ -238,6 +238,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     core::ExpertTierSpec s;
     s.area = "basalt deepseek41";
     s.name = "deepseek41";
+    // the copies' arena in segments, so a short prompt read borrows the room its workspaces need and the other copies
+    // keep their experts (ExpertTier::lend) instead of the whole tier going (lend_all)
+    s.lend_segment = 256ull << 20;
     s.n_layers = n;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;

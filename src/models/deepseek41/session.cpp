@@ -704,6 +704,10 @@ public:
                 return {};
             }
             {
+                static const bool lend_log = [] { const char* e = std::getenv("BASALT_STQ_PROF"); return e && e[0] == '1'; }();
+                if (lend_log)
+                    basalt::log::info("basalt stq", "read of %d tokens (total %d, plan %d, more %d): short %d, prefill held %d", r.n_tokens,
+                                      r.total_tokens, plan_tokens, r.more ? 1 : 0, plan_tokens <= prefillp::kShortPrompt ? 1 : 0, prefill_ ? 1 : 0);
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
                 if (plan_tokens >= kLendTierTokens) lend_tiers();
@@ -725,6 +729,10 @@ public:
                         }
                         return {};
                     }
+                    if (short_prompt_ && plan_tokens <= prefillp::kShortPrompt && borrow_for_short_read(plan_tokens)) err.clear();
+                }
+                if (!prefill_) {
+                    if (lend_log) basalt::log::info("basalt stq", "the read's workspaces did not fit beside the tier (%s): the tier is lent", err.c_str());
                     err.clear();
                     short_prompt_ = false;
                     lend_tiers();
@@ -1261,7 +1269,7 @@ public:
         in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
         open_prompt_path(n_rows);
         if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
-        if (!prefill_ && !make_prefill_fit(n_rows, err)) {
+        if (!prefill_ && !make_prefill_fit(n_rows, err) && !(short_prompt_ && borrow_for_short_read(n_rows))) {
             err.clear();
             short_prompt_ = false;
             lend_tiers();
@@ -3110,13 +3118,36 @@ private:
         return prompt_failed(err);
     }
 
+    // A short read whose workspaces do not fit beside the tier borrows only the room they need from each card's copies
+    // (ExpertTier::lend, the arena in segments): the other copies keep their experts, the read uses them in place of
+    // copying every expert over the bus, and the windows after it find them still there. Lending the whole tier made a
+    // 300-token turn of an agent read 1.84 s instead of 1.17 on two Olares Ones, the answer after it 78 tokens/s instead
+    // of 106. True when the workspaces were made.
+    bool borrow_for_short_read(int tokens) {
+        const prefillp::Dims d = m_.prompt_dims();
+        const uint64_t need = prefillp::chunk_bytes(d, prefillp::kShortChunk, prefillp::kShortChunk) + prefillp::kShortMargin;
+        std::string te;
+        for (int c = clo_; c < chi_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te);
+            if (!tc || !tc->partial_lend() || !tc->lend(need)) return false;
+        }
+        std::string e2;
+        if (!make_prefill_fit(tokens, e2)) return false;
+        static const bool log_on = [] { const char* e = std::getenv("BASALT_STQ_PROF"); return e && e[0] == '1'; }();
+        if (log_on) basalt::log::info("basalt stq", "a short read borrowed %llu MiB of the tier's copies", (unsigned long long) (need >> 20));
+        return true;
+    }
+
     void open_prompt_path(int n_tokens) {
         std::string e;
         // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t || prefill_) return;
         short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-        if (short_prompt_) return;
+        // A short read's workspaces fit beside the copies the tier planned, not beside the extra slots it took since the
+        // last read: those go back first, a short read too. (Without it a short read after a long one found 0.4 GiB free
+        // of the 1.2 its workspaces need, lent the whole tier and copied every expert over the bus.)
         for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();

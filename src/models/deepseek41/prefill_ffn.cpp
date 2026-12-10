@@ -32,6 +32,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <chrono>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -616,6 +618,17 @@ private:
         const float one = 1.0f, zero = 0.0f;
         const float limit = g_.clamp_exp[(size_t) il];
         auto* const x_f16 = (uint16_t*) xq1_;
+        // (a measurement) BASALT_STQ_PROF=1: per layer, the experts by where they come from, the bytes copied, and the times
+        static const bool prof = [] { const char* e = std::getenv("BASALT_STQ_PROF"); return e && e[0] == '1'; }();
+        cudaEvent_t pe[4] = {};
+        int n_staged = 0, n_other_dev = 0, n_big = 0;
+        uint64_t staged_bytes = 0;
+        if (prof) {
+            for (cudaEvent_t& e : pe) cudaEventCreate(&e);
+            cudaEventRecord(pe[0], st);
+            cudaEventRecord(pe[2], copy_);
+        }
+        const auto t_host0 = std::chrono::steady_clock::now();
         auto* const h_f16 = (uint16_t*) xq2_;
 
         // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
@@ -721,6 +734,11 @@ private:
             const core::ExpertTier::Source& src = ae.src;
             const void* blob_dev = nullptr;
             Stage* staged = nullptr;
+            if (prof) {
+                if (src.dev) ++n_other_dev;
+                else { ++n_staged; staged_bytes += ebytes; }
+                if (ne > kStqFusedRows) ++n_big;
+            }
             if (src.dev) {
                 blob_dev = src.dev;
             } else {
@@ -786,6 +804,20 @@ private:
                 }
             }
             cudaEventRecord(dq_free_[d], st);
+        }
+        if (prof) {
+            const double host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_host0).count();
+            cudaEventRecord(pe[1], st);
+            cudaEventRecord(pe[3], copy_);
+            cudaEventSynchronize(pe[1]);
+            cudaEventSynchronize(pe[3]);
+            float gpu_ms = 0, copy_ms = 0;
+            cudaEventElapsedTime(&gpu_ms, pe[0], pe[1]);
+            cudaEventElapsedTime(&copy_ms, pe[2], pe[3]);
+            basalt::log::info("basalt stq", "layer %d T %d: %zu resident small, %d resident other, %d copied (%.0f MB, %.2f GB/s over the copy span), %d of more than %d rows; experts %.2f ms on the stream, copies %.2f ms, host issue %.2f ms",
+                              il, T, res_small.size(), n_other_dev, n_staged, staged_bytes / 1e6,
+                              copy_ms > 0 ? staged_bytes / 1e6 / copy_ms : 0.0, n_big, kStqFusedRows, gpu_ms, copy_ms, host_ms);
+            for (cudaEvent_t e : pe) cudaEventDestroy(e);
         }
         cudaEventRecord(h_done_[buf], st);
         if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
