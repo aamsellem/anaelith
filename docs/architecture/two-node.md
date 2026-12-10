@@ -257,6 +257,24 @@ conversation is alone at work: a session says it is about to use the link (`DsMo
 session's window run ahead first, and a session runs ahead only after eight link uses in a row of its own. Two slots through
 the apps: a code edit alone 170 to 184 t/s with the same text as with one slot, two conversations at once 83 t/s in all.
 
+A conversation of 1,014,260 tokens through the apps: read in 602 s (1,686 tokens/s, seven strides and the stop near the end
+included), set aside for another conversation in 1.1 s (930 MiB to the master's RAM, the worker's half over the link), and
+back in 0.9 s: its next turn starts after 1.4 s with 1,014,272 of 1,014,293 tokens reused.
+
+Tried on two Olares Ones and left out (2026-12-10):
+
+- **A lighter trunk.** The layers' Q8_0 matrices requantized to Q4_0 at load (3.21 GiB to 1.70 GiB on the master, the same
+  on the worker): a chat stays at 62.5 tokens/s against 60 to 62. A window's fixed cost (8.5 ms on the master, 10.8 ms on
+  the worker) is the compute of one pass over every dense matrix, not their bytes.
+- **Windows of 16 rows** (`kMaxT`, `kAttnMaxTokens`, `kWindowSlots` 144, the grouped output kernel in tiles of 8): the text
+  is the same, the copy-heavy request is not faster (89 to 152 tokens/s against 135 to 184 for 8 rows on the same warm cards).
+- **A server that does not time a master's windows** (`timed_windows` false): a chat loses 4 % and the copy-heavy request
+  gains nothing.
+- **Larger chunks for a long read**: a read at the full context already uses 16,384-token chunks, the VRAM tier lent whole.
+
+The first One's card reaches 87 C under this load and its clock falls to 1,620-1,900 MHz (the second One's stays at 64 C and
+2,685 MHz): the same copy-heavy request gives 182 tokens/s on a card that has cooled for a minute and 135 to 150 once warm.
+
 A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
 the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
 streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with
