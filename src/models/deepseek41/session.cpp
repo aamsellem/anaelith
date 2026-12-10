@@ -53,6 +53,7 @@ namespace {
 
 // ---- a two-node run: its frames are in node_frames.hpp
 constexpr int kPredK = 16;   // the widest guess a row gets (kernels::RouterArgs::k's bound)
+constexpr int kNodeWindowPrompt = 48;   // a two-node master reads a prompt this short through decode windows
 
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
@@ -124,7 +125,7 @@ public:
             if (eng_st_) cudaStreamSynchronize(eng_st_);
             if (row_st_) cudaStreamSynchronize(row_st_);
         }
-        set_card(0);
+        set_card(clo_);
         for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
             for (ngram::PleReader::Ticket& t : reads) finish_read(t);
         vis_.reset();
@@ -617,9 +618,10 @@ public:
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
-        // a two-node master reads a short prompt through its windows, and any prompt with BASALT_NODE_PROMPT=windows;
-        // the others take the chunks' path below on both nodes (node_prompt_open)
-        if (node_ == 1 && (node_prompt_windows_ || !(r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt))) {
+        // a two-node master reads a short prompt through its windows (opening the chunks' path on both nodes takes about
+        // as long as six windows), and any prompt with BASALT_NODE_PROMPT=windows; the others take the chunks' path below
+        // on both nodes (node_prompt_open)
+        if (node_ == 1 && (node_prompt_windows_ || std::max(r.total_tokens, r.n_tokens) <= kNodeWindowPrompt)) {
             in_prompt_ = r.more;
             std::string err;
             if (!node_window_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -1421,7 +1423,7 @@ protected:
     // where the engine is served.
     bool batch_end(std::optional<cudaError_t> synced) override {
         const bool ok = synced == cudaSuccess;
-        set_card(0);
+        set_card(clo_);   // the first card this process holds (a two-node worker's is card 1)
         return ok;
     }
 
@@ -1527,6 +1529,7 @@ public:
     // out of step (or gone) and closes; an error the master was told leaves it open.
     bool node_prompt(platform::NodeLink& link, const NodePrompt& h, std::string& err) {
         const size_t n = (size_t) g_.n_embd;
+        set_card(clo_);
         node_n_taps_ = std::clamp(h.n_taps, 0, kNodeTaps);
         std::copy_n(h.tap_layer, kNodeTaps, node_tap_);
         node_tap_rows_ = 0;
@@ -2783,6 +2786,7 @@ public:
         node_early_rows_.resize((size_t) h.T * n);
         if (!link.recv_body(node_early_rows_.data(), node_early_rows_.size() * sizeof(float), err)) return false;
         if (pred_mode_ != 2 || !node_pred_open()) return true;   // not asked for: read and dropped
+        set_card(clo_);
         core::OnDevice here(cs_[(size_t) head_].dev);
         if (cudaMemcpyAsync(pred_x_, node_early_rows_.data(), node_early_rows_.size() * sizeof(float), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
             !node_predict(h.T, stream_))
