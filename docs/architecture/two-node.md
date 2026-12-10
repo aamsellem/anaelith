@@ -235,6 +235,12 @@ to 7.0 instead of 7.3 to 7.4, same tokens after; one One (its experts off the SS
 chunk's cost on a node is mostly the distinct experts its rows name at each layer, which is why the gain is less than the rows
 saved.
 
+A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
+the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
+streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with
+its own layer's weight (the collapse and the norm are two kernels where the worker ran one fused: same values up to rounding).
+Through the two apps, a 252,866-token prompt is read in 110 s instead of 140, a 12,000-token one in 7.5 s instead of 8.8.
+
 Two packs that differ only in the worker's layers can serve one run (`BASALT_NODE_PACK_ID=NAME` on both nodes, in place of the
 pack file's name and size in the hello): the STQ packs share their trunk, drafter and layers 0 to 23, so a master may keep
 FullLoopCoda while the worker runs the 1.75 bpw pack, and the pair is the worker's pack.

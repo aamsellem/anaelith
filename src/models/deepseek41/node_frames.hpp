@@ -74,7 +74,10 @@ struct NodeChunk {
     /// The read's skip position (prefillp::far_below, absolute; before the chunk or below 0 too) and whether each layer past
     /// the skip layer starts a window later than the one before it (the stairs): the worker cuts its layers' rows alike.
     int64_t cut_abs;
-    int32_t stairs, pad;
+    /// `far`: the chunk's first rows, which stop at the worker's first layer's compressor, cross as one collapsed row each
+    /// ([far][n_embd], what that layer's norm reads) in place of their four streams and pre-mix; the rows after them
+    /// cross whole ([T - far][4][n_embd] and their pre-mix).
+    int32_t stairs, far;
 };
 /// ... and its answer: the worker's time, and the drafter's target rows of the chunk's last `rows` rows, [tap][rows][n_embd].
 struct NodeChunkAck {

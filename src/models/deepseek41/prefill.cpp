@@ -587,13 +587,26 @@ private:
     // taken, and the chunk leaves for the worker.
     bool node_send_chunk(const int32_t* tokens, int T, int64_t pos0, int cut, int n_run, const int32_t* next, int next_T) {
         const size_t n = (size_t) g_.n_embd;
-        const size_t xb = (size_t) T * kHcMult * n * sizeof(float), czb = (size_t) T * kHcCoef * sizeof(float);
         const bool rows = n_run > xcut_;
+        // The rows before the cut stop at the worker's first layer's compressor when that layer is the skip layer: all it
+        // reads of them is their collapse (the four streams under this node's last pre-mix), a quarter of the bytes. It is
+        // made here; the worker norms it with its own layer's weight.
+        const int far = rows && far_wanted() && skip_layer() == xcut_ ? cut : 0;
+        const size_t xb = ((size_t) far + (size_t) (T - far) * kHcMult) * n * sizeof(float), czb = (size_t) (T - far) * kHcCoef * sizeof(float);
         {
             core::OnDevice here(dev_[0]);
+            Card& a = cd_[0];
+            float* const coef = a.coef_f[(xcut_ - 1) & 1];
             if (rows) {
-                DS_CUDA(cudaMemcpyAsync(h_x_, cd_[0].x, xb, cudaMemcpyDeviceToHost, st_[0]));
-                DS_CUDA(cudaMemcpyAsync(h_c_, cd_[0].coef_f[(xcut_ - 1) & 1], czb, cudaMemcpyDeviceToHost, st_[0]));
+                if (far > 0) {
+                    hc_pre(a.x, coef, kHcCoef, far, (int) n, a.cur, st_[0]);
+                    DS_CUDA(cudaMemcpyAsync(h_x_, a.cur, (size_t) far * n * sizeof(float), cudaMemcpyDeviceToHost, st_[0]));
+                }
+                if (far < T) {
+                    DS_CUDA(cudaMemcpyAsync(h_x_ + (size_t) far * n, a.x + (size_t) far * kHcMult * n, (size_t) (T - far) * kHcMult * n * sizeof(float),
+                                            cudaMemcpyDeviceToHost, st_[0]));
+                    DS_CUDA(cudaMemcpyAsync(h_c_, coef + (size_t) far * kHcCoef, czb, cudaMemcpyDeviceToHost, st_[0]));
+                }
             }
             DS_CUDA(cudaStreamSynchronize(st_[0]));
         }
@@ -604,6 +617,7 @@ private:
         h.cut = cut;
         h.cut_abs = cut_;
         h.stairs = stairs_ ? 1 : 0;
+        h.far = far;
         h.n_run = n_run;
         h.next_T = next ? next_T : 0;
         h.has_rows = rows ? 1 : 0;
@@ -648,8 +662,10 @@ public:
             if (f.type == kNodePromptEnd && f.bytes == 0) return true;
             NodeChunk h{};
             if (f.type != kNodeChunk || f.bytes < sizeof h || !link.recv_body(&h, sizeof h, le)) return broken("a frame that is not a chunk of this read");
-            const size_t xb = (size_t) h.T * kHcMult * n * sizeof(float), czb = (size_t) h.T * kHcCoef * sizeof(float);
-            if (h.T < 1 || h.T > cap_ || h.next_T < 0 || h.next_T > prefillp::kMaxChunk ||
+            const bool far_ok = h.far >= 0 && h.far <= h.T && (h.far == 0 || (h.far == h.cut && skip_layer() == xcut_));
+            const size_t far = far_ok ? (size_t) h.far : 0;
+            const size_t xb = (far + ((size_t) h.T - far) * kHcMult) * n * sizeof(float), czb = ((size_t) h.T - far) * kHcCoef * sizeof(float);
+            if (h.T < 1 || h.T > cap_ || !far_ok || h.next_T < 0 || h.next_T > prefillp::kMaxChunk ||
                 f.bytes != sizeof h + ((size_t) h.T + (size_t) h.next_T) * sizeof(int32_t) + (h.has_rows ? xb + czb : 0))
                 return broken("a chunk of another shape than this worker's (" + std::to_string(h.T) + " rows, its workspaces hold " +
                               std::to_string(cap_) + ")");
@@ -671,6 +687,7 @@ public:
             node_n_run_ = h.n_run;
             node_cut_abs_ = h.cut_abs;
             node_stairs_ = h.stairs != 0;
+            node_far_ = h.far;
             left_rows_ = left_rows_ || h.cut > 0;   // rows that stopped short of this node's last layers
             err_.clear();
             if (why.empty() && !chunk(node_tok_.data(), nullptr, h.T, h.pos0, 0, hist, h.next_T > 0 ? node_next_.data() : nullptr, h.next_T)) {
@@ -713,8 +730,14 @@ private:
         if (node_.role == 2) {   // a two-node worker: the master's rows are in the staging, read from the link
             core::OnDevice here(dev_[1]);
             DS_CUDA(cudaEventRecord(ev_in_, st_[1]));
-            DS_CUDA(cudaMemcpyAsync(b.x, h_x_, xb, cudaMemcpyHostToDevice, st_[1]));
-            DS_CUDA(cudaMemcpyAsync(cb, h_c_, czb, cudaMemcpyHostToDevice, st_[1]));
+            const size_t far = (size_t) node_far_;
+            if (far > 0)   // the rows that stop at this layer's compressor came collapsed: they wait in `cur` for its norm
+                DS_CUDA(cudaMemcpyAsync(b.cur, h_x_, far * n * sizeof(float), cudaMemcpyHostToDevice, st_[1]));
+            if (far < (size_t) T) {
+                DS_CUDA(cudaMemcpyAsync(b.x + far * kHcMult * n, h_x_ + far * n, ((size_t) T - far) * kHcMult * n * sizeof(float),
+                                        cudaMemcpyHostToDevice, st_[1]));
+                DS_CUDA(cudaMemcpyAsync(cb + far * kHcCoef, h_c_, ((size_t) T - far) * kHcCoef * sizeof(float), cudaMemcpyHostToDevice, st_[1]));
+            }
             pre_prev = cb;
             return true;
         }
@@ -949,13 +972,23 @@ private:
                 cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
                 continue;
             }
-            if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            // (a two-node worker's first layer: the rows before `fc` came collapsed, see node_send_chunk; they take the
+            // norm alone and reach the compressor only)
+            const int fc = node_.role == 2 && il == xcut_ ? std::min(node_far_, T) : 0;
+            if (fc > 0) {
+                rms_norm(cd.cur, wf(il, "attn_norm.weight"), fc, (int) n, g_.rms_eps, cd.normed, st);
+                r0 = fc;
+            }
+            const int Tw = T - r0;   // the rows that came whole from here
+            if (layer_tap && Tw > 0) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Tw, st);
             // attention sublayer
-            hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
-                            wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
+            if (Tw > 0)
+                hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
+                                wf(il, "hc_attn_base.weight"), Tw, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
             if (pre_prev) {
-                hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
-                                cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+                if (Tw > 0)
+                    hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Tw, (int) n, g_.rms_eps,
+                                    cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
             } else {
                 hc_pre_first(cd, T, n, st);
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
@@ -1091,6 +1124,14 @@ private:
     bool ack_pending_ = false, node_broken_ = false;
     int node_cut_ = 0, node_n_run_ = 0;   // (worker) the chunk as the master cut it
     int64_t node_cut_abs_ = 0;            // ... the read's skip position, and whether its layers past the skip layer run the stairs
+    int node_far_ = 0;                    // ... and the chunk's first rows that came collapsed (NodeChunk.far)
+    static bool far_wanted() {            // BASALT_NODE_FAR=0: every row crosses whole
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_NODE_FAR");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        return on;
+    }
     bool node_stairs_ = false;
     bool stairs_ = false;                 ///< this read's layers past the skip layer each start a window later than the one before
     static bool stairs_wanted() {         // BASALT_PROMPT_STAIRS=0: every layer past the skip layer runs every row from the cut
