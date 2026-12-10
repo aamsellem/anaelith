@@ -71,6 +71,10 @@ struct NodePromptReady {
 struct NodeChunk {
     int32_t session, T, cut, n_run, next_T, has_rows;
     int64_t pos0;
+    /// The read's skip position (prefillp::far_below, absolute; before the chunk or below 0 too) and whether each layer past
+    /// the skip layer starts a window later than the one before it (the stairs): the worker cuts its layers' rows alike.
+    int64_t cut_abs;
+    int32_t stairs, pad;
 };
 /// ... and its answer: the worker's time, and the drafter's target rows of the chunk's last `rows` rows, [tap][rows][n_embd].
 struct NodeChunkAck {

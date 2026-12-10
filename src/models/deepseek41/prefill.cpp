@@ -221,12 +221,19 @@ public:
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        // The stairs. far_below counts a window for every layer past the skip layer because a row near the cut reads window
+        // rows that were never made, and what it leaves wrong reaches one window further at each layer. So at layer
+        // yl + k the rows before cut + k windows hold nothing a kept row reads: the layer makes its window rows from there
+        // and runs its experts a window later still, where the rows above it begin. The rows the read leaves whole are the
+        // same; the upper layers only stop computing the ones nothing reads (about half their rows of a long prompt's end).
+        stairs_ = yl > 0 && rows_after >= 0 && stairs_wanted();
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) override {
         cancel_ahead();
         cut_ = 0;
+        stairs_ = false;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err);
     }
@@ -595,6 +602,8 @@ private:
         h.session = node_.session;
         h.T = T;
         h.cut = cut;
+        h.cut_abs = cut_;
+        h.stairs = stairs_ ? 1 : 0;
         h.n_run = n_run;
         h.next_T = next ? next_T : 0;
         h.has_rows = rows ? 1 : 0;
@@ -660,6 +669,8 @@ public:
             if ((int64_t) hist.size() != h.pos0) why = "positions must be consecutive from 0 (the session keeps one sequence)";
             node_cut_ = h.cut;
             node_n_run_ = h.n_run;
+            node_cut_abs_ = h.cut_abs;
+            node_stairs_ = h.stairs != 0;
             left_rows_ = left_rows_ || h.cut > 0;   // rows that stopped short of this node's last layers
             err_.clear();
             if (why.empty() && !chunk(node_tok_.data(), nullptr, h.T, h.pos0, 0, hist, h.next_T > 0 ? node_next_.data() : nullptr, h.next_T)) {
@@ -810,9 +821,32 @@ private:
             return fail("deepseek41: a chunk cut as this worker's layers cannot run it (the two nodes' --no-prompt-skip differ?)");
         const int il0 = node_.role == 2 ? xcut_ : 0;                           // the layers that run here
         const int il1 = node_.role == 1 ? std::min(n_run, xcut_) : n_run;
+        // A layer's rows in the chunk: its inputs from r0 (the mixes, the collapse), its window rows and attention from ra,
+        // its experts from rf. Up to the skip layer every row; at it the window rows from the cut (the rows before it reach
+        // its compressor only); past it the stairs, or every row from the cut.
+        const bool stairs = node_.role == 2 ? node_stairs_ : stairs_;
+        const int64_t cut_abs = node_.role == 2 ? node_cut_abs_ : cut_;
+        const auto rows_of = [&](int il, int& r0, int& ra, int& rf) {
+            if (yl <= 0 || il < yl) {
+                r0 = ra = rf = 0;
+            } else if (!stairs) {
+                r0 = il > yl ? cut : 0;
+                ra = rf = cut;
+            } else {
+                const int64_t k = il - yl, w = kWindow - 1;
+                ra = (int) std::clamp<int64_t>(cut_abs + k * w - pos0, 0, T);
+                rf = (int) std::clamp<int64_t>(cut_abs + (k + 1) * w - pos0, 0, T);
+                r0 = il > yl ? ra : 0;
+            }
+        };
         {
-            std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
-            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+            std::vector<int> layer_tokens;
+            for (int il = 0; il < g_.n_layers; ++il) {   // the experts' rows a layer; the layers past the last with any are not planned
+                int r0, ra, rf;
+                rows_of(il, r0, ra, rf);
+                if (T - rf <= 0) break;
+                layer_tokens.push_back(T - rf);
+            }
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (lo_ == 0 && cd_[0].ffn && n0 > 0)
@@ -904,10 +938,17 @@ private:
                 if (!stage_ahead(il)) return false;
             }
 
-            // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
-            const int r0 = yl > 0 && il > yl ? cut : 0;
-            const int r1 = yl > 0 && il >= yl ? cut : 0;
-            const int Ta = T - r0, Tf = T - r1;
+            // past layer yl only the rows from the cut on (or the layer's stair); at it every row reaches the attention
+            // sublayer's input
+            int r0 = 0, rq = 0, r1 = 0;
+            rows_of(il, r0, rq, r1);
+            const int Ta = T - r0, Tq = T - rq, Tf = T - r1;
+            if (Ta <= 0) {   // none of the chunk's rows reach this layer
+                cudaEventRecord(ev_[(size_t) il * 3], st);
+                cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+                cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
+                continue;
+            }
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
@@ -921,7 +962,7 @@ private:
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
             if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+            if (Tq > 0 && !op_[card]->attention_batch(il, pos0 + rq, Tq, tokens + rq, cd.normed + (size_t) rq * n, cd.attn + (size_t) rq * n, (int) n, st, err))
                 return fail(err);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0) {
@@ -1049,6 +1090,16 @@ private:
     int lo_ = 0, hi_ = 1;   // the cards that run here, [lo_, hi_) of nc_
     bool ack_pending_ = false, node_broken_ = false;
     int node_cut_ = 0, node_n_run_ = 0;   // (worker) the chunk as the master cut it
+    int64_t node_cut_abs_ = 0;            // ... the read's skip position, and whether its layers past the skip layer run the stairs
+    bool node_stairs_ = false;
+    bool stairs_ = false;                 ///< this read's layers past the skip layer each start a window later than the one before
+    static bool stairs_wanted() {         // BASALT_PROMPT_STAIRS=0: every layer past the skip layer runs every row from the cut
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_PROMPT_STAIRS");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        return on;
+    }
     double node_worker_ms_ = 0;
     std::vector<float> node_feats_;
     std::vector<int32_t> node_tok_, node_next_;

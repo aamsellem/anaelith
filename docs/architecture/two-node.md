@@ -208,6 +208,21 @@ the worker's rows of every window, so the master cannot draft ahead of the worke
 conversation is bounded by those fixed times. Two conversations overlap for free (above). `BASALT_LAYER_PROF=1` prints where a
 window's time goes by part of a layer.
 
+A prompt's last rows climb the layers past the skip layer in stairs (`prefill.cpp`, both on one machine and on two; `BASALT_PROMPT_STAIRS=0`
+turns it off). The rows more than 2,668 positions from a read's end already stopped at layer 20's compressor
+(`prefillp::far_below`: a window for each of the 20 layers from it, since a row near the cut reads window rows that were never made
+and what it leaves wrong reaches one window further at each layer). So at layer 20 + k the rows before the cut plus k windows hold
+nothing a kept row reads: the layer now makes its window rows from there and runs its experts a window later, where the layer
+above begins. The rows a read leaves whole are the same ones; the upper layers stop computing about half their rows of a long
+prompt's end. Two Ones: 1,200 tokens read in 3.5 s instead of 3.9 to 4.3, 3,000 in 4.8 to 5.0 instead of 5.4 to 5.6, 8,000 in 6.8
+to 7.0 instead of 7.3 to 7.4, same tokens after; one One (its experts off the SSD), 3,000 tokens in 28.9 s instead of 35.0. A
+chunk's cost on a node is mostly the distinct experts its rows name at each layer, which is why the gain is less than the rows
+saved.
+
+Two packs that differ only in the worker's layers can serve one run (`BASALT_NODE_PACK_ID=NAME` on both nodes, in place of the
+pack file's name and size in the hello): the STQ packs share their trunk, drafter and layers 0 to 23, so a master may keep
+FullLoopCoda while the worker runs the 1.75 bpw pack, and the pair is the worker's pack.
+
 A guess of a window's experts ahead of the window (`ExpertTier::predict`, `BASALT_NODE_GUESS`, `BASALT_NODE_EARLY`,
 `BASALT_NODE_PREFETCH`) is in the tree as a trial: the worker's routers over the rows as the master has them early name 43% of the
 experts the window then asks for (77% at the worker's first layer, 25% at its last), which does not yet pay for the copies.

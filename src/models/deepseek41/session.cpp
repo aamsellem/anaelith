@@ -4013,8 +4013,13 @@ std::string DsModel::node_hello(const char* role) const {
         if (fseeko(f, 0, SEEK_END) == 0) size = (uint64_t) ftello(f);
         std::fclose(f);
     }
-    return std::string("basalt node 1 deepseek41 ") + role + " pack=" + (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" +
-           std::to_string(size) + " layers=" + std::to_string(pack_.geo.n_layers) + " cut=" + std::to_string(cut_) + " n_embd=" +
+    // BASALT_NODE_PACK_ID: a name both nodes give in place of their pack file's, for two packs that differ only in the other
+    // node's layers (the STQ packs share their trunk, drafter and layers 0 to 23: a master may keep one and a worker run the
+    // other, and the pair is the worker's pack)
+    const char* id = std::getenv("BASALT_NODE_PACK_ID");
+    const std::string pack = id != nullptr && *id ? std::string(id)
+                                                  : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
+    return std::string("basalt node 1 deepseek41 ") + role + " pack=" + pack + " layers=" + std::to_string(pack_.geo.n_layers) + " cut=" + std::to_string(cut_) + " n_embd=" +
            std::to_string(pack_.geo.n_embd) + " rows=" + std::to_string(batch_rows()) + " context=" + std::to_string(context());
 }
 
