@@ -585,7 +585,7 @@ private:
     }
     // (master) Card 0's layers of the chunk are queued: its rows go out to the staging, the answer of the chunk before is
     // taken, and the chunk leaves for the worker.
-    bool node_send_chunk(const int32_t* tokens, int T, int64_t pos0, int cut, int n_run, const int32_t* next, int next_T) {
+    bool node_send_chunk(const int32_t* tokens, int T, int64_t pos0, int cut, int n_run, const int32_t* next, int next_T, bool pic) {
         const size_t n = (size_t) g_.n_embd;
         const bool rows = n_run > xcut_;
         // The rows before the cut stop at the worker's first layer's compressor when that layer is the skip layer: all it
@@ -618,6 +618,7 @@ private:
         h.cut_abs = cut_;
         h.stairs = stairs_ ? 1 : 0;
         h.far = far;
+        h.pic = pic ? 1 : 0;
         h.n_run = n_run;
         h.next_T = next ? next_T : 0;
         h.has_rows = rows ? 1 : 0;
@@ -688,6 +689,7 @@ public:
             node_cut_abs_ = h.cut_abs;
             node_stairs_ = h.stairs != 0;
             node_far_ = h.far;
+            node_pic_ = h.pic != 0;
             left_rows_ = left_rows_ || h.cut > 0;   // rows that stopped short of this node's last layers
             err_.clear();
             if (why.empty() && !chunk(node_tok_.data(), nullptr, h.T, h.pos0, 0, hist, h.next_T > 0 ? node_next_.data() : nullptr, h.next_T)) {
@@ -782,6 +784,8 @@ private:
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
         const int32_t* tokens = embd ? dead.data() : tokens_in;
+        // picture rows: this node's own (`embd`), or the master's, which reach a two-node worker as any rows
+        const bool pic = embd != nullptr || (node_.role == 2 && node_pic_);
         const size_t hist_before = hist.size();
         struct HistRollback {
             std::vector<int32_t>& h;
@@ -822,7 +826,7 @@ private:
             EngramReads* r;
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
-        if (!en.layers.empty() && !embd) {
+        if (!en.layers.empty() && !pic) {
             const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
@@ -881,7 +885,7 @@ private:
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
         // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
         // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
-        std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, pic);
         eng_order.erase(std::remove_if(eng_order.begin(), eng_order.end(), [&](size_t k) { return !live_layer(en.layers[k]); }), eng_order.end());
         std::vector<uint8_t> staged(en.layers.size(), 0);
         const auto next_unstaged = [&]() {
@@ -936,9 +940,9 @@ private:
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
-            if (!embd && !stage_ahead(il)) return false;
+            if (!pic && !stage_ahead(il)) return false;
             for (size_t k = 0; k < en.layers.size(); ++k) {
-                if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
+                if (en.layers[k] != il || pic) continue;   // picture rows get no Engram contribution
                 if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
                 cudaEventRecord(cd.wait_ev[2 * k], st);
                 DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));   // the rows are whole before this layer reads them
@@ -1009,7 +1013,7 @@ private:
                 hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
                 // picture rows select experts with the image bias
-                const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
+                const float* bias = pic ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 if (Tf >= 256 && n % 32 == 0) {
@@ -1040,7 +1044,7 @@ private:
             }
         }
         if (node_.role == 1) {   // a two-node master: the chunk leaves for the worker (the stream is drained there)
-            if (!node_send_chunk(tokens, T, pos0, cut, n_run, next, next_T)) return false;
+            if (!node_send_chunk(tokens, T, pos0, cut, n_run, next, next_T, pic)) return false;
         } else {
             for (int c = lo_; c < hi_; ++c) {
                 core::OnDevice here(dev_[c]);
@@ -1133,6 +1137,7 @@ private:
         return on;
     }
     bool node_stairs_ = false;
+    bool node_pic_ = false;               // ... and whether its rows are a picture's (NodeChunk.pic)
     bool stairs_ = false;                 ///< this read's layers past the skip layer each start a window later than the one before
     static bool stairs_wanted() {         // BASALT_PROMPT_STAIRS=0: every layer past the skip layer runs every row from the cut
         static const bool on = [] {

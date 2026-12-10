@@ -113,6 +113,9 @@ struct NodeChunk {
     /// ([far][n_embd], what that layer's norm reads) in place of their four streams and pre-mix; the rows after them
     /// cross whole ([T - far][4][n_embd] and their pre-mix).
     int32_t stairs, far;
+    /// 1: the chunk's rows are a picture's (input embeddings, their tokens -1): the worker's layers take no Engram rows for
+    /// them and route them with the picture bias, as the master's did.
+    int32_t pic, pad;
 };
 /// ... and its answer: the worker's time, and the drafter's target rows of the chunk's last `rows` rows, [tap][rows][n_embd].
 struct NodeChunkAck {
