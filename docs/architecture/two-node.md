@@ -275,6 +275,13 @@ Tried on two Olares Ones and left out (2026-12-10):
 The first One's card reaches 87 C under this load and its clock falls to 1,620-1,900 MHz (the second One's stays at 64 C and
 2,685 MHz): the same copy-heavy request gives 182 tokens/s on a card that has cooled for a minute and 135 to 150 once warm.
 
+What the server asks of a window's rows after the window crosses the link too (`NodeDraw`): a pick drawn again under a
+grammar's mask or the script filter's bias, a row's logits, the picks' log probabilities, and the request's logit bias. The
+head, its logits and its draws are the worker's; a master that ran those calls on its own card read memory it does not hold
+and the engine stopped ("the masked draw failed", then an illegal memory access at the next copy). When a window run ahead
+has already taken the head's rows, the worker answers from the rows of the window before, which it set aside as the window
+run ahead began (the head's quantized inputs, the sampling, the histories), and the master drops the window run ahead.
+
 A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
 the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
 streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with
