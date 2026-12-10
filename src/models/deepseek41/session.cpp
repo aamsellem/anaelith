@@ -4830,6 +4830,9 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
     std::fflush(stdout);
     std::vector<int32_t> picks;
     std::vector<float> feats;
+    // A master that comes back (its engine started again after its link dropped, or a relay closed an idle link) finds
+    // this worker free: while it waits between frames, a new connection on the listener takes the link over.
+    lo.wake_fd = listener->fd();
     for (;;) {
         std::string hello;
         std::unique_ptr<platform::NodeLink> link = listener->accept(lo, node_hello("worker"), hello, lerr);

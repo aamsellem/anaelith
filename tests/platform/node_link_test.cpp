@@ -192,6 +192,36 @@ int main() {
         opt.timeout_ms = 2000;
         check(!NodeLink::connect("127.0.0.1", port, opt, "", saw, e) && e.find("127.0.0.1") != std::string::npos, "no listener: connect fails and names the address");
     }
+    {   // a worker that serves one master at a time: a master that connects while the first one is quiet takes the link
+        std::string lerr, werr, saw, e;
+        std::unique_ptr<NodeListener> l = NodeListener::open("127.0.0.1", 0, lerr);
+        LinkOptions wopt;
+        wopt.timeout_ms = 0;   // the worker waits for ever between frames, as a real one does
+        wopt.wake_fd = l ? l->fd() : -1;
+        std::unique_ptr<NodeLink> first_w, second_w, first_m, second_m;
+        std::thread t([&] { first_w = l->accept(wopt, "worker", saw, werr); });
+        first_m = NodeLink::connect("127.0.0.1", l->port(), LinkOptions{}, "master", saw, e);
+        t.join();
+        bool ended = false;
+        std::string why;
+        std::thread waiter([&] {
+            LinkFrame f;
+            ended = !first_w->recv_head(f, why);
+        });
+        std::string saw2, e2;
+        std::thread t2([&] { second_m = NodeLink::connect("127.0.0.1", l->port(), LinkOptions{}, "master", saw2, e2); });
+        waiter.join();   // the first link's wait ends because a node is waiting on the listener
+        std::string saw3;
+        second_w = l->accept(wopt, "worker", saw3, werr);
+        t2.join();
+        const uint8_t two[2] = {5, 6};
+        LinkFrame f;
+        uint8_t got[2] = {};
+        const bool moved = second_m && second_w && second_m->send(9, two, 2, e) && second_w->recv_head(f, e) && second_w->recv_body(got, 2, e) &&
+                           got[0] == 5 && got[1] == 6;
+        check(l && ended && why.find("another node connected") != std::string::npos && moved,
+              "a master that reconnects takes over a worker waiting on a quiet link");
+    }
     return failures;
 #endif
 }

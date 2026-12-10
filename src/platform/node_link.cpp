@@ -202,6 +202,22 @@ public:
             err = "the last frame's payload was not read whole";
             return false;
         }
+        if (opt_.wake_fd >= 0) {   // between frames: a node waiting on the listener takes this link's place
+            pollfd pf[2] = {{fd_, POLLIN, 0}, {opt_.wake_fd, POLLIN, 0}};
+            for (;;) {
+                const int r = ::poll(pf, 2, -1);
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) {
+                    err = sys_error("the link's wait failed");
+                    return false;
+                }
+                if (pf[0].revents) break;   // a frame, or the link's end: read as always
+                if (pf[1].revents & POLLIN) {
+                    err = "another node connected while " + peer_ + " was quiet: the link passes to it";
+                    return false;
+                }
+            }
+        }
         WireHead h{};
         if (!read_exact(&h, sizeof h, err)) return false;
         if (h.magic != kMagic || h.version != kVersion || h.bytes > kPayloadMax) {
@@ -348,6 +364,7 @@ public:
         if (fd_ >= 0) ::close(fd_);
     }
     int port() const override { return port_; }
+    int fd() const override { return fd_; }
     std::unique_ptr<NodeLink> accept(const LinkOptions& opt, const std::string& hello, std::string& peer_hello, std::string& err) override {
         const int ready = wait_fd(fd_, POLLIN, opt.timeout_ms);
         if (ready <= 0) {
