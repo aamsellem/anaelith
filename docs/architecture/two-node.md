@@ -294,6 +294,15 @@ Speed options measured on two Olares Ones with a thinking load (three agent task
 pack on the worker): exact routing 59 tokens/s; `--route-prior 0.25` on both nodes 69; 0.5 72 to 75; 1.0 73 to 78;
 `--draft-experts 64` 60 (more drafts kept, 2.46 tokens a window against 2.2, and as many more expert misses).
 
+A short read (an agent's turn: a tool output of a few hundred tokens) needs about 1.2 GiB of workspaces, which do not fit
+beside the VRAM tier's copies once a long read has run and the tier has grown back. The read used to lend the whole tier
+(`lend_all`): every expert it touched crossed the bus (26.8 GB/s on the Gen4 card, 47 GB/s on the Gen5 one), and the windows
+after it found an empty tier. DeepSeek's copies now sit in 256 MiB segments (`lend_segment`), and a short read borrows only
+the room its workspaces need (`ExpertTier::lend`, `Session::borrow_for_short_read`), text or picture. Through the two Ones
+at the full context, vision on: a 300-token turn starts after 1.17 to 1.26 s instead of 1.84, an 800-token one after 1.74
+to 1.77 s instead of 2.39, and the answer after it runs at 106 to 112 tokens/s instead of 78 on the agent-turn benchmark.
+`BASALT_STQ_PROF=1` logs each short read's layers: experts found on the card, experts copied, the bus rate.
+
 A long prompt's far rows cross the link collapsed (`NodeChunk.far`, `BASALT_NODE_FAR=0` sends every row whole). The rows before
 the cut stop at layer 20's compressor, the worker's first layer, and all that layer reads of them is their collapse: the four
 streams under the master's last pre-mix, 20 KB a token in place of 82. The master makes it (`hc_pre`) and the worker norms it with
