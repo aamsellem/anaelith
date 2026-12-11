@@ -96,7 +96,7 @@ Flow Request::read_prompt() {
     prompt_parts_begin();
     // A long stretch of fresh text also stops inside the last message (--prompt-cache-every, 0 = off), so another prompt
     // that shares only this one's beginning - the same document, another question - does not read it all again. A stop
-    // ends a part of the read, which costs about what a short prompt does (2.2 s on two Olares Ones with DeepSeek), so
+    // ends a part of the read, which costs about what a short prompt does (2.2 s for a model split over two Olares Ones), so
     // there are few and only in a read of kStrideLeast tokens or more: one near the end, on the last chunk edge that
     // leaves kStrideTail tokens for the question, and one every stride before it, where a read that was cut short resumes. Counted from where the read begins, so they fall on the model's chunks. Text only (a picture's
     // rows are read as one block), and none close to another stop.
