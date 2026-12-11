@@ -238,6 +238,8 @@ int QfnEngine::node_serve() {
     const std::string mine = node_hello("worker", node_shape), want = node_hello("master", node_shape);
     std::printf("INFO node worker ready on %s:%d\n", host.c_str(), listener->port());
     std::fflush(stdout);
+    // a master that comes back finds this worker free: between frames, a new connection on the listener takes the link
+    lo.wake_fd = listener->fd();
     for (;;) {
         std::string hello;
         std::unique_ptr<basalt::platform::NodeLink> link = listener->accept(lo, mine, hello, lerr);
