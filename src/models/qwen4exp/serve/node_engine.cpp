@@ -61,6 +61,7 @@ int QfnEngine::node_open() {
     basalt::platform::LinkOptions lo;
     lo.spin_us = o.node_spin_us;
     lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk; a dead one closes the link
+    lo.idle_ping_ms = 60000;   // between requests: a relay on the way (an Olares app's exposed port) drops a link quiet for 15 minutes
     // --node-back: the worker's answers come back on a connection it opens here once this one's is accepted
     std::unique_ptr<basalt::platform::NodeListener> back;
     if (!o.node_back.empty()) {
@@ -94,7 +95,9 @@ int QfnEngine::node_open() {
     }
     if (back) {
         std::string back_hello;
-        std::unique_ptr<basalt::platform::NodeLink> in = back->accept(lo, node_hello("master", node_shape), back_hello, lerr);
+        basalt::platform::LinkOptions li = lo;
+        li.idle_ping_ms = 0;   // this end only reads this connection: the worker keeps it alive from its side
+        std::unique_ptr<basalt::platform::NodeLink> in = back->accept(li, node_hello("master", node_shape), back_hello, lerr);
         if (!in || back_hello != want) {
             basalt::log::error("basalt node", "no return connection from the worker on %s: %s", o.node_back.c_str(),
                                in ? ("it says " + back_hello).c_str() : lerr.c_str());
@@ -257,6 +260,7 @@ int QfnEngine::node_serve() {
             (void) basalt::platform::parse_host_port(o.node_back, bh, bp);   // checked at start
             basalt::platform::LinkOptions bo = lo;
             bo.timeout_ms = 600000;   // its sends wait for the master as the master waits for this end; a refused connect fails at once
+            bo.idle_ping_ms = 60000;   // the return connection crosses the master's relay, which drops it when quiet as well
             std::unique_ptr<basalt::platform::NodeLink> out;
             for (int tries = 0; tries < 15 && !out; ++tries) {
                 out = basalt::platform::NodeLink::connect(bh, bp, bo, mine, back_hello, lerr);

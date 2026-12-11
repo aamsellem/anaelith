@@ -4786,6 +4786,7 @@ platform::NodeLink* DsModel::node_link(std::string& err) const {
     platform::LinkOptions lo;
     lo.spin_us = 200;
     lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk
+    lo.idle_ping_ms = 60000;   // between requests: a relay on the way (an Olares app's exposed port) drops a link quiet for 15 minutes
     std::string hello, lerr;
     const auto t0 = std::chrono::steady_clock::now();
     for (int tries = 0;; ++tries) {   // the worker listens once its own load is done
@@ -4982,6 +4983,8 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                               "share of the CPU experts and its launches", (unsigned long long) windows, busy_ms / (double) windows,
                               (double) (core::window_clock::side_gpu_wait.load() - gw0) / 1e6 / (double) windows,
                               (double) (core::window_clock::side_cpu.load() - sc0) / 1e6 / (double) windows);
+        if (const uint64_t pings = link->counts().pings_in; pings > 0)
+            basalt::log::info("basalt node", "worker: the master kept the link alive through its quiet spells with %llu pings", (unsigned long long) pings);
         if (shared_tier_[1].tier) shared_tier_[1].tier->report("node");   // this card's expert tier over the master's stay
     }
 }
