@@ -2,8 +2,8 @@
 // docs/architecture/two-node.md): the hand-off buffer and the link at start, and the worker's serving.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/file.hpp"
-#include "qfn_engine.hpp"
-#include "qfn_read.hpp"
+#include "engine.hpp"
+#include "prompt_read.hpp"
 #include "basalt/core/device_copy.hpp"
 
 #include <chrono>
@@ -26,7 +26,7 @@ std::string pack_words(const std::string& path) {
 // Before the verifier's init: its stage and hand-off buffer (one window's rows, page-locked and mapped, which the
 // stage's graph writes or reads through the device alias), and on the master the link to the worker, which the
 // verifier then takes as the chain's later stages.
-int QfnEngine::node_open() {
+int Engine::node_open() {
     const size_t hb = (size_t) basalt::kernels::kVerifyMaxT * (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
     float* hh = nullptr;
     float* hd = nullptr;
@@ -121,7 +121,7 @@ int QfnEngine::node_open() {
 
 // The worker's serving: one master at a time, and the next one after a master that left, so a master can restart
 // without the worker loading its half again.
-int QfnEngine::node_serve() {
+int Engine::node_serve() {
     std::string host, lerr;
     int port = 0;
     (void) basalt::platform::parse_host_port(o.node_listen, host, port);   // checked at start
@@ -148,7 +148,7 @@ int QfnEngine::node_serve() {
         return true;
     };
     w.zero = [this](std::string& e) { return zero_slot(node_slot_, e); };
-    // what the server does before a solo window (QfnEngine::solo_window): the round's adaptive swaps, a prompt's loan
+    // what the server does before a solo window (Engine::solo_window): the round's adaptive swaps, a prompt's loan
     // coming back, the pool's counters
     w.begin = [this](std::string& e) {
         // slot 0's windows run on the engine's own session, as one conversation's always did; another slot's on its view
@@ -162,7 +162,7 @@ int QfnEngine::node_serve() {
         drive.d.failed = false;
         return true;
     };
-    // a prompt part through the prompt path, as QfnEngine::slot_read prepares one and read_finish ends it
+    // a prompt part through the prompt path, as Engine::slot_read prepares one and read_finish ends it
     w.prompt_begin = [this](int64_t, int64_t n_tokens, std::string& e) {
         solo_leave(e);
         if (!finish_loan_return(true, e)) return false;
@@ -174,7 +174,7 @@ int QfnEngine::node_serve() {
         const size_t s = (size_t) node_slot_;
         make_view(rviews[s], node_slot_);
         sp.set_session(rviews[s]);
-        QfnRead rd(*this, &rviews[s], nullptr, 0);
+        PromptRead rd(*this, &rviews[s], nullptr, 0);
         loan_part_complete_ = false;
         return rd.lend(n_tokens, e);
     };

@@ -55,7 +55,6 @@ int sessions(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -481,7 +480,7 @@ int sessions(Context& context) {
                          (long long) (mtp_load_u >> 20), (long long) (free_b >> 20));
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, (pipe_want || basalt::core::exp_flag("pair_probe", 0) != 0) ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) {
+        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, basalt::core::exp_flag("pair_probe", 0) != 0 ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) {
             basalt::log::error("basalt generate", "%s%s (the draft layer's load needs %lld MiB; a smaller "
                                                  "--expert-cache or a larger --vram-reserve-mib leaves it room)",
                          err.c_str(), vram_free_note().c_str(), (long long) (mtp_load_u >> 20));
@@ -566,7 +565,7 @@ int sessions(Context& context) {
             return native_head.finish(e);
         });
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
-                     native_head.i8() != nullptr ? "int8 rows" : basalt::ggml_type_name((uint32_t) native_head.type()),
+                     native_head.i8p() != nullptr ? "int8 rows (bit planes)" : basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }

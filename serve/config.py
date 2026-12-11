@@ -13,6 +13,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
 
@@ -169,8 +170,7 @@ def config_dir(path: str) -> Path:
 def read_config(path: str) -> dict:
     """The file's object, of this format and version; ValueError for anything else."""
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = load_config_json(path)
     except OSError as e:
         raise ValueError(f"cannot read: {e.strerror or e}") from None
     except json.JSONDecodeError as e:
@@ -821,6 +821,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="file for persistent token counts (default: <config>.totals.json next to the config, and with several "
                          "models <config>.totals.<model>.json, the name lowercased with spaces dropped; "
                          "'none' disables)")
+    ap.add_argument("--health-loading", choices=("200", "503"), default="200",
+                    help="GET /health while a model loads (the start-up load, a swap, a wake): 200 (the default) answers 200 with "
+                         "\"loaded\": false and the load's percent, as the web page reads; 503 answers 503 with the same fields "
+                         "plus \"progress\" (0..1), \"message\" and a Retry-After, for a proxy in front that takes any 200 as ready")
     ap.add_argument("--totals-reset", action="store_true",
                     help="reset the persistent counters: move the current file to .prev.json and start fresh")
     ap.add_argument("--cost-in", type=cost_rate, default=0, metavar="USD",
