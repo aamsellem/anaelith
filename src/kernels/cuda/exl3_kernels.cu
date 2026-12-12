@@ -682,6 +682,11 @@ __global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
 // rate N and PairRow are block-uniform (0% warp divergence); N <= 42 (KIND=1, NW=2) and N >= 44 (KIND=2, NW=4)
 // execute concurrently across different SMs.
 constexpr int kMaxPairV8Buckets = 21;
+// Blocks of four warps an SM keeps for the PAIR1 row kernels: 6 lets them have 80 registers (8 held them to 64, which
+// spilled); measured at a 4096 x 2048 expert, 13 to 20 groups of 1-2 entries, the same bits: N 28 +2-4 %, N 36 even,
+// N 44 +6-8 %. (The kernels are bound by their decode instructions, not by memory: a software-pipelined variant that
+// loads the next half block during the decode was slower.)
+constexpr int kPairMinBlocks4 = 6;
 
 struct PairV8Bucket {
     int32_t off;       // cumulative group start in [0 .. total_groups)
@@ -842,7 +847,7 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_kernel(PairV8Args a) {
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? kPairMinBlocks4 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_kernel(PairV8Args a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
@@ -901,7 +906,7 @@ struct PairV8DevArgs {
 };
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? kPairMinBlocks4 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
     PairV8DevArgs a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
