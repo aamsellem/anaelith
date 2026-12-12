@@ -5,6 +5,7 @@
 // a peer that goes away or stays silent is an error with a reason rather than a hang.
 #include "basalt/platform/node_link.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -199,7 +200,8 @@ int main() {
         wopt.timeout_ms = 0;   // the worker waits for ever between frames, as a real one does
         wopt.wake_fd = l ? l->fd() : -1;
         std::unique_ptr<NodeLink> first_w, second_w, first_m, second_m;
-        std::thread t([&] { first_w = l->accept(wopt, "worker", saw, werr); });
+        std::string wsaw;   // each thread its own: the two ends' hellos land at once
+        std::thread t([&] { first_w = l->accept(wopt, "worker", wsaw, werr); });
         first_m = NodeLink::connect("127.0.0.1", l->port(), LinkOptions{}, "master", saw, e);
         t.join();
         bool ended = false;
@@ -221,6 +223,47 @@ int main() {
                            got[0] == 5 && got[1] == 6;
         check(l && ended && why.find("another node connected") != std::string::npos && moved,
               "a master that reconnects takes over a worker waiting on a quiet link");
+    }
+    {   // a quiet master pings; a worker waiting between frames skips the pings and reads the next frame in its place
+        std::string lerr, werr, saw, e;
+        std::unique_ptr<NodeListener> l = NodeListener::open("127.0.0.1", 0, lerr);
+        LinkOptions wopt;
+        wopt.timeout_ms = 0;
+        wopt.wake_fd = l ? l->fd() : -1;
+        LinkOptions mopt;
+        mopt.timeout_ms = 5000;
+        mopt.idle_ping_ms = 40;
+        std::unique_ptr<NodeLink> w, m;
+        std::string wsaw;
+        std::thread t([&] { w = l->accept(wopt, "worker", wsaw, werr); });
+        m = NodeLink::connect("127.0.0.1", l->port(), mopt, "master", saw, e);
+        t.join();
+        LinkFrame f;
+        uint8_t got[3] = {};
+        bool read = false;
+        std::thread reader([&] { read = w->recv_head(f, werr) && f.type == 7 && f.seq == 0 && f.bytes == 3 && w->recv_body(got, 3, werr); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));   // ten periods of quiet
+        const uint8_t three[3] = {1, 2, 3};
+        const bool sent = m && m->send(7, three, 3, e);
+        reader.join();
+        const auto mc = m->counts(), wc = w->counts();
+        check(sent && read && got[2] == 3 && mc.pings_out >= 3 && wc.pings_in == mc.pings_out && wc.frames_in == 1 && mc.frames_out == 1,
+              "a quiet link pings (" + std::to_string(mc.pings_out) + "), the reader skips them, frames keep their order" + e + werr);
+        // the pings and the sender take turns: frames sent while the pinger runs arrive whole and in order
+        bool all = true;
+        std::thread r2([&] {
+            for (int i = 0; i < 200 && all; ++i) {
+                LinkFrame g;
+                uint32_t v = 0;
+                all = w->recv_head(g, werr) && g.bytes == 4 && w->recv_body(&v, 4, werr) && v == (uint32_t) i;
+            }
+        });
+        for (uint32_t i = 0; i < 200; ++i) {
+            if (!m->send(8, &i, 4, e)) break;
+            if (i % 20 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));   // quiet long enough for pings in between
+        }
+        r2.join();
+        check(all && werr.empty() && m->counts().pings_out > mc.pings_out, "frames and pings interleave without mixing");
     }
     return failures;
 #endif

@@ -30,6 +30,11 @@ struct LinkOptions {
     /// A descriptor (a listener's) that, readable while a receive waits for a frame's header, ends that wait: a node
     /// that serves one peer at a time hands its link over to the one that connects next. -1: none.
     int wake_fd = -1;
+    /// A link that has sent nothing for this long sends a ping, a frame of the link's own that the other end's receive
+    /// skips: a relay on the way that drops a quiet connection keeps this one (an Olares app's exposed port goes
+    /// through envoy and the cluster's IPVS, which forgets a connection after 15 minutes without a packet, and the next
+    /// frame then finds the link closed). Sent from a thread of the link's own; 0: none.
+    int idle_ping_ms = 0;
 };
 
 /// A frame's header as the receiver sees it.
@@ -48,9 +53,11 @@ struct LinkPart {
 /// The frames a link has carried, for a report.
 struct LinkCounts {
     uint64_t frames_out = 0, bytes_out = 0, frames_in = 0, bytes_in = 0;
+    uint64_t pings_out = 0, pings_in = 0;   ///< the idle pings (LinkOptions::idle_ping_ms), in none of the above
 };
 
-/// One end of a link. Not thread-safe: one thread sends and one receives at a time (they may be two threads).
+/// One end of a link. Not thread-safe: one thread sends and one receives at a time (they may be two threads). The
+/// pings of `idle_ping_ms` leave from a thread of the link's own, which takes turns with the sender frame by frame.
 class NodeLink {
 public:
     virtual ~NodeLink() = default;

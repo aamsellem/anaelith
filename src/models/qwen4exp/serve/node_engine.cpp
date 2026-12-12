@@ -2,8 +2,8 @@
 // docs/architecture/two-node.md): the hand-off buffer and the link at start, and the worker's serving.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/file.hpp"
-#include "qfn_engine.hpp"
-#include "qfn_read.hpp"
+#include "engine.hpp"
+#include "prompt_read.hpp"
 #include "basalt/core/device_copy.hpp"
 
 #include <chrono>
@@ -26,7 +26,7 @@ std::string pack_words(const std::string& path) {
 // Before the verifier's init: its stage and hand-off buffer (one window's rows, page-locked and mapped, which the
 // stage's graph writes or reads through the device alias), and on the master the link to the worker, which the
 // verifier then takes as the chain's later stages.
-int QfnEngine::node_open() {
+int Engine::node_open() {
     const size_t hb = (size_t) basalt::kernels::kVerifyMaxT * (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
     float* hh = nullptr;
     float* hd = nullptr;
@@ -61,6 +61,7 @@ int QfnEngine::node_open() {
     basalt::platform::LinkOptions lo;
     lo.spin_us = o.node_spin_us;
     lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk; a dead one closes the link
+    lo.idle_ping_ms = 60000;   // between requests: a relay on the way (an Olares app's exposed port) drops a link quiet for 15 minutes
     // --node-back: the worker's answers come back on a connection it opens here once this one's is accepted
     std::unique_ptr<basalt::platform::NodeListener> back;
     if (!o.node_back.empty()) {
@@ -94,7 +95,9 @@ int QfnEngine::node_open() {
     }
     if (back) {
         std::string back_hello;
-        std::unique_ptr<basalt::platform::NodeLink> in = back->accept(lo, node_hello("master", node_shape), back_hello, lerr);
+        basalt::platform::LinkOptions li = lo;
+        li.idle_ping_ms = 0;   // this end only reads this connection: the worker keeps it alive from its side
+        std::unique_ptr<basalt::platform::NodeLink> in = back->accept(li, node_hello("master", node_shape), back_hello, lerr);
         if (!in || back_hello != want) {
             basalt::log::error("basalt node", "no return connection from the worker on %s: %s", o.node_back.c_str(),
                                in ? ("it says " + back_hello).c_str() : lerr.c_str());
@@ -118,7 +121,7 @@ int QfnEngine::node_open() {
 
 // The worker's serving: one master at a time, and the next one after a master that left, so a master can restart
 // without the worker loading its half again.
-int QfnEngine::node_serve() {
+int Engine::node_serve() {
     std::string host, lerr;
     int port = 0;
     (void) basalt::platform::parse_host_port(o.node_listen, host, port);   // checked at start
@@ -145,7 +148,7 @@ int QfnEngine::node_serve() {
         return true;
     };
     w.zero = [this](std::string& e) { return zero_slot(node_slot_, e); };
-    // what the server does before a solo window (QfnEngine::solo_window): the round's adaptive swaps, a prompt's loan
+    // what the server does before a solo window (Engine::solo_window): the round's adaptive swaps, a prompt's loan
     // coming back, the pool's counters
     w.begin = [this](std::string& e) {
         // slot 0's windows run on the engine's own session, as one conversation's always did; another slot's on its view
@@ -159,7 +162,7 @@ int QfnEngine::node_serve() {
         drive.d.failed = false;
         return true;
     };
-    // a prompt part through the prompt path, as QfnEngine::slot_read prepares one and read_finish ends it
+    // a prompt part through the prompt path, as Engine::slot_read prepares one and read_finish ends it
     w.prompt_begin = [this](int64_t, int64_t n_tokens, std::string& e) {
         solo_leave(e);
         if (!finish_loan_return(true, e)) return false;
@@ -171,7 +174,7 @@ int QfnEngine::node_serve() {
         const size_t s = (size_t) node_slot_;
         make_view(rviews[s], node_slot_);
         sp.set_session(rviews[s]);
-        QfnRead rd(*this, &rviews[s], nullptr, 0);
+        PromptRead rd(*this, &rviews[s], nullptr, 0);
         loan_part_complete_ = false;
         return rd.lend(n_tokens, e);
     };
@@ -238,6 +241,8 @@ int QfnEngine::node_serve() {
     const std::string mine = node_hello("worker", node_shape), want = node_hello("master", node_shape);
     std::printf("INFO node worker ready on %s:%d\n", host.c_str(), listener->port());
     std::fflush(stdout);
+    // a master that comes back finds this worker free: between frames, a new connection on the listener takes the link
+    lo.wake_fd = listener->fd();
     for (;;) {
         std::string hello;
         std::unique_ptr<basalt::platform::NodeLink> link = listener->accept(lo, mine, hello, lerr);
@@ -255,6 +260,7 @@ int QfnEngine::node_serve() {
             (void) basalt::platform::parse_host_port(o.node_back, bh, bp);   // checked at start
             basalt::platform::LinkOptions bo = lo;
             bo.timeout_ms = 600000;   // its sends wait for the master as the master waits for this end; a refused connect fails at once
+            bo.idle_ping_ms = 60000;   // the return connection crosses the master's relay, which drops it when quiet as well
             std::unique_ptr<basalt::platform::NodeLink> out;
             for (int tries = 0; tries < 15 && !out; ++tries) {
                 out = basalt::platform::NodeLink::connect(bh, bp, bo, mine, back_hello, lerr);

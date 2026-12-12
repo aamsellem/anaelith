@@ -898,18 +898,6 @@ public:
         return {};
     }
 
-    model::Result probe_env(program::ProbeEnv& env) override {
-        std::string e;
-        for (int c = clo_; c < chi_; ++c) {
-            core::OnDevice here(cs_[(size_t) c].dev);
-            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-            if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
-            cudaStreamSynchronize(stream_on(c));
-            t->probe_env(env);
-        }
-        return {};
-    }
-
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
 
@@ -953,21 +941,20 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
         bool any = false;
-        total = 0;
-        homes.clear();
-        routed.clear();
+        std::vector<uint8_t> pair_home;
+        std::vector<uint32_t> lookups;
         for (int c = clo_; c < chi_; ++c) {
             core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
-            int64_t c_total = 0;
-            std::vector<uint8_t> c_homes;
-            std::vector<uint32_t> c_routed;
-            t->expert_map(c_total, c_homes, c_routed);
-            total += c_total;
-            homes.insert(homes.end(), c_homes.begin(), c_homes.end());
-            routed.insert(routed.end(), c_routed.begin(), c_routed.end());
+            std::vector<uint8_t> c_home;
+            std::vector<uint32_t> c_look;
+            t->expert_pairs(c_home, c_look);
+            pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
+            lookups.insert(lookups.end(), c_look.begin(), c_look.end());
             any = true;
         }
+        total = (int64_t) pair_home.size();
+        core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
         return any;
     }
 
@@ -4786,6 +4773,7 @@ platform::NodeLink* DsModel::node_link(std::string& err) const {
     platform::LinkOptions lo;
     lo.spin_us = 200;
     lo.timeout_ms = 600000;   // a window on the worker may wait for experts off its disk
+    lo.idle_ping_ms = 60000;   // between requests: a relay on the way (an Olares app's exposed port) drops a link quiet for 15 minutes
     std::string hello, lerr;
     const auto t0 = std::chrono::steady_clock::now();
     for (int tries = 0;; ++tries) {   // the worker listens once its own load is done
@@ -4982,6 +4970,8 @@ int DsModel::node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessi
                               "share of the CPU experts and its launches", (unsigned long long) windows, busy_ms / (double) windows,
                               (double) (core::window_clock::side_gpu_wait.load() - gw0) / 1e6 / (double) windows,
                               (double) (core::window_clock::side_cpu.load() - sc0) / 1e6 / (double) windows);
+        if (const uint64_t pings = link->counts().pings_in; pings > 0)
+            basalt::log::info("basalt node", "worker: the master kept the link alive through its quiet spells with %llu pings", (unsigned long long) pings);
         if (shared_tier_[1].tier) shared_tier_[1].tier->report("node");   // this card's expert tier over the master's stay
     }
 }

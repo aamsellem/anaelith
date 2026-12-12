@@ -2,10 +2,13 @@
 #include "basalt/platform/node_link.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #if !defined(_WIN32)
@@ -39,7 +42,7 @@ public:
     bool recv_body(void* dst, size_t bytes, std::string& err) override { return in_->recv_body(dst, bytes, err); }
     LinkCounts counts() const override {
         const LinkCounts o = out_->counts(), i = in_->counts();
-        return {o.frames_out, o.bytes_out, i.frames_in, i.bytes_in};
+        return {o.frames_out, o.bytes_out, i.frames_in, i.bytes_in, o.pings_out, i.pings_in};
     }
     std::string peer() const override { return out_->peer() + " (back from " + in_->peer() + ")"; }
 
@@ -92,9 +95,11 @@ namespace {
 static_assert(std::endian::native == std::endian::little, "the link's header is written as the machine holds it");
 
 constexpr uint32_t kMagic = 0x4b4c4e42;       // "BNLK"
-constexpr uint16_t kVersion = 1;
-constexpr uint16_t kHello = 0xffff;           // the link's own frame; a caller's types stay below 0xff00
+constexpr uint16_t kVersion = 2;              // 2: pings (a version 1 end would read one as a stream out of step)
+constexpr uint16_t kHello = 0xffff;           // the link's own frames; a caller's types stay below 0xff00
+constexpr uint16_t kPing = 0xfffe;            // sent when the link has been quiet (LinkOptions::idle_ping_ms); skipped on receive
 constexpr uint64_t kHelloSeq = ~0ull;
+constexpr uint64_t kPingSeq = ~0ull - 1;      // a ping counts in neither direction's sequence
 constexpr uint64_t kHelloMax = 64 * 1024;
 constexpr uint64_t kPayloadMax = 1ull << 36;   // 64 GiB: a size past it is a stream out of step, not a frame
 
@@ -158,7 +163,22 @@ public:
         if (getpeername(fd_, reinterpret_cast<sockaddr*>(&a), &len) == 0) peer_ = name_of(a);
     }
     ~TcpLink() override {
+        if (pinger_.joinable()) {
+            {
+                std::lock_guard<std::mutex> g(stop_mu_);
+                stop_ = true;
+            }
+            stop_cv_.notify_all();
+            pinger_.join();
+        }
         if (fd_ >= 0) ::close(fd_);
+    }
+
+    // After the hellos: the thread that keeps a quiet link alive, if the options ask for one.
+    void start_pings() {
+        if (opt_.idle_ping_ms <= 0) return;
+        last_send_ms_ = now_ms();
+        pinger_ = std::thread([this] { ping_loop(); });
     }
 
     // Both ends say hello first and read the other's after: the two small frames cross in the socket buffers.
@@ -192,8 +212,10 @@ public:
             err = "frame types from 0xff00 are the link's own";
             return false;
         }
+        std::lock_guard<std::mutex> g(send_mu_);
         if (!write_frame(type, seq_out_, parts, n_parts, err)) return false;
         ++seq_out_;
+        last_send_ms_ = now_ms();
         return true;
     }
 
@@ -202,39 +224,45 @@ public:
             err = "the last frame's payload was not read whole";
             return false;
         }
-        if (opt_.wake_fd >= 0) {   // between frames: a node waiting on the listener takes this link's place
-            pollfd pf[2] = {{fd_, POLLIN, 0}, {opt_.wake_fd, POLLIN, 0}};
-            for (;;) {
-                const int r = ::poll(pf, 2, -1);
-                if (r < 0 && errno == EINTR) continue;
-                if (r < 0) {
-                    err = sys_error("the link's wait failed");
-                    return false;
-                }
-                if (pf[0].revents) break;   // a frame, or the link's end: read as always
-                if (pf[1].revents & POLLIN) {
-                    err = "another node connected while " + peer_ + " was quiet: the link passes to it";
-                    return false;
+        for (;;) {
+            if (opt_.wake_fd >= 0) {   // between frames: a node waiting on the listener takes this link's place
+                pollfd pf[2] = {{fd_, POLLIN, 0}, {opt_.wake_fd, POLLIN, 0}};
+                for (;;) {
+                    const int r = ::poll(pf, 2, -1);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r < 0) {
+                        err = sys_error("the link's wait failed");
+                        return false;
+                    }
+                    if (pf[0].revents) break;   // a frame, or the link's end: read as always
+                    if (pf[1].revents & POLLIN) {
+                        err = "another node connected while " + peer_ + " was quiet: the link passes to it";
+                        return false;
+                    }
                 }
             }
+            WireHead h{};
+            if (!read_exact(&h, sizeof h, err)) return false;
+            if (h.magic != kMagic || h.version != kVersion || h.bytes > kPayloadMax) {
+                err = "the stream from " + peer_ + " is out of step (a header that is not one)";
+                return false;
+            }
+            if (h.type == kPing && h.seq == kPingSeq && h.bytes == 0) {   // the other end kept a quiet link alive
+                ++n_.pings_in;
+                continue;
+            }
+            if (h.seq != seq_in_) {
+                err = "the stream from " + peer_ + " is out of step (frame " + std::to_string(h.seq) + " where " + std::to_string(seq_in_) + " was due)";
+                return false;
+            }
+            ++seq_in_;
+            ++n_.frames_in;
+            body_left_ = h.bytes;
+            f.type = h.type;
+            f.seq = h.seq;
+            f.bytes = h.bytes;
+            return true;
         }
-        WireHead h{};
-        if (!read_exact(&h, sizeof h, err)) return false;
-        if (h.magic != kMagic || h.version != kVersion || h.bytes > kPayloadMax) {
-            err = "the stream from " + peer_ + " is out of step (a header that is not one)";
-            return false;
-        }
-        if (h.seq != seq_in_) {
-            err = "the stream from " + peer_ + " is out of step (frame " + std::to_string(h.seq) + " where " + std::to_string(seq_in_) + " was due)";
-            return false;
-        }
-        ++seq_in_;
-        ++n_.frames_in;
-        body_left_ = h.bytes;
-        f.type = h.type;
-        f.seq = h.seq;
-        f.bytes = h.bytes;
-        return true;
     }
 
     bool recv_body(void* dst, size_t bytes, std::string& err) override {
@@ -248,7 +276,11 @@ public:
         return true;
     }
 
-    LinkCounts counts() const override { return n_; }
+    LinkCounts counts() const override {
+        LinkCounts c = n_;
+        c.pings_out = pings_.load();
+        return c;
+    }
     std::string peer() const override { return peer_; }
 
 private:
@@ -287,7 +319,7 @@ private:
                 }
             }
         }
-        if (type != kHello) {
+        if (type != kHello && type != kPing) {
             ++n_.frames_out;
             n_.bytes_out += h.bytes;
         }
@@ -340,11 +372,37 @@ private:
         return true;
     }
 
+    static int64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
+
+    // Wakes a few times per period; when nothing has left for `idle_ping_ms`, sends a ping between two of the sender's
+    // frames. A ping that fails ends the thread: the link is gone, and the sender's next frame says so.
+    void ping_loop() {
+        const int64_t period = opt_.idle_ping_ms;
+        const auto step = std::chrono::milliseconds(std::max<int64_t>(10, std::min<int64_t>(period / 4, 5000)));
+        std::unique_lock<std::mutex> lk(stop_mu_);
+        while (!stop_cv_.wait_for(lk, step, [this] { return stop_; })) {
+            if (now_ms() - last_send_ms_.load() < period) continue;
+            std::lock_guard<std::mutex> g(send_mu_);
+            if (now_ms() - last_send_ms_.load() < period) continue;   // the sender went first
+            std::string perr;
+            if (!write_frame(kPing, kPingSeq, nullptr, 0, perr)) return;
+            ++pings_;
+            last_send_ms_ = now_ms();
+        }
+    }
+
     int fd_ = -1;
     LinkOptions opt_;
     std::string peer_ = "?";
     uint64_t seq_out_ = 0, seq_in_ = 0, body_left_ = 0;
     LinkCounts n_;
+    std::mutex send_mu_;                    // one frame at a time on the socket: the sender's and the pinger's
+    std::atomic<int64_t> last_send_ms_{0};
+    std::atomic<uint64_t> pings_{0};
+    std::thread pinger_;
+    std::mutex stop_mu_;
+    std::condition_variable stop_cv_;
+    bool stop_ = false;
 };
 
 // Waits until `fd` is readable (an accept) or writable (a connect), up to the timeout. 1 ready, 0 timed out, -1 error.
@@ -378,6 +436,7 @@ public:
         }
         auto link = std::make_unique<TcpLink>(fd, opt);
         if (!link->greet(hello, peer_hello, err)) return nullptr;
+        link->start_pings();
         return link;
     }
 
@@ -438,6 +497,7 @@ std::unique_ptr<NodeLink> NodeLink::connect(const std::string& host, int port, c
         fcntl(fd, F_SETFL, flags);
         auto link = std::make_unique<TcpLink>(fd, opt);
         if (!link->greet(hello, peer_hello, err)) return nullptr;
+        link->start_pings();
         return link;
     }
     err = last;
