@@ -176,6 +176,8 @@ public:
         for (cudaStream_t s : br_)
             if (s) cudaStreamDestroy(s);
         for (void* p : allocs_) cudaFree(p);
+        for (void* p : {(void*) d_ptab_, (void*) d_descs_, d_dplan_})
+            if (p) cudaFree(p);
     }
 
     bool init(uint64_t extra_fixed, std::string& err) {
@@ -1015,6 +1017,7 @@ public:
     }
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
+        d_ids_dev_ = ids;   // the device plan reads the router's ids where they are
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
 
@@ -1072,6 +1075,10 @@ public:
             if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
             armed.peer = peer;
         }
+        // the experts the card holds run from a plan the card makes of the router's ids (no wait for the host); the host
+        // then plans only what the card's plan left out (fetched, CPU and read experts, or one whose slot changed)
+        const bool dplan = dev_plan_launch(il, tl, el, T, K, act_buf, st);
+        const unsigned long long* dmir = dplan ? h_ptab_.data() + (size_t) tl * (size_t) g_.n_expert : nullptr;
         const auto hp_a0 = std::chrono::steady_clock::now();
         await_ids(st, T * K);
         const auto hp_a1 = std::chrono::steady_clock::now();
@@ -1177,6 +1184,10 @@ public:
             int ng = 0, ne = 0;
             for (int i = 0; i < nu; ++i) {
                 if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                if (!fetched && dmir) {   // the card's plan ran it from the same blob: nothing left to do
+                    if (dmir[uniq[i]] == (unsigned long long) lk.dev[i]) continue;
+                    note_dev_plan_miss(il, uniq[i]);
+                }
                 const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
                 const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, n, g_.n_ff_exp);
                 ptr[ng] = (unsigned long long) lk.dev[i];
@@ -1359,6 +1370,98 @@ public:
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         sc_->ids_read = false;
         return true;
+    }
+
+    // BASALT_DEV_PLAN=1: the routed experts the card holds are planned on the card from the router's ids.
+    static bool dev_plan_env() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_DEV_PLAN");
+            return e != nullptr && std::atoi(e) > 0;
+        }();
+        return on;
+    }
+
+    // Whether layer tl's experts are all STQ PAIR1 (the device plan's kernels), their descriptors uploaded once.
+    bool dev_plan_layer(int tl, const ExpertLayer& el) {
+        const int ne = (int) g_.n_expert;
+        if (dp_ok_.empty()) dp_ok_.assign((size_t) g_.n_layers, -1);
+        int8_t& ok = dp_ok_[(size_t) tl];
+        if (ok >= 0) return ok == 1;
+        ok = 0;
+        if (ne <= 0 || ne > 1024) return false;
+        std::vector<kernels::Exl3ExpertDesc> d((size_t) ne);
+        for (int e = 0; e < ne; ++e) {
+            const int gt = el.gu_type_of(e), dt = el.d_type_of(e);
+            if (!kernels::cpu::stq_pair_supported(gt) || !kernels::cpu::stq_pair_supported(dt) ||
+                !kernels::exl3_expert_supported(gt, dt, g_.n_embd, g_.n_ff_exp))
+                return false;
+            d[(size_t) e] = kernels::exl3_expert_desc_pair1(gt, dt, g_.n_embd, g_.n_ff_exp);
+        }
+        const size_t LE = (size_t) g_.n_layers * (size_t) ne;
+        if (!d_ptab_) {
+            if (cudaMalloc((void**) &d_ptab_, LE * 8) != cudaSuccess || cudaMemset(d_ptab_, 0, LE * 8) != cudaSuccess ||
+                cudaMalloc((void**) &d_descs_, LE * sizeof(kernels::Exl3ExpertDesc)) != cudaSuccess ||
+                cudaMalloc(&d_dplan_, kDevPlanBytes) != cudaSuccess) {
+                basalt::log::error("deepseek41", "device expert plan: no room for its tables; the host plans every layer");
+                d_ptab_ = nullptr;
+                dp_ok_.assign((size_t) g_.n_layers, 0);
+                return false;
+            }
+            h_ptab_.assign(LE, 0ull);
+            basalt::log::info("deepseek41", "device expert plan: the card plans the experts it holds from the router's ids");
+        }
+        if (cudaMemcpy(d_descs_ + (size_t) tl * ne, d.data(), (size_t) ne * sizeof(kernels::Exl3ExpertDesc),
+                       cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+        ok = 1;
+        return true;
+    }
+
+    // Plans and launches the window's experts the card holds, behind the router on the stream. False: the host plans all.
+    bool dev_plan_launch(int il, int tl, const ExpertLayer& el, int T, int K, const void* act_buf, cudaStream_t st) {
+        if (!dev_plan_env() || !d_ids_dev_ || !el.has_per_expert() || !layer_is_exl3(el) || T * K > kDevPlanMaxEnt ||
+            tier_->peer_for(tl) != nullptr || !dev_plan_layer(tl, el))
+            return false;
+        // the card's table of layer tl follows the tier's slots (landed by pump above, as the lookup will find them)
+        const int ne = (int) g_.n_expert;
+        unsigned long long* mir = h_ptab_.data() + (size_t) tl * (size_t) ne;
+        unsigned long long* tab = d_ptab_ + (size_t) tl * (size_t) ne;
+        uint32_t pairs[3 * 128];
+        int np = 0;
+        for (int e = 0; e < ne; ++e) {
+            const unsigned long long p = (unsigned long long) tier_->dev_ptr(tl, e);
+            if (p == mir[e]) continue;
+            mir[e] = p;
+            pairs[3 * np] = (uint32_t) e;
+            pairs[3 * np + 1] = (uint32_t) p;
+            pairs[3 * np + 2] = (uint32_t) (p >> 32);
+            if (++np == 128) {
+                scatter_u64(pairs, np, tab, st);
+                np = 0;
+            }
+        }
+        if (np) scatter_u64(pairs, np, tab, st);
+        uint8_t* b = (uint8_t*) d_dplan_;
+        auto* gp = (unsigned long long*) b;
+        auto* gs = (int32_t*) (b + kLookupK * 8);
+        auto* gn = gs + kLookupK + 1;
+        auto* dst = gn + 1;
+        auto* tok = dst + kLookupK;
+        const int n_ent = T * K;
+        dev_expert_plan(d_ids_dev_, n_ent, K, tab, ne, gp, gs, gn, dst, tok, st);
+        kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, d_descs_ + (size_t) tl * ne, d_ids_dev_, gp, gs, gn,
+                                            dst, tok, n_ent, n_ent, (const float*) act_buf, ex_scr_, ex_rows_, st, 0,
+                                            g_.clamp_exp[(size_t) il]);
+        ++dp_layers_;
+        return true;
+    }
+
+    // An expert the host found on the card that the card's plan did not run from the same blob: the host runs it.
+    void note_dev_plan_miss(int il, int e) {
+        if (++dp_miss_ <= 8 || dp_miss_ % 10000 == 0)
+            basalt::log::info("deepseek41", "device expert plan: layer %d expert %d not in the card's table (%llu of %llu "
+                              "layer calls); the host runs it", il, e, (unsigned long long) dp_miss_,
+                              (unsigned long long) dp_layers_);
     }
 
     // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -1740,6 +1843,17 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
+    // the device expert plan (BASALT_DEV_PLAN): [layer * n_expert] the blob each expert has on the card (0: none) and its
+    // STQ descriptor, the host's copy of what it last wrote there, and the plan's arrays
+    static constexpr int kDevPlanMaxEnt = 128;
+    static constexpr size_t kDevPlanBytes = (size_t) kLookupK * 8 + (size_t) (3 * kLookupK + 2) * 4;
+    const int32_t* d_ids_dev_ = nullptr;
+    unsigned long long* d_ptab_ = nullptr;
+    kernels::Exl3ExpertDesc* d_descs_ = nullptr;
+    void* d_dplan_ = nullptr;
+    std::vector<unsigned long long> h_ptab_;
+    std::vector<int8_t> dp_ok_;
+    uint64_t dp_layers_ = 0, dp_miss_ = 0;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;

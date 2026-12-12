@@ -324,6 +324,11 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The main card's blob of (layer, e) when its slot holds it (landed), else null. Read-only: no stamp, no landing.
+    const uint8_t* dev_ptr(int layer, int e) const {
+        const int32_t s = res_[(size_t) layer * n_expert_ + e];
+        return s >= 0 ? slot_ptr(s) : nullptr;
+    }
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;

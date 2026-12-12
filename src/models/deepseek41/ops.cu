@@ -65,6 +65,64 @@ __global__ void k_put_words(const PutWords<N> s, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
+constexpr int kScatterPairs = 85;   // (i, lo, hi) triples a PutWords<256> launch carries
+
+__global__ void k_scatter_u64(const PutWords<kPutWords> s, unsigned long long* tab, int n) {
+    for (int j = threadIdx.x; j < n; j += blockDim.x)
+        tab[s.w[3 * j]] = (unsigned long long) (uint32_t) s.w[3 * j + 1] | ((unsigned long long) (uint32_t) s.w[3 * j + 2] << 32);
+}
+
+constexpr int kPlanMaxEnt = 512, kPlanMaxExpert = 1024;
+
+__global__ void __launch_bounds__(256) k_dev_expert_plan(const int32_t* __restrict__ ids, int n_ent, int K,
+                                                         const unsigned long long* __restrict__ tab, int n_expert,
+                                                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
+                                                         int32_t* ent_dst, int32_t* ent_tok) {
+    __shared__ int gid[kPlanMaxExpert];
+    __shared__ int ent_e[kPlanMaxEnt], ent_g[kPlanMaxEnt], cnt[kPlanMaxEnt];
+    __shared__ unsigned long long ent_p[kPlanMaxEnt];
+    for (int i = threadIdx.x; i < n_expert; i += blockDim.x) gid[i] = -1;
+    for (int r = threadIdx.x; r < n_ent; r += blockDim.x) {
+        const int e = ids[r];
+        ent_e[r] = e;
+        ent_p[r] = (e >= 0 && e < n_expert) ? tab[e] : 0ull;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    int ng = 0;
+    for (int r = 0; r < n_ent; ++r) {
+        if (!ent_p[r]) {
+            ent_g[r] = -1;
+            continue;
+        }
+        int g = gid[ent_e[r]];
+        if (g < 0) {
+            g = ng++;
+            gid[ent_e[r]] = g;
+            grp_ptr[g] = ent_p[r];
+            cnt[g] = 0;
+        }
+        ent_g[r] = g;
+        ++cnt[g];
+    }
+    int s = 0;
+    for (int g = 0; g < ng; ++g) {
+        grp_start[g] = s;
+        const int c = cnt[g];
+        cnt[g] = s;
+        s += c;
+    }
+    grp_start[ng] = s;
+    *n_groups = ng;
+    for (int r = 0; r < n_ent; ++r) {
+        const int g = ent_g[r];
+        if (g < 0) continue;
+        const int j = cnt[g]++;
+        ent_dst[j] = r;
+        ent_tok[j] = r / K;
+    }
+}
+
 __global__ void k_copy_rows(const float4* __restrict__ src, float4* __restrict__ dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
@@ -164,6 +222,22 @@ void put_words(const void* src, void* dst, int n_words, void* stream) {
         std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
         k_put_words<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
     }
+}
+
+void scatter_u64(const uint32_t* pairs, int n, unsigned long long* tab, void* stream) {
+    for (int j0 = 0; j0 < n; j0 += kScatterPairs) {
+        const int m = std::min(kScatterPairs, n - j0);
+        PutWords<kPutWords> s{};
+        std::memcpy(s.w, pairs + 3 * j0, (size_t) m * 12);
+        k_scatter_u64<<<1, 128, 0, (cudaStream_t) stream>>>(s, tab, m);
+    }
+}
+
+void dev_expert_plan(const int32_t* ids, int n_ent, int K, const unsigned long long* tab, int n_expert,
+                     unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
+                     int32_t* ent_tok, void* stream) {
+    k_dev_expert_plan<<<1, 256, 0, (cudaStream_t) stream>>>(ids, n_ent, K, tab, n_expert, grp_ptr, grp_start, n_groups,
+                                                            ent_dst, ent_tok);
 }
 
 void copy_rows(const float* src, float* dst, int n, void* stream) {
