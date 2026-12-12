@@ -7,6 +7,8 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
+#include <chrono>
+#include <cstdlib>
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -1070,7 +1072,32 @@ public:
             if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
             armed.peer = peer;
         }
+        const auto hp_a0 = std::chrono::steady_clock::now();
         await_ids(st, T * K);
+        const auto hp_a1 = std::chrono::steady_clock::now();
+        struct HostProfScope {   // BASALT_LAYER_PROF: where the host's share of a layer's routed experts goes
+            std::chrono::steady_clock::time_point a0, a1;
+            int nu = 0, fetched = 0;
+            bool cpu = false, reading = false;
+            ~HostProfScope() {
+                static const bool on = [] { const char* e = std::getenv("BASALT_LAYER_PROF"); return e != nullptr && std::atoi(e) > 0; }();
+                if (!on) return;
+                static double wait_ms = 0, after_ms = 0;
+                static unsigned long long calls = 0, quick = 0, cpu_n = 0, read_n = 0, fetch_n = 0, nu_sum = 0;
+                const double w = std::chrono::duration<double, std::milli>(a1 - a0).count();
+                wait_ms += w;
+                after_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a1).count();
+                quick += w < 0.005;
+                cpu_n += cpu; read_n += reading; fetch_n += fetched > 0; nu_sum += (unsigned long long) nu;
+                if (++calls % 20000 == 0)
+                    basalt::log::info("basalt node", "routed host: %llu layer calls, %.1f distinct experts; ms a call: waiting for the ids %.3f "
+                                      "(%.0f %% under 5 us: the card waits for the host), plan and launches %.3f; calls with CPU experts "
+                                      "%.2f %%, fetched %.2f %%, still read %.2f %%", calls, (double) nu_sum / (double) calls,
+                                      wait_ms / (double) calls, 100.0 * (double) quick / (double) calls, after_ms / (double) calls,
+                                      100.0 * (double) cpu_n / (double) calls, 100.0 * (double) fetch_n / (double) calls,
+                                      100.0 * (double) read_n / (double) calls);
+            }
+        } hp{hp_a0, hp_a1};
         if (std::FILE* tf = node_trace_file()) {
             std::fprintf(tf, "L %d %d %d", il, T, K);
             for (int r = 0; r < T * K; ++r) std::fprintf(tf, " %d", (int) h_ids_[r]);
@@ -1104,6 +1131,8 @@ public:
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
         const int n_fetched = tier_->fetch_rows(tl, lk, start);
+        hp.nu = nu;
+        hp.fetched = n_fetched;
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
         if (peer) {
@@ -1119,6 +1148,8 @@ public:
             reading = reading || lk.reading[i];
             on_peer = on_peer || lk.peer[i];
         }
+        hp.cpu = cpu;
+        hp.reading = reading;
         core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
