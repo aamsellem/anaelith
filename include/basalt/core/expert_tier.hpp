@@ -107,6 +107,9 @@ struct ExpertTierSpec {
     /// a machine whose bus carries one expert sooner than its CPU pool computes one. False: rounded down, a layer's single
     /// miss on the CPU, the way the first model ran them.
     bool bus_nearest = false;
+    /// A layer with at most this many pinned misses sends them all over the bus (a copy lands sooner than the pool computes
+    /// one expert, and a layer with any CPU expert waits for the pool); 0: the learned share decides, the way it ran.
+    int bus_all_upto = 0;
     /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
     /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
@@ -324,6 +327,11 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The main card's blob of (layer, e) when its slot holds it (landed), else null. Read-only: no stamp, no landing.
+    const uint8_t* dev_ptr(int layer, int e) const {
+        const int32_t s = res_[(size_t) layer * n_expert_ + e];
+        return s >= 0 ? slot_ptr(s) : nullptr;
+    }
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;

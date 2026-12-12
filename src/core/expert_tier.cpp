@@ -1753,6 +1753,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
     const float share = bus_share_[regime].load(std::memory_order_relaxed);
     int left = s_.bus_nearest ? core::policy::nearest_bus_count(np, nf, share) : core::policy::adaptive_bus_count(np, nf, share);
+    if (s_.bus_all_upto > 0 && np <= s_.bus_all_upto) left = np;   // a few misses: the bus copies them sooner than the pool computes one
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.

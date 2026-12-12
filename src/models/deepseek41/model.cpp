@@ -307,6 +307,11 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         const char* e = std::getenv("BASALT_TIER_BUS_NEAREST");
         s.bus_nearest = e != nullptr && *e != '\0' ? *e == '1' : node_role_ != 0;
         s.ram_whole = node_role_ != 0;   // its machine holds this card's tier alone
+        // A two-node run sends a layer's misses over the bus when there are at most 4 (two Ones, bench_think: the worker's
+        // layers with a CPU expert 6.7 -> 0.6 %, its routed experts 8.2 -> 7.1 ms a window, 74 -> 78 t/s);
+        // BASALT_TIER_BUS_ALL_UPTO=N says so for any run (0: the learned share alone).
+        s.bus_all_upto = node_role_ != 0 ? 4 : 0;
+        if (const char* ba = std::getenv("BASALT_TIER_BUS_ALL_UPTO"); ba != nullptr && *ba) s.bus_all_upto = std::max(0, std::atoi(ba));
         const char* hl = std::getenv("BASALT_TIER_HOMES_LEAST");
         s.homes_least = hl != nullptr && *hl != '\0' ? *hl == '1' : node_role_ != 0;
     }

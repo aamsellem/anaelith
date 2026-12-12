@@ -109,14 +109,7 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
-        if (node_ == 1 && node_windows_ > 0)
-            basalt::log::info("basalt node", "link: %llu windows, %.2f rows a window, %.2f ms this node's stage and send, %.2f ms a round trip of "
-                              "which %.2f ms the worker's window (frame read %.2f, start %.2f, layers and head launched %.2f, takes, draws and "
-                              "wait %.2f)", (unsigned long long) node_windows_, (double) node_rows_ / (double) node_windows_,
-                              node_stage0_ms_ / (double) node_windows_, node_trip_ms_ / (double) node_windows_,
-                              node_worker_ms_ / (double) node_windows_, node_prof_sum_[0] / (double) node_windows_,
-                              node_start_ms_ / (double) node_windows_, node_prof_sum_[1] / (double) node_windows_,
-                              node_prof_sum_[2] / (double) node_windows_);
+        link_print();
         if (node_ == 1 && node_pipe_n_ > 0) {
             std::string cal;
             for (int b = 0; b < 10; ++b)
@@ -125,13 +118,7 @@ public:
         }
         if (lprof_) {
             lprof_collect();
-            for (int b = 0; b < 2; ++b)
-                if (lp_n_[b] > 0)
-                    basalt::log::info("basalt node", "layer profile, windows of %s: %llu windows, %.2f rows; ms a window: expansion and norm "
-                                      "%.2f, attention %.2f, its mix %.2f, router %.2f, shared expert %.2f, routed experts %.2f",
-                                      b ? "several rows" : "one row", (unsigned long long) lp_n_[b], lp_rows_[b] / (double) lp_n_[b],
-                                      lp_sum_[b][0] / (double) lp_n_[b], lp_sum_[b][1] / (double) lp_n_[b], lp_sum_[b][2] / (double) lp_n_[b],
-                                      lp_sum_[b][3] / (double) lp_n_[b], lp_sum_[b][4] / (double) lp_n_[b], lp_sum_[b][5] / (double) lp_n_[b]);
+            lprof_print();
             for (cudaEvent_t e : lp_ev_) cudaEventDestroy(e);
         }
         if (node_ == 1 && chain_sent_ > 0)
@@ -4721,6 +4708,25 @@ private:
         }
         cudaEventRecord(lp_ev_[i], stream_);
     }
+    void link_print() const {
+        if (node_ == 1 && node_windows_ > 0)
+            basalt::log::info("basalt node", "link: %llu windows, %.2f rows a window, %.2f ms this node's stage and send, %.2f ms a round trip of "
+                              "which %.2f ms the worker's window (frame read %.2f, start %.2f, layers and head launched %.2f, takes, draws and "
+                              "wait %.2f)", (unsigned long long) node_windows_, (double) node_rows_ / (double) node_windows_,
+                              node_stage0_ms_ / (double) node_windows_, node_trip_ms_ / (double) node_windows_,
+                              node_worker_ms_ / (double) node_windows_, node_prof_sum_[0] / (double) node_windows_,
+                              node_start_ms_ / (double) node_windows_, node_prof_sum_[1] / (double) node_windows_,
+                              node_prof_sum_[2] / (double) node_windows_);
+    }
+    void lprof_print() const {   // BASALT_LAYER_PROF: also every 500 windows, as a run may end without the session's teardown
+        for (int b = 0; b < 2; ++b)
+            if (lp_n_[b] > 0)
+                basalt::log::info("basalt node", "layer profile, windows of %s: %llu windows, %.2f rows; ms a window: expansion and norm "
+                                      "%.2f, attention %.2f, its mix %.2f, router %.2f, shared expert %.2f, routed experts %.2f",
+                                      b ? "several rows" : "one row", (unsigned long long) lp_n_[b], lp_rows_[b] / (double) lp_n_[b],
+                                      lp_sum_[b][0] / (double) lp_n_[b], lp_sum_[b][1] / (double) lp_n_[b], lp_sum_[b][2] / (double) lp_n_[b],
+                                      lp_sum_[b][3] / (double) lp_n_[b], lp_sum_[b][4] / (double) lp_n_[b], lp_sum_[b][5] / (double) lp_n_[b]);
+    }
     void lprof_collect() {
         if (!lp_pending_) return;
         lp_pending_ = false;
@@ -4733,6 +4739,7 @@ private:
             }
         ++lp_n_[b];
         lp_rows_[b] += lp_R_;
+        if (lp_n_[b] % 500 == 0) { lprof_print(); link_print(); }
     }
     double node_pipe_ms_ = 0, node_pipe_skip_ms_ = 0, node_whole_ms_ = 0;
     uint64_t node_whole_n_ = 0;

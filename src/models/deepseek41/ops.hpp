@@ -26,6 +26,18 @@ constexpr int kPutWordsWide = 3072;
 /// never reads host memory, which a busy bus makes slow.
 void put_words(const void* src, void* dst, int n_words, void* stream);
 
+/// tab[i] = v for each of the `n` (i, v) pairs packed as words [i, low word of v, high word of v], as kernels whose
+/// parameters carry the pairs (the device reads no host memory).
+void scatter_u64(const uint32_t* pairs, int n, unsigned long long* tab, void* stream);
+
+/// The plan of a window's routed experts on the card: the entries r < n_ent of `ids` (token r / K) whose expert e has a
+/// blob in tab[e] (0: not on the card; an id < 0 has none). Groups go in the order of their expert's first entry, each
+/// with its entries in row order, as the host plans them: grp_ptr[g], grp_start[0..ng], *n_groups = ng, ent_dst (the
+/// entry's row r) and ent_tok. n_ent <= 512, n_expert <= 1024.
+void dev_expert_plan(const int32_t* ids, int n_ent, int K, const unsigned long long* tab, int n_expert,
+                     unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
+                     int32_t* ent_tok, void* stream);
+
 /// dst[0..n) = src[0..n) (n a multiple of 4, device rows to mapped host memory or back), as a kernel of one vector move
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);

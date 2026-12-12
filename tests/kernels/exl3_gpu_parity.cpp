@@ -749,8 +749,9 @@ int pair_v8_grouped_check(cudaStream_t s) {
 
 // Mixed-rate device-planned v8 decode benchmark (`exl3_expert_grouped_v8_dev` with PDL):
 // spans KIND=1 (N<=42) and KIND=2 (N>=44) around ~3.00 bpw avg at geometry `h x ff`.
-void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
-    constexpr int kMixN[5] = {40, 44, 48, 52, 56};   // mean N=48 (3.00 bpw), mixes KIND=1 and KIND=2
+void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, int fixed_n = 0) {
+    const int kMixN[5] = {fixed_n ? fixed_n : 40, fixed_n ? fixed_n : 44, fixed_n ? fixed_n : 48, fixed_n ? fixed_n : 52,
+                          fixed_n ? fixed_n : 56};   // mean N=48 (3.00 bpw), mixes KIND=1 and KIND=2; or one rate
     const int ne = groups * per;
     std::vector<cpu::NativeFmt> fmts((size_t) groups);
     std::vector<k::Exl3ExpertDesc> h_descs((size_t) groups);
@@ -855,10 +856,16 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
         return 1e3 * ms / it;
     };
     const double warm = time(1, 200), cold = time(rot, 200);
+    if (const char* dump = std::getenv("BENCH_DUMP")) {   // the outputs' bits, to compare two builds
+        std::vector<float> h_o((size_t) ne * (size_t) h);
+        CK(cudaMemcpy(h_o.data(), d_out, h_o.size() * 4, cudaMemcpyDeviceToHost));
+        const std::string path = std::string(dump) + "_" + std::to_string(groups) + "x" + std::to_string(per) + ".bin";
+        if (std::FILE* f = std::fopen(path.c_str(), "wb")) { std::fwrite(h_o.data(), 4, h_o.size(), f); std::fclose(f); }
+    }
     const double mb = (double) set_bytes / 1e6;
-    std::printf("bench PAIR1 v8_dev (%dx%d, mix ~3.00 bpw): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
+    std::printf("bench PAIR1 v8_dev (%dx%d, N %s): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
                 "cold over %.0f MB %.1f us (%.0f GB/s) of %.1f MB weights\n",
-                h, ff, groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot, cold, mb / cold * 1e3, mb);
+                h, ff, fixed_n ? std::to_string(fixed_n).c_str() : "mix 40-56", groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot, cold, mb / cold * 1e3, mb);
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_scr); cudaFree(d_out); cudaFree(d_descs);
@@ -870,6 +877,11 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
 int main(int argc, char** argv) {
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
+    if (argc > 4 && std::string(argv[1]) == "--bench-geo") {   // --bench-geo H FF N [groups per]...: one rate, a decode layer's shape
+        const int h = std::atoi(argv[2]), ff = std::atoi(argv[3]), n = std::atoi(argv[4]);
+        for (int a = 5; a + 1 < argc; a += 2) gpu_bench_pair_v8_dev(h, ff, std::atoi(argv[a]), std::atoi(argv[a + 1]), s, n);
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--bench") {
         cudaDeviceProp p;
         CK(cudaGetDeviceProperties(&p, 0));
