@@ -1,0 +1,404 @@
+"""Tool calls in model output: the call tags, tool_choice, parameter decoding and parse_tool_call."""
+from __future__ import annotations
+
+import functools
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+
+
+# ------------------------------------------------------------------------------------------------ output parser
+@dataclass
+class ToolCall:
+    name: str
+    arguments: dict
+    id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
+
+
+@dataclass
+class Event:
+    kind: str                     # "reasoning" | "content" | "tool_call"
+    text: str = ""
+    call: ToolCall | None = None
+
+
+THINK_END = "</think>"
+# How far back the quote of an escaped mention ("`\n</think>\n\n`") can sit from the tag.
+THINK_QUOTE_WINDOW = 4
+CALL_START = "<tool_call>"
+CALL_END = "</tool_call>"
+
+
+PARAM_END = "</parameter>"
+FUNC_END = "</function>"
+PARAM_START = "<parameter="
+FUNC_START = "<function="
+_QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+_PARAM_MARK = re.compile(r"<parameter=[^<>\s]+>|</parameter>")
+_DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
+_QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
+_APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a word ("it's", "don't")
+
+
+def _tail(text: str, tag: str) -> str:
+    """The end of `text` that may still be the start of `tag`: its last len(tag) - 1 characters."""
+    return text[len(text) - len(tag) + 1:] if len(tag) > 1 else ""
+
+
+class CallShape:
+    """The parameters a call may still write: the names its function declares (not known without a schema) and the
+    names written so far."""
+
+    def __init__(self, tool: dict | None = None):
+        self.declared = set(_tool_properties(tool)) or None
+        self.given: set[str] = set()
+
+    def follows(self, name: str) -> bool:
+        """A parameter of that name may come next."""
+        return name not in self.given and (self.declared is None or name in self.declared)
+
+
+def param_close(text: str, final: bool = False, name: str | None = None,
+                shape: CallShape | None = None, close: str = CALL_END) -> tuple[int, bool]:
+    """Find the closing tag that ends a parameter's value: the first one the call's structure follows (another
+    parameter or the function's end), with quoted calls and a reopened parameter kept inside the value.
+    -> (at, keep). at -1: none yet; -2: a candidate awaiting more output. keep: the tag is the value's own last text.
+
+    A value may quote a parameter (`<parameter=limit>25</parameter>`); the tag that closes the quoted one is the
+    value's. A model then often leaves out the real one and writes the structure straight after it: there the value
+    ends with the quoted tag (keep), when that tag does not start a line as a real one does. Where what follows a
+    quoted parameter's tag is not the call's own structure, the quoted text goes on: a parameter the function does
+    not declare or has already (`shape`), a function end the call's end does not follow.
+    `final` falls back to the first structural close. `close`: the call's end as the text spells it."""
+    at = text.find(PARAM_END)
+    fallback = -1
+    depth, counted = 0, 0       # quoted parameters open before `at`; how far the marks were counted
+    while at >= 0:
+        after = text[at + len(PARAM_END):].lstrip()
+        for m in _PARAM_MARK.finditer(text, counted, at):
+            depth = depth + 1 if m.group().startswith(PARAM_START) else max(0, depth - 1)
+        counted = at
+        kind = ""               # "wait": undecided; "ok": the call's structure; "odd": structure it cannot take
+        if after.startswith(PARAM_START):
+            gt = after.find(">")
+            if gt < 0:
+                kind = "wait"
+            elif name is None or after[len(PARAM_START):gt].strip() != name:
+                kind = "ok" if shape is None or shape.follows(after[len(PARAM_START):gt].strip()) else "odd"
+        elif after.startswith(FUNC_END):
+            kind = "ok"
+            tail = after[len(FUNC_END):].lstrip()
+            if depth > 0 and not tail.startswith(close):
+                # the function's end after a quoted parameter may be quoted as well: the call's own is the one the
+                # call's end follows
+                kind = "odd" if tail and not close.startswith(tail) else "ok" if final else "wait"
+        elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
+            kind = "wait"
+        if kind:
+            if len(_QUOTED_OPEN.findall(text, 0, at)) > text.count(FUNC_END, 0, at):
+                fallback = at if fallback < 0 else fallback
+            elif kind == "wait":
+                return (at, False) if final else (-2, False)
+            elif kind == "odd" and depth > 0:
+                fallback = at if fallback < 0 else fallback
+            else:
+                return at, depth > 0 and at > 0 and text[at - 1] != "\n"
+        at = text.find(PARAM_END, at + 1)
+    # An unclosed quoted function must not hide the enclosing call at end of output.
+    return (fallback, False) if final else ((-2, False) if fallback >= 0 else (-1, False))
+
+
+def param_end(text: str, final: bool = False, name: str | None = None, shape: CallShape | None = None,
+              close: str = CALL_END) -> int:
+    """Where the tag found by param_close starts (-1, -2 as there)."""
+    return param_close(text, final, name, shape, close)[0]
+
+
+def call_end(text: str, final: bool = False, schemas: dict | None = None, close: str = CALL_END) -> int:
+    """Where a call body ends: the `</tool_call>` (`close`, as the text spells it) after its own `</function>` (found
+    via param_end); -1: incomplete. A body not in the call format ends at the first close. `schemas`: the tools by
+    name."""
+    s = text.lstrip()
+    pos = len(text) - len(s)
+    if not s.startswith("<function="):
+        return text.find(close) if not "<function=".startswith(s) else -1
+    gt = text.find(">", pos)
+    if gt < 0:
+        return -1
+    shape = CallShape((schemas or {}).get(text[pos + len("<function="):gt]))
+    pos = gt + 1
+    while True:
+        rest = text[pos:]
+        s = rest.lstrip()
+        pos += len(rest) - len(s)
+        if s.startswith("<parameter="):
+            gt = text.find(">", pos)
+            if gt < 0:
+                return -1
+            pname = text[pos:gt].split("=", 1)[1].strip()
+            shape.given.add(pname)
+            end = param_end(text[gt + 1:], final=final, name=pname, shape=shape, close=close)
+            if end < 0:
+                return -1
+            pos = gt + 1 + end + len(PARAM_END)
+        elif s.startswith(FUNC_END):
+            rest = text[pos + len(FUNC_END):]
+            s = rest.lstrip()
+            if s.startswith(close):
+                return pos + len(FUNC_END) + len(rest) - len(s)
+            return -1 if close.startswith(s) else text.find(close, pos)
+        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s):
+            return -1
+        else:
+            return text.find(close, pos)
+
+
+def tool_choice_of(tool_choice) -> tuple[str, str | None]:
+    """A client's `tool_choice` in any API's shape -> ("auto" | "none" | "required" | "named", name).
+    OpenAI: "auto" / "none" / "required", {"type": "function", "function": {"name": N}} or the flat
+    {"type": "function", "name": N} (Responses, with an optional "namespace"); Anthropic: {"type": "auto" | "any" |
+    "none"} and {"type": "tool", "name": N}.  A value it does not know is a ValueError."""
+    if tool_choice is None:
+        return "auto", None
+    if isinstance(tool_choice, str):
+        if tool_choice in ("auto", "none", "required"):
+            return tool_choice, None
+    elif isinstance(tool_choice, dict):
+        kind = tool_choice.get("type")
+        if kind in ("auto", "none"):
+            return kind, None
+        if kind in ("any", "required"):
+            return "required", None
+        if kind in ("function", "tool", "custom"):
+            fn = tool_choice.get("function")
+            name = (fn.get("name") if isinstance(fn, dict) else None) or tool_choice.get("name")
+            if isinstance(name, str) and name:
+                space = tool_choice.get("namespace")
+                return "named", f"{space}.{name}" if isinstance(space, str) and space else name
+            raise ValueError("tool_choice: a named choice needs the tool's name")
+    raise ValueError(f"tool_choice: unsupported value {json.dumps(tool_choice)[:120]}; use auto, none, required "
+                     "(Anthropic: any) or a named tool")
+
+
+def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[list[dict] | None, str | None]:
+    """`tool_choice` -> (the tools to offer, the text that opens the call the reply must make or None).
+    "none" offers no tools.  There is no grammar: the server writes the opening itself, so the model can only go on
+    with a call.  "required" / Anthropic "any": any tool (the only one is named); a named tool: that one.  A forced
+    choice with no tools, or naming a tool the request lacks, is a ValueError."""
+    kind, name = tool_choice_of(tool_choice)
+    if kind == "none":
+        return None, None
+    if kind in ("auto", "none"):
+        return tools, None
+    names = [t.get("name") for t in tools or []]
+    if kind == "required":
+        if not names:
+            raise ValueError("tool_choice: required needs at least one tool in the request")
+        if len(names) == 1:
+            name = names[0]
+    elif name not in names:
+        raise ValueError(f"tool_choice: the request has no tool named {name!r}")
+    if opening is not None:
+        return tools, opening(name)
+    return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n")
+
+
+def _is_string_choice_union(schema: dict) -> bool:
+    """Match schema.cpp's finite string choices that can be written as raw tool text."""
+    forms = schema.keys() & {"oneOf", "anyOf"}
+    if len(forms) != 1 or schema.keys() - {"oneOf", "anyOf", "title", "description"}:
+        return False
+    form = next(iter(forms))
+    branches = schema[form]
+    if not isinstance(branches, list) or not branches:
+        return False
+    seen = set()
+    for branch in branches:
+        if (not isinstance(branch, dict) or branch.keys() - {"type", "enum", "const", "title", "description"}
+                or branch.get("type", "string") != "string" or ("enum" in branch) == ("const" in branch)):
+            return False
+        values = branch["enum"] if "enum" in branch else [branch["const"]]
+        if not isinstance(values, list) or not values:
+            return False
+        for value in values:
+            if (not isinstance(value, str) or not value or any(ord(c) < 32 or c in "\x7f<" for c in value)
+                    or (form == "oneOf" and value in seen)):
+                return False
+            seen.add(value)
+    return True
+
+
+def _text_kinds(schema) -> tuple[bool, bool]:
+    """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (an all-string
+    enum, finite string choices, type "string", a type list naming "string", or a union of plain strings and null),
+    and whether null is one of its types."""
+    if not isinstance(schema, dict):
+        return False, False
+    enum = schema.get("enum")
+    if isinstance(enum, list) and enum:
+        return all(isinstance(v, str) for v in enum), False
+    t = schema.get("type")
+    if isinstance(t, str):
+        return t == "string", t == "null"
+    if isinstance(t, list):
+        return "string" in t, "null" in t
+    if t is not None or any(k in schema for k in ("enum", "const", "properties", "items")):
+        return False, False
+    if _is_string_choice_union(schema):
+        return True, False
+    union = [schema[k] for k in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(k), list)]
+    if len(union) != 1 or not union[0] or ("allOf" in schema and len(union[0]) != 1):
+        return False, False
+    text = null = False
+    for b in union[0]:
+        bt = b.get("type") if isinstance(b, dict) else None
+        types = bt if isinstance(bt, list) else [bt]
+        if (not types or any(x not in ("string", "null") for x in types)
+                or any(k in b for k in ("enum", "const", "anyOf", "oneOf", "allOf", "properties", "items", "$ref"))):
+            return False, False
+        text = text or "string" in types
+        null = null or "null" in types
+    return text, null
+
+
+def _decode_param(value: str, schema) -> object:
+    """A parameter's raw text as its declared value: kept as text when the schema allows a string (`null` is None only
+    where null is a type), else JSON-decoded when it parses (text when it does not)."""
+    text, null = _text_kinds(schema)
+    if text:
+        return None if null and value.strip() == "null" else value
+    try:
+        return json.loads(value)
+    except ValueError:
+        pass
+    # A declared boolean written the Python way (True / False) is the boolean, not the text.
+    t = schema.get("type") if isinstance(schema, dict) else None
+    if (t == "boolean" or (isinstance(t, list) and "boolean" in t)) and value.strip() in ("True", "False"):
+        return value.strip() == "True"
+    return value
+
+
+def _deref(root: dict, schema):
+    """Follows local $ref links ("#/a/b") to the schema they name; None if one does not resolve."""
+    for _ in range(32):
+        ref = schema.get("$ref") if isinstance(schema, dict) else None
+        if not isinstance(ref, str):
+            return schema
+        if not ref.startswith("#/"):
+            return None
+        cur = root
+        for part in ref[2:].split("/"):
+            if isinstance(cur, dict):
+                cur = cur.get(part)
+            elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+                cur = cur[int(part)]
+            else:
+                return None
+        schema = cur
+    return schema
+
+
+def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
+    """The object variants of a oneOf/anyOf union, nested unions flattened."""
+    schema = _deref(root, schema)
+    if not isinstance(schema, dict) or depth > 8:
+        return
+    unions = [schema[k] for k in ("oneOf", "anyOf") if isinstance(schema.get(k), list)]
+    for alts in unions:
+        for alt in alts:
+            _union_variants(root, alt, out, depth + 1)
+    if not unions and isinstance(schema.get("properties"), dict):
+        out.append(schema)
+
+
+def _tool_properties(tool: dict | None) -> dict:
+    """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
+    properties of every variant, string enums united, as the tool-call grammar does."""
+    params = (tool or {}).get("parameters") or {}
+    props = params.get("properties") if isinstance(params, dict) else None
+    if props or not isinstance(params, dict):
+        return props or {}
+    variants = []
+    for k in ("oneOf", "anyOf"):
+        for alt in params.get(k) if isinstance(params.get(k), list) else []:
+            _union_variants(params, alt, variants)
+    merged = {}
+    for v in variants:
+        for name, prop in v["properties"].items():
+            value = _deref(params, prop)
+            value = value if value is not None else {}
+            cur = merged.get(name)
+            if cur is None:
+                merged[name] = value
+            elif cur == value:
+                continue
+            elif all(isinstance(s, dict) and isinstance(s.get("enum"), list)
+                     and all(isinstance(e, str) for e in s["enum"]) for s in (cur, value)):
+                merged[name] = dict(cur, enum=cur["enum"] + [e for e in value["enum"] if e not in cur["enum"]])
+            elif isinstance(cur, dict) and list(cur) == ["anyOf"]:
+                merged[name] = {"anyOf": cur["anyOf"] + ([value] if value not in cur["anyOf"] else [])}
+            else:
+                merged[name] = {"anyOf": [cur, value]}
+    return merged
+
+
+def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+    """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
+    (without a schema: when they parse as JSON objects, arrays, numbers or booleans)."""
+    body = body.strip()
+    if not body.startswith("<function=") or ">" not in body:
+        raise ValueError("malformed tool call: " + body[:80])
+    name = body[len("<function="):body.index(">")]
+    rest = body[body.index(">") + 1:]
+    props = _tool_properties(schema)
+    shape = CallShape(schema)
+    args = {}
+    while "<parameter=" in rest:
+        rest = rest[rest.index("<parameter=") + len("<parameter="):]
+        pname = rest[:rest.index(">")]
+        rest = rest[rest.index(">") + 1:]
+        shape.given.add(pname.strip())
+        prop = props.get(pname)
+        keep_reopen = prop is None or _text_kinds(prop)[0]
+        # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
+        # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
+        # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
+        end, keep = param_close(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None,
+                                shape=shape)
+        end = end if end < len(rest) else -1
+        value = rest[:end + (len(PARAM_END) if keep else 0)] if end >= 0 else rest
+        rest = rest[end + len(PARAM_END):] if end >= 0 else ""
+        if value.startswith("\n"):
+            value = value[1:]
+        if value.endswith("\n"):
+            value = value[:-1]
+        args[pname] = _decode_param(value, props.get(pname))
+    return ToolCall(name=name, arguments=args)
+
+
+@functools.lru_cache(maxsize=64)
+def _hold_prefixes(tags: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+    """Proper non-empty prefixes of `tags`, grouped by their last character and ordered longest first."""
+    buckets: dict[str, set[str]] = {}
+    for tag in tags:
+        for n in range(1, len(tag)):
+            p = tag[:n]
+            buckets.setdefault(p[-1], set()).add(p)
+    return {ch: tuple(sorted(ps, key=len, reverse=True)) for ch, ps in buckets.items()}
+
+
+def hold_back(text: str, tags: tuple[str, ...]) -> int:
+    """Length of the longest suffix of `text` that is a proper prefix of one of `tags`: what a streaming parser holds
+    back until it knows whether a tag follows."""
+    if not text or not tags:
+        return 0
+    if not isinstance(tags, tuple):
+        tags = tuple(tags)
+    prefixes = _hold_prefixes(tags).get(text[-1])
+    if prefixes is None:
+        return 0
+    for p in prefixes:
+        if text.endswith(p):
+            return len(p)
+    return 0

@@ -697,7 +697,7 @@ public:
                                       r.total_tokens, plan_tokens, r.more ? 1 : 0, plan_tokens <= prefillp::kShortPrompt ? 1 : 0, prefill_ ? 1 : 0);
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) lend_tiers();
+                if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
@@ -722,8 +722,12 @@ public:
                     if (lend_log) basalt::log::info("basalt stq", "the read's workspaces did not fit beside the tier (%s): the tier is lent", err.c_str());
                     err.clear();
                     short_prompt_ = false;
-                    lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    lend_tiers(prefill_lend_bytes(plan_tokens));
+                    if (!make_prefill_fit(plan_tokens, err)) {
+                        err.clear();
+                        lend_tiers();
+                        if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    }
                 }
                 if (split_) prefill_->open_split_shares(plan_tokens);
                 prefill_->progress = r.progress;
@@ -1246,8 +1250,12 @@ public:
         if (!prefill_ && !make_prefill_fit(n_rows, err) && !(short_prompt_ && borrow_for_short_read(n_rows))) {
             err.clear();
             short_prompt_ = false;
-            lend_tiers();
-            if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
+            lend_tiers(prefill_lend_bytes(n_rows));
+            if (!make_prefill_fit(n_rows, err)) {
+                err.clear();
+                lend_tiers();
+                if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
+            }
         }
         if (split_) prefill_->open_split_shares(n_rows);
         tap_features();
@@ -1306,11 +1314,19 @@ public:
             if (drafter_) drafter_->forget_from(dwin_, keep);
         }
     }
+    uint64_t kv_floor_bytes(int card, int64_t positions) const override {
+        return card >= 0 && card < nc_ ? op_[(size_t) card]->kv_floor_bytes(positions) : 0;
+    }
+    uint64_t kv_floor_after(int card) const override {
+        return card >= 0 && card < nc_ && op_[(size_t) card] ? op_[(size_t) card]->kv_floor_after() : 0;
+    }
     std::string kv_pool_line() const override {
         char line[200];
         const core::KvPool& p = m_.kv_pool(0).pool;
+        uint64_t backed = 0;
+        for (const CardKv& c : kv_by_card()) backed += c.bytes;
         std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                      (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+                      (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
         return line;
     }
     // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
@@ -1338,11 +1354,18 @@ public:
             t->grow();
         }
     }
-    int64_t kv_bytes() const override {
-        uint64_t n = 0;
+    // each live card's KV (a two-node run: this node's cards only)
+    std::vector<CardKv> kv_by_card() const override {
+        std::vector<CardKv> out;
         for (int c = clo_; c < chi_; ++c)
-            if (op_[(size_t) c]) n += op_[(size_t) c]->kv_backing();
-        return (int64_t) n;
+            if (op_[(size_t) c]) out.push_back({m_.card_device(c), op_[(size_t) c]->kv_backing()});
+        return out;
+    }
+    std::vector<CardKv> kv_unmapped_by_card() const override {
+        std::vector<CardKv> out;
+        for (int c = clo_; c < chi_; ++c)
+            if (const uint64_t held = m_.kv_pool(c).reservoir.free_bytes(); held > 0) out.push_back({m_.card_device(c), held});
+        return out;
     }
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
@@ -3051,12 +3074,24 @@ private:
         return false;
     }
 
+    uint64_t prefill_lend_bytes(int tokens) const {
+        const prefillp::Dims d = m_.prompt_dims();
+        int c = prefillp::kMaxChunk;
+        while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
+        return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    }
+
     // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
-    void lend_tiers() {
+    // When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
+    // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
+    void lend_tiers(uint64_t need_bytes = 0) {
         std::string te;
         for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
-            if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_all();
+            if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
+                if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+                t->lend_all();
+            }
         }
     }
     bool ensure_positions(int64_t positions, std::string& err) {

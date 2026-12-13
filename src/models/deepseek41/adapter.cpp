@@ -9,6 +9,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/node_link.hpp"
@@ -76,70 +77,48 @@ public:
 
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
-    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    // the compressed caches always back from each card's pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) {}
-        else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
-        else if (a == "--prompt-cache-every") o.prompt_cache_stride = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
-        else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--kv") o.kv = args.next("--kv");
-        else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
-        else if (a == "--draft-experts") o.draft_experts = std::atoi(args.next("--draft-experts"));
-        else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-        // A two-node run (docs/architecture/two-node.md), the flags Flash-Next's engine takes. The model and its sessions
-        // read the run from the environment (BASALT_NODE_ROLE, _CUT, _PEER, _LISTEN, _PIPE), which a flag sets over.
-        else if (a == "--node-role") {
-            const std::string v = args.next("--node-role");
-            if (v != "master" && v != "worker") {
-                basalt::log::error("basalt deepseek41", "--node-role %s: master or worker", v.c_str());
-                code = 2;
-            }
-            ::setenv("BASALT_NODE_ROLE", v.c_str(), 1);
-        } else if (a == "--node-peer" || a == "--node-listen") {
-            const std::string v = args.next(a.c_str());
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int& code) const override {
+        using model::Flag;
+        const std::string v = value.text != nullptr ? value.text : "";
+        switch (row.id) {
+        case Flag::draft_experts: o.draft_experts = (int) value.number; break;
+        // anaelith: a long prompt's stops every N fresh tokens (request_prefill.cpp)
+        case Flag::prompt_cache_every: o.prompt_cache_stride = value.number; break;
+        // anaelith: a two-node run (docs/architecture/two-node.md). The model and its sessions read the run from the
+        // environment (BASALT_NODE_ROLE, _CUT, _PEER, _LISTEN, _CHAIN, _PIPE), which a flag sets over.
+        case Flag::node_role: ::setenv("BASALT_NODE_ROLE", v.c_str(), 1); break;
+        case Flag::node_peer:
+        case Flag::node_listen: {
+            const bool peer = row.id == Flag::node_peer;
             std::string host;
             int port = 0;
             if (!platform::parse_host_port(v, host, port)) {
-                basalt::log::error("basalt deepseek41", "%s %s: %s", a.c_str(), v.c_str(),
-                                   a == "--node-peer" ? "HOST:PORT, the worker's address" : "ADDR:PORT, where the worker listens");
+                basalt::log::error("basalt deepseek41", "%s %s: %s", row.name, v.c_str(),
+                                   peer ? "HOST:PORT, the worker's address" : "ADDR:PORT, where the worker listens");
                 code = 2;
             }
-            ::setenv(a == "--node-peer" ? "BASALT_NODE_PEER" : "BASALT_NODE_LISTEN", v.c_str(), 1);
-        } else if (a == "--node-cut") {
-            const std::string v = args.next("--node-cut");
-            if (std::atoi(v.c_str()) != kNodeCut) {
-                basalt::log::error("basalt deepseek41", "--node-cut %s: a two-node run of this model cuts before layer %d (the layers "
-                                   "above read that layer's compressed rows)", v.c_str(), kNodeCut);
-                code = 2;
-            }
-            ::setenv("BASALT_NODE_CUT", v.c_str(), 1);
-        } else if (a == "--node-chain") {
-            const std::string v = args.next("--node-chain");
-            if (v != "off" && v != "on") {
-                basalt::log::error("basalt deepseek41", "--node-chain %s: on (the default) or off", v.c_str());
-                code = 2;
-            }
-            ::setenv("BASALT_NODE_CHAIN", v == "on" ? "1" : "0", 1);
-        } else if (a == "--node-pipe") {
-            const std::string v = args.next("--node-pipe");
-            if (v != "off" && v != "on" && v != "auto") {
-                basalt::log::error("basalt deepseek41", "--node-pipe %s: off, on (every window of drafts leaves in two parts) or auto "
-                                   "(when the drafter doubts its first draft)", v.c_str());
-                code = 2;
-            }
-            ::setenv("BASALT_NODE_PIPE", v == "on" ? "1" : v == "auto" ? "2" : "0", 1);
+            ::setenv(peer ? "BASALT_NODE_PEER" : "BASALT_NODE_LISTEN", v.c_str(), 1);
+            break;
         }
-        else return false;
+        case Flag::node_cut:
+            if (value.number != kNodeCut) {
+                basalt::log::error("basalt deepseek41", "--node-cut %lld: a two-node run of this model cuts before layer %d (the "
+                                   "layers above read that layer's compressed rows)", (long long) value.number, kNodeCut);
+                code = 2;
+            }
+            ::setenv("BASALT_NODE_CUT", std::to_string(value.number).c_str(), 1);
+            break;
+        case Flag::node_chain: ::setenv("BASALT_NODE_CHAIN", v == "on" ? "1" : "0", 1); break;
+        case Flag::node_pipe: ::setenv("BASALT_NODE_PIPE", v == "on" ? "1" : v == "auto" ? "2" : "0", 1); break;
+        default: return false;
+        }
         return true;
     }
 
@@ -156,10 +135,6 @@ public:
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
-            return 2;
-        }
-        if (!o.kv_pool) {
-            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
             return 2;
         }
         if (const char* role = std::getenv("BASALT_NODE_ROLE"); role != nullptr && *role) {
