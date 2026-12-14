@@ -368,7 +368,7 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
 
 /// The same split rounded to the nearest count instead of down, for a machine whose bus carries one expert sooner than
 /// its CPU pool computes one (a laptop CPU beside a PCIe 5.0 x16 link): a layer's single miss goes over the bus, and with
-/// a share of 0.85 every miss of a layer does up to three. The CPU still keeps every file-backed miss.
+/// a share of 0.95 (kBusShareMax) every miss of a layer does up to nine. The CPU still keeps every file-backed miss.
 inline int nearest_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;

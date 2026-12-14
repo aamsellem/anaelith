@@ -118,8 +118,10 @@ int main() {
         }
     CHECK(nearest_bus_count(1, 0, kBusShareInit) == 1);
     CHECK(nearest_bus_count(1, 0, kBusShareMin) == 0);
-    CHECK(nearest_bus_count(3, 0, kBusShareMax) == 3);   // 2.55 rounds up: every miss of the layer over the bus
-    CHECK(nearest_bus_count(4, 0, kBusShareMax) == 3);
+    CHECK(nearest_bus_count(3, 0, kBusShareMax) == 3);   // 2.85 rounds up: every miss of the layer over the bus
+    CHECK(nearest_bus_count(4, 0, kBusShareMax) == 4);   // and 3.8 too, since upstream's ceiling went from 0.85 to 0.95
+    CHECK(nearest_bus_count(9, 0, kBusShareMax) == 9);
+    CHECK(nearest_bus_count(12, 0, kBusShareMax) == 11);
     CHECK(nearest_bus_count(2, 2, kBusShareMax) == 2);   // the file-backed misses stay with the CPU
     CHECK(nearest_bus_count(0, 5, kBusShareMax) == 0);
 

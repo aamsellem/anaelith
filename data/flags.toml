@@ -212,7 +212,7 @@ vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flas
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
 prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 16384, models = ["qwen4exp", "deepseek41"]}
-prompt-cache-every.help = "--serve: also checkpoint every N fresh prompt tokens (default {default}, 0 = off);\na model may stop near a long prompt's end and every N tokens (DeepSeek: 131072)"
+prompt-cache-every.help = "--serve: also checkpoint every N fresh prompt tokens (default {default}, 0 = off);\na model may stop near a long prompt's end and every N tokens of its own choice"
 prompt-cache-every.doc = {type = "tokens", default = "16384 (`0` = off)", text = "Flash-Next only. Also checkpoint every N freshly read tokens (RAM only)."}
 turn-token.flag = {value = "ID", type = "i64", default = -1}
 turn-token.help = "--serve: the token that opens a chat turn (default the pack's)"
@@ -249,7 +249,7 @@ route-tail-skip.doc = {type = "`true` or 1 to k-1 (k: the model's routed experts
 route-prior.flag = {value = "[LAMBDA]", form = "optional", type = "custom", models = ["qwen4exp", "deepseek41", "hy4flash", "ernie55"]}
 route-prior.help = "MoE models that take it (docs/configuration): a decode window picks its k\nexperts as if each one a GPU holds had LAMBDA added to its router logit; the\nweights stay the router's.  Faster, but LESS ACCURATE than the model\n(docs/precision/quality.md#lossy-routing-flags).\nLAMBDA in (0, 16], higher routes harder toward held experts; the flag alone = the\nmodel's own value (docs/configuration).  Default off (exact)"
 route-prior.doc = {type = "`true` or 0 to 16", default = "off", text = "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"}
-node-role.flag = {value = "master|worker", type = "choice", choices = ["master", "worker"], default = "", error = "--node-role: master or worker", models = ["qwen4exp", "deepseek41"]}
+node-role.flag = {value = "master|worker", type = "choice", choices = ["master", "worker"], error = "--node-role: master or worker", models = ["qwen4exp", "deepseek41"]}
 node-role.help = "two machines, one model (docs/architecture/two-node.md): the master runs the\nfirst layers, the drafter and the server; the worker the layers from the cut, the\nhead and the sampling.  Each holds its own layers' experts in its VRAM and RAM"
 node-peer.flag = {value = "HOST:PORT", type = "string", models = ["qwen4exp", "deepseek41"]}
 node-peer.help = "the master's: the worker's address"

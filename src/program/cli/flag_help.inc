@@ -113,7 +113,7 @@
 "                       whole --max-context, and the batch windows are sized for N: more costs more\n"
 "                       memory at start. A model of one slot takes no slot flag\n"
 "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off);\n"
-"                       a model may stop near a long prompt's end and every N tokens (DeepSeek: 131072)\n"
+"                       a model may stop near a long prompt's end and every N tokens of its own choice\n"
 "  --turn-token ID      --serve: the token that opens a chat turn (default the pack's)\n"
 "  --tail-role-token ID --serve: a turn of this role right before the last turn is left out of\n"
 "                       the conversation checkpoint (a trailing effort turn; default -1 = off)\n"

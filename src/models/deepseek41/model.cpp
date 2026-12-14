@@ -229,9 +229,6 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     core::ExpertTierSpec s;
     s.area = "basalt deepseek41";
     s.name = "deepseek41";
-    // the copies' arena in segments, so a short prompt read borrows the room its workspaces need and the other copies
-    // keep their experts (ExpertTier::lend) instead of the whole tier going (lend_all)
-    s.lend_segment = 256ull << 20;
     s.n_layers = n;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
@@ -315,6 +312,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // card's copies a plain least-recently-used cache
     if (const char* e = std::getenv("BASALT_TIER_VICTIM_HALF_LIFE"); e != nullptr && *e) s.victim_half_life = std::max(0, std::atoi(e));
     if (const char* e = std::getenv("BASALT_TIER_ADMIT_MARGIN"); e != nullptr && *e) s.admit_margin = std::max(0, std::atoi(e));
+    // the copies' arena in segments (upstream's 128 MiB; the fork's 256 MiB went with one-088's merge): a long prompt
+    // lends part of the tier, and a short prompt read borrows the room its workspaces need while the other copies keep
+    // their experts (ExpertTier::lend, Session::borrow_for_short_read) instead of the whole tier going (lend_all)
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);

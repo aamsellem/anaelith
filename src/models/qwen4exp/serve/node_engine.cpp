@@ -174,7 +174,7 @@ int Engine::node_serve() {
         const size_t s = (size_t) node_slot_;
         make_view(rviews[s], node_slot_);
         sp.set_session(rviews[s]);
-        PromptRead rd(*this, &rviews[s], nullptr, 0);
+        PromptRead rd(*this, &rviews[s], nullptr, 0, node_slot_);
         loan_part_complete_ = false;
         return rd.lend(n_tokens, e);
     };
