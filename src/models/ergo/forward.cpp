@@ -139,6 +139,10 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
                 !(L.sh_down = tensor(p, b + "ffn_down_shexp.weight", &L.sh_down_t, err)))
                 return false;
             const ExpertLayer& E = p.experts[(size_t) l];
+            if (E.n_expert != ne) {
+                err = "ergo: this pack holds no experts for block " + std::to_string(l) + " (a node's pack of other blocks)";
+                return false;
+            }
             L.L = kernels::native_expert_layout_relu2(E.up_type, E.d_type, n, g_.n_ff_exp);
             if (L.L.bytes != E.blob_bytes || !kernels::native_expert_supported(E.up_type, E.d_type, n, g_.n_ff_exp)) {
                 err = "ergo: layer " + std::to_string(l) + "'s experts are not a layout the card runs";

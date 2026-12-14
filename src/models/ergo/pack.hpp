@@ -59,7 +59,8 @@ struct Pack {
 
 /// The geometry from a pack's meta.gguf_kv; false with `err` when it is incomplete or one this engine does not run.
 bool read_geometry(const core::Json& kv, Geometry& g, std::string& err);
-/// The experts.layout text ("layer up_type d_type offset blob_bytes n_expert" lines) against the geometry.
+/// The experts.layout text ("layer up_type d_type offset blob_bytes n_expert" lines) against the geometry; a routed
+/// block it does not list holds no experts in this pack (n_expert 0: a node's pack of a two-node run).
 bool read_layout(const std::string& text, const Geometry& g, std::vector<ExpertLayer>& out, std::string& err);
 /// Opens the pack and fills `p`. False with `err` when it is not an Ergo pack or is malformed.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

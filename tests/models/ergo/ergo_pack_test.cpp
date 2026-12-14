@@ -59,7 +59,8 @@ int main() {
     const std::string layout = "# experts ergo v1\n1 16 16 0 100 4\n2 16 10 400 90 3\n3 16 16 670 100 8\n";
     check(ergo::read_layout(layout, g, L, err), err.c_str());
     check(L[2].d_type == 10 && L[2].n_expert == 3 && L[3].offset == 670 && L[0].n_expert == 0, "layout lines");
-    check(!ergo::read_layout("1 16 16 0 100 4\n2 16 10 400 90 3\n", g, L, err), "a missing layer");
+    check(ergo::read_layout("1 16 16 0 100 4\n2 16 10 400 90 3\n", g, L, err) && L[3].n_expert == 0,
+          "a block a node's pack leaves out holds no experts");
     check(!ergo::read_layout(layout + "0 16 16 0 100 0\n", g, L, err), "experts for the dense layer");
     check(!ergo::read_layout("1 16 16 0 100 5\n2 16 10 400 90 3\n3 16 16 670 100 8\n", g, L, err), "a count off");
     std::printf("ergo_pack_test: %d failures\n", failures);

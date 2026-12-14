@@ -93,11 +93,8 @@ bool read_layout(const std::string& text, const Geometry& g, std::vector<ExpertL
         out[(size_t) l] = {(int) ut, (int) dt, (int) n, off, by};
         seen[(size_t) l] = true;
     }
-    for (int l = g.n_dense; l < g.n_layers; ++l)
-        if (!seen[(size_t) l]) {
-            err = "experts.layout lists no experts for layer " + std::to_string(l);
-            return false;
-        }
+    // a pack made for one node of a two-node run holds the experts of its blocks only (tools/convert/ergo_span_pack.py):
+    // a block it does not list reads as holding none, and a span that runs it is refused at load
     return true;
 }
 
