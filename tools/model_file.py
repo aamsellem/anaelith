@@ -28,6 +28,7 @@ HEADER = struct.Struct("<8sIIQ40s")           # 64 bytes
 ENTRY = struct.Struct("<64sQQ32s16s")         # 128 bytes
 MAX_SECTIONS = (HEADER_BYTES - HEADER.size) // ENTRY.size
 COPY_CHUNK = 64 << 20
+UNFILLED = b"\0" * 32                         # the digest of a section ModelWriter.add_hole left to fill
 
 
 def _align(n: int) -> int:
@@ -141,13 +142,48 @@ class ModelWriter:
         self.entries.append((name, off, pos, h.digest()))
         return offsets
 
+    def add_hole(self, name: str, size: int) -> None:
+        """A section of `size` bytes left unwritten (a hole that reads as zeros) whose digest is all zeros, the mark
+        of a section still to fill: write its bytes in place later, then fill_digest()."""
+        off = self._start(name)
+        self.f.seek(off + size)
+        self.entries.append((name, off, size, UNFILLED))
+
     def close(self) -> None:
         end = self.f.tell()
+        if self.entries and self.entries[-1][3] == UNFILLED:
+            self.f.truncate(end)              # a hole at the end still counts in the file's size
         self.f.seek(0)
         self.f.write(HEADER.pack(MAGIC, VERSION, len(self.entries), end, b"\0" * 40))
         for name, off, n, digest in self.entries:
             self.f.write(ENTRY.pack(name.encode(), off, n, digest, b"\0" * 16))
         self.f.close()
+
+
+def fill_digest(path: str, name: str) -> bytes:
+    """Hash section `name` as it now is on disk and write that digest into its header entry (a section add_hole left
+    empty and that was filled in place). Returns the digest."""
+    mf = ModelFile(path)
+    off, size = mf.section(name)
+    h = hashlib.sha256()
+    with open(path, "r+b") as f:
+        f.seek(off)
+        left = size
+        while left:
+            b = f.read(min(COPY_CHUNK, left))
+            if not b:
+                raise IOError(f"{path}: section {name} short")
+            h.update(b)
+            left -= len(b)
+        index = list(mf.sections).index(name)
+        f.seek(HEADER.size + index * ENTRY.size)
+        raw_name, e_off, e_size, _, pad = ENTRY.unpack(f.read(ENTRY.size))
+        if raw_name.rstrip(b"\0").decode() != name or (e_off, e_size) != (off, size):
+            raise IOError(f"{path}: header entry {index} is not section {name}")
+        f.seek(HEADER.size + index * ENTRY.size)
+        f.write(ENTRY.pack(raw_name, e_off, e_size, h.digest(), pad))
+        _sync(f)
+    return h.digest()
 
 
 def _sync(f) -> None:
@@ -166,15 +202,27 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
     """Adds a section to a file without moving or changing any other: the section and `new_meta` go past the file's end,
     then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
     file reads as it did. `undo_dir` (new) keeps what undo_append restores."""
-    m = ModelFile(path)
-    if name in m.sections or len(name.encode()) >= 64:
-        raise ValueError(f"{path}: cannot add a section named {name}")
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
+
+    def chunks():
+        with open(src, "rb") as s:
+            while b := s.read(COPY_CHUNK):
+                yield b
+    append_sections(path, [(name, chunks())], new_meta, undo_dir)
+
+
+def append_sections(path: str, parts, new_meta: bytes, undo_dir: str) -> list[int]:
+    """append_section for several sections at once, each (name, iterable of bytes) streamed in that order. Returns
+    their sizes."""
+    m = ModelFile(path)
+    names = [name for name, _ in parts]
+    if len(set(names)) != len(names) or any(name in m.sections or len(name.encode()) >= 64 for name in names):
+        raise ValueError(f"{path}: cannot add sections named {', '.join(names)}")
     with open(path, "r+b") as f:
         head = f.read(HEADER_BYTES)
         magic, version, n, file_bytes, reserved = HEADER.unpack_from(head, 0)
-        if n + 1 > MAX_SECTIONS:
+        if n + len(parts) > MAX_SECTIONS:
             raise ValueError(f"{path}: the section table is full")
         if os.path.getsize(path) != file_bytes:
             raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
@@ -192,24 +240,28 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         committed = False
         header_touched = False
         try:
-            off = _align(file_bytes)
-            f.seek(file_bytes)
-            _write_zeros(f, off - file_bytes)
-            h = hashlib.sha256()
-            size = 0
-            with open(src, "rb") as s:
-                while b := s.read(COPY_CHUNK):
+            pos = file_bytes
+            f.seek(pos)
+            added = []
+            for name, data in parts:
+                off = _align(pos)
+                _write_zeros(f, off - pos)
+                h = hashlib.sha256()
+                size = 0
+                for b in data:
                     h.update(b)
                     f.write(b)
                     size += len(b)
-            meta_off = _align(off + size)
-            _write_zeros(f, meta_off - (off + size))
+                added.append((name, off, size, h.digest()))
+                pos = off + size
+            meta_off = _align(pos)
+            _write_zeros(f, meta_off - pos)
             f.write(new_meta)
             end = meta_off + len(new_meta)
             _sync(f)
 
             table = [(k, v[0], v[1], v[2]) for k, v in m.sections.items() if k != "meta"]
-            table += [(name, off, size, h.digest()), ("meta", meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
+            table += added + [("meta", meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
             new_head = HEADER.pack(magic, version, len(table), end, reserved)
             new_head += b"".join(ENTRY.pack(k.encode(), o, b, d, b"\0" * 16) for k, o, b, d in table)
             header_touched = True
@@ -232,6 +284,7 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         f.seek(old_off)
         _write_zeros(f, old_size)
         _sync(f)
+    return [a[2] for a in added]
 
 
 def undo_append(path: str, undo_dir: str) -> None:
@@ -259,7 +312,7 @@ def undo_append(path: str, undo_dir: str) -> None:
         if k != "meta" and cur.sections.get(k) != v:
             raise ValueError(f"{path}: does not match {undo_dir} (section {k})")
     if cur.sections != old_sections:
-        if len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
+        if len(cur.sections) < len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
             raise ValueError(f"{path}: does not match {undo_dir}")
     if os.path.getsize(path) < file_bytes:
         raise ValueError(f"{path}: shorter than {undo_dir}'s recorded size ({file_bytes})")

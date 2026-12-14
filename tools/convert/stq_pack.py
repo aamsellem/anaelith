@@ -3,7 +3,8 @@
 
 Copies all non-expert sections (tokenizer/*, dense, dense.index, vision/mmproj, dspark/gguf,
 engram, gguf) 1:1 bit-identically from `--base`, replaces `experts`, `experts.layout` (v8),
-and updates `meta` provenance.
+and updates `meta` provenance. `--base` may be a pack built without routed experts
+(`convert.py --no-experts`), which needs no room for the GGUF's own experts.
 
 Every layer's STQ experts are reordered into `--base`'s canonical BF16 router order (e = 0..N-1)
 via an asserted cosine-1.0 bijection on `ffn_gate_inp.weight` plus bit-exact bias verification on
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import struct
 import sys
 import time
@@ -339,6 +341,10 @@ def plan_pack(
         raise ValueError(f"--hybrid {hybrid} requires --stq-hi DIR")
 
     mf = ModelFile(str(base_path))
+    unfilled = [n for n, (_, _, d) in mf.sections.items() if d == b"\0" * 32]
+    if unfilled:
+        raise ValueError(f"{base_path}: section(s) {', '.join(unfilled)} still to fill (convert.py --hole; "
+                         "range_fetch.py fill writes them)")
     meta = json.loads(mf.read("meta"))
     if meta.get("arch") != "deepseek41":
         raise ValueError(f"{base_path}: expected arch 'deepseek41', got {meta.get('arch')!r}")
@@ -464,7 +470,12 @@ def build_pack(
     dry_run: bool = False,
     verify: bool = False,
     force: bool = False,
+    into: bool = False,
+    undo_dir: Path | None = None,
 ) -> dict:
+    """`into`: the experts are appended to `base_path` itself (a base without experts) and the file is renamed to
+    `out_path`, so the base's sections are never copied; `undo_dir` keeps what model_file.undo_append restores if the
+    append stops before its one header write."""
     t0 = time.monotonic()
     base_path = Path(base_path)
     stq_dir = Path(stq_dir)
@@ -476,6 +487,15 @@ def build_pack(
 
     if not dry_run and out_path.exists() and not force:
         raise SystemExit(f"stq_pack: {out_path} exists (use --force to overwrite)")
+    if into:
+        if engram_from is not None:
+            raise ValueError("--into keeps the base's own sections; it does not take --engram-from")
+        if {"experts", "experts.layout"} & set(ModelFile(str(base_path)).sections):
+            raise ValueError(f"{base_path}: --into needs a base without experts (convert.py --no-experts)")
+        if undo_dir is None:
+            raise ValueError("--into needs --undo-dir")
+        if not dry_run and out_path.resolve().parent.stat().st_dev != base_path.resolve().stat().st_dev:
+            raise ValueError(f"--into renames {base_path} to {out_path}: they must be on one filesystem")
 
     engram_mf: ModelFile | None = None
     engram_meta: dict | None = None
@@ -521,6 +541,7 @@ def build_pack(
     n_ff = int(geo["expert_feed_forward_length"])
 
     new_meta = dict(base_meta)
+    new_meta.pop("experts_omitted", None)   # a `convert.py --no-experts` base: the experts are added here
     if name:
         new_meta["name"] = name
     new_meta["stq"] = {
@@ -563,6 +584,27 @@ def build_pack(
                     f"({time.monotonic() - t_l:.1f}s/layer, elapsed {time.monotonic() - t0:.0f}s)",
                     flush=True,
                 )
+
+    if into:
+        import model_file
+        layout_b = layout_text.encode("utf-8")
+        meta_b = json.dumps(new_meta, indent=2).encode("utf-8")
+        print(f"Appending 'experts.layout' and 'experts' ({stats['experts_gib']:.2f} GiB) to {base_path.name} ...",
+              flush=True)
+        sizes = model_file.append_sections(str(base_path), [("experts.layout", [layout_b]),
+                                                            ("experts", stream_experts())], meta_b, str(undo_dir))
+        if sizes[1] != stats["experts_bytes"]:
+            raise IOError(f"experts section wrote {sizes[1]} bytes, expected {stats['experts_bytes']}")
+        os.replace(base_path, out_path)      # an existing --out was refused above unless --force
+        print(f"Wrote {out_path} in place ({out_path.stat().st_size / 1024**3:.2f} GiB) in "
+              f"{time.monotonic() - t0:.1f}s", flush=True)
+        if verify:
+            out_mf = ModelFile(str(out_path))
+            for sec_name in out_mf.names():
+                if not out_mf.verify(sec_name):
+                    raise IOError(f"{out_path}: SHA-256 verification FAILED for section '{sec_name}'")
+                print(f"  verify {sec_name}: ok", flush=True)
+        return stats
 
     partial, w = S.stage_pack(out_path)
     ok = False
@@ -641,6 +683,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Verify router bijections, shapes, and byte budget without writing")
     ap.add_argument("--verify", action="store_true", help="Re-read output file and verify every section SHA-256")
     ap.add_argument("--force", action="store_true", help="Overwrite existing --out file")
+    ap.add_argument("--into", action="store_true",
+                    help="Append the experts to --base itself (a convert.py --no-experts base, consumed) and rename it "
+                         "to --out: no copy of the base's 143 GiB")
+    ap.add_argument("--undo-dir", type=Path, default=None,
+                    help="With --into: a new directory for what model_file.undo_append restores")
     args = ap.parse_args(argv)
 
     if not args.dry_run and args.out is None:
@@ -657,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         verify=args.verify,
         force=args.force,
+        into=args.into,
+        undo_dir=args.undo_dir,
     )
     return 0
 

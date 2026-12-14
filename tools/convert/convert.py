@@ -3,6 +3,7 @@
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
+    python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --no-experts --out BASE.basalt
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
         [--dense-q6k] [--name NAME] [--workers N] [--force]
@@ -28,6 +29,13 @@ Inputs
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
                      tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
+  --hole SECTION     leave that section of its own (deepseek41: engram) as a hole whose header digest is all zeros, to
+                     fill in place from the source with `range_fetch.py fill` (which writes the digest): the table is
+                     then fetched once, into the pack, instead of into a shard and then copied
+  --no-experts       a pack without the `experts` and `experts.layout` sections, every other section as the full build
+                     writes it (meta says `experts_omitted`): the base tools/convert/stq_pack.py adds its experts to.
+                     The routed experts' bytes are never read, so the shards may be the sparse files
+                     tools/convert/range_fetch.py writes (every other tensor fetched, the experts left as holes)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
@@ -301,6 +309,10 @@ def convert(a) -> None:
     if a.mtp_dense and not a.mtp_source:
         die("--mtp-dense needs --mtp-source")
 
+    no_experts = getattr(a, "no_experts", False)
+    holes = set(getattr(a, "hole", None) or ())
+    if holes - set(arch.own_sections.values()):
+        die(f"--hole takes a section of its own ({', '.join(sorted(arch.own_sections.values())) or 'none here'})")
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
@@ -328,8 +340,8 @@ def convert(a) -> None:
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
-            # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
-            experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+            # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section; --no-experts leaves it out
+            experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) and not no_experts else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -403,7 +415,15 @@ def convert(a) -> None:
                         avail = Path(src).stat().st_size - off
                         if size > avail:
                             die(f"{name}: its shard holds {avail} bytes from its offset, the section needs {size}")
-                    job.file(section, src, off, size)
+                    if section in holes:
+                        # left to fill in place (range_fetch.py fill), so the table is never on the disk twice
+                        if dry:
+                            w.add_size(section, size)
+                        else:
+                            w.add_hole(section, size)
+                        job._report(f"{section} (hole, to fill)", size, 1.0)
+                    else:
+                        job.file(section, src, off, size)
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
             mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
@@ -493,6 +513,8 @@ def convert(a) -> None:
             }
             if mtp_lost:
                 meta["mtp"] = None   # the MTP layer was left out
+            if no_experts:
+                meta["experts_omitted"] = "convert.py --no-experts: a base for tools/convert/stq_pack.py"
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": list(MTP_LAYER_SECTIONS),
@@ -570,6 +592,10 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+    ap.add_argument("--hole", action="append", metavar="SECTION",
+                    help="with --gguf: leave this section of its own (engram) empty, to fill with range_fetch.py fill")
+    ap.add_argument("--no-experts", action="store_true",
+                    help="with --gguf: leave out the routed experts (experts, experts.layout): a base for stq_pack.py")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
@@ -673,6 +699,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
+    if (a.no_experts or a.hole) and (not a.gguf or a.checkpoint or a.exl3 or a.verify or a.into or a.splice or a.nvfp4
+                                     or a.mtp):
+        ap.error("--no-experts and --hole go with a --gguf conversion")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k

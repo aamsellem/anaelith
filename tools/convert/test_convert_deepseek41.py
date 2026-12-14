@@ -17,12 +17,12 @@ from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
 CHAT_TEMPLATE = "{{ messages }}"
-BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33}
+BLOCK = {"Q2_K": 84, "IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33}
 # the Engram types the engine reads: the values in a block, the bytes of a row of 256 values the pack records for each,
 # and the ggml type. F8_E4M3_RAW is type 43 as the standalone MXFP8 table stores it (a scale, then 32 codes).
-ENGRAM_BLOCK_VALUES = {"IQ4_NL": 32, "Q5_K": 256, "Q6_K": 256, "MXFP4": 32, "F8_E4M3_RAW": 32}
-ENGRAM_ROW_BYTES = {"IQ4_NL": 144, "Q5_K": 176, "Q6_K": 210, "MXFP4": 136, "F8_E4M3_RAW": 264}
-GGML_TYPE = {"IQ4_NL": 20, "Q5_K": 13, "Q6_K": 14, "MXFP4": 39, "F8_E4M3_RAW": 43}
+ENGRAM_BLOCK_VALUES = {"Q2_K": 256, "IQ4_NL": 32, "Q5_K": 256, "Q6_K": 256, "MXFP4": 32, "F8_E4M3_RAW": 32}
+ENGRAM_ROW_BYTES = {"Q2_K": 84, "IQ4_NL": 144, "Q5_K": 176, "Q6_K": 210, "MXFP4": 136, "F8_E4M3_RAW": 264}
+GGML_TYPE = {"Q2_K": 10, "IQ4_NL": 20, "Q5_K": 13, "Q6_K": 14, "MXFP4": 39, "F8_E4M3_RAW": 43}
 GU = ["IQ1_S", "IQ2_XXS"]          # gate/up type per layer
 DOWN = ["IQ2_XXS", "IQ1_S"]        # down type per layer
 
@@ -113,6 +113,36 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(e["ple.layer_multipliers"], [7, 11])
         self.assertEqual(e["ple.head_vocab_sizes"], [2, 3])
 
+    def test_no_experts_is_the_full_pack_minus_the_experts(self):
+        """--no-experts: every other section byte for byte as the full build writes it, and the experts never read."""
+        convert.convert(self.args())
+        full = ModelFile(str(self.t / "out.basalt"))
+        # the same shard with every routed expert's bytes zeroed: what a sparse range_fetch.py file holds
+        from gguf_reader import GGUFFile
+        g = GGUFFile(self.gguf)
+        holes = bytearray(self.gguf.read_bytes())
+        for t in g.tensors:
+            if t.name.endswith("_exps.weight"):
+                a = g.data_start + t.offset
+                holes[a:a + t.expected_bytes()] = bytes(t.expected_bytes())
+        sparse = self.t / "holes-00001-of-00001.gguf"
+        sparse.write_bytes(bytes(holes))
+        for src in (self.gguf, sparse):
+            with self.subTest(source=src.name):
+                out = self.t / f"base-{src.stem}.basalt"
+                convert.convert(self.args(gguf=[str(src)], out=str(out), no_experts=True))
+                base = ModelFile(str(out))
+                self.assertEqual(set(base.names()), set(full.names()) - {"experts", "experts.layout"})
+                for n in base.names():
+                    self.assertTrue(base.verify(n), n)
+                    if n != "meta":
+                        self.assertEqual(base.sections[n][2], full.sections[n][2], n)
+                bm, fm = json.loads(base.read("meta")), json.loads(full.read("meta"))
+                self.assertIn("stq_pack", bm.pop("experts_omitted"))
+                for m in (bm, fm):
+                    m.pop("sources")
+                self.assertEqual(bm, fm)
+
     def test_engram_section_is_the_table(self):
         convert.convert(self.args())
         m = ModelFile(str(self.t / "out.basalt"))
@@ -169,7 +199,7 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "q4k-00001-of-00001.gguf")
         with self.assertRaises(SystemExit) as cm:
             convert.convert(self.args(gguf=[str(p)]))
-        self.assertIn("IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8", str(cm.exception))
+        self.assertIn("Q2_K, IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8", str(cm.exception))
 
     def test_bad_dense_tensor_type_is_refused_by_convert(self):
         for name, ty, want in (
