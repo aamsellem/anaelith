@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_node_worker.cpp - Session on a two-node worker: a window's, a prompt's and a state request's end of the link.
 #include "models/deepseek41/session_internal.hpp"
 
+#include <cmath>
+
 namespace basalt::models::deepseek41 {
 
 // (worker) The head's inputs, the sampling and the histories of the window before a chained one, set aside as the
@@ -337,6 +339,23 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
         std::fputc('\n', tf);
     }
     const DsparkDraft duo_drawn = last_drawn_;   // (BASALT_DUO_TRACE) the master's drawn drafts, before the draw takes them
+    // the thinking block's end, for think_accept: a closing tag among a window's tokens ends it until a window says
+    // otherwise (another pass, without the setting) or the conversation goes back before it
+    if (!(h.has_sampling && sp.think_accept > 0.0f)) {
+        typ_closed_ = false;
+        typ_closed_pos_ = -1;
+    } else {
+        if (typ_closed_pos_ >= 0) {   // a tag stood at that position in a window: kept when the text went past it
+            typ_closed_ = h.pos > typ_closed_pos_;
+            if (!typ_closed_) typ_closed_pos_ = -1;
+        }
+        if (!typ_closed_ && sp.think_close_id >= 0)
+            for (int t = 0; t < h.T; ++t)
+                if (node_tok_[(size_t) t] == sp.think_close_id) {
+                    typ_closed_pos_ = h.pos + t;
+                    break;
+                }
+    }
     sp.drafts = nullptr;   // device rows of the master's: not carried
     sp.q_ids = nullptr;
     sp.q_p = nullptr;
@@ -423,13 +442,15 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
         for (int t = 0; t < typ_n_; ++t) {
             ++typ_rows_;
             if (p[t] == node_tok_[(size_t) t + 1]) continue;
-            if (!(h_typ_p_[t] >= typical_)) break;
+            // the closing tag is never kept by its chance: where the thinking ends is the model's own draw
+            if (!(h_typ_p_[t] >= typ_p_) || (typical_ <= 0.0f && node_tok_[(size_t) t + 1] == sp.think_close_id)) break;
             h_next_[t] = node_tok_[(size_t) t + 1];
             ++typ_forced_;
+            typ_nll_ += -std::log(std::max((double) h_typ_p_[t], 1e-9));
         }
-        if (typ_windows_ % 500 == 0)
-            basalt::log::info("basalt node", "typical: %llu windows, %llu draft rows looked at, %llu kept by the chance alone",
-                              (unsigned long long) typ_windows_, (unsigned long long) typ_rows_, (unsigned long long) typ_forced_);
+        if (typ_windows_ % 250 == 0)
+            basalt::log::info("basalt node", "typical: %llu windows, %llu draft rows looked at, %llu kept by the chance alone (their -log p summed: %.1f)",
+                              (unsigned long long) typ_windows_, (unsigned long long) typ_rows_, (unsigned long long) typ_forced_, typ_nll_);
     }
     typ_n_ = 0;
     picks.assign(p, p + head);

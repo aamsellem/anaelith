@@ -171,13 +171,26 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
                 return nullptr;
             }
             typ_n_ = 0;
-            if (typical_ > 0.0f && node_ == 2 && (int) node_tok_.size() == h && typ_buffers()) {
-                for (int t = 0; t + 1 < h; ++t) h_typ_q_[t] = node_tok_[(size_t) t + 1];
-                cudaMemcpyAsync(d_typ_q_, h_typ_q_, (size_t) (h - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) st);
+            // the rows that may keep a draft by its chance: the request's thinking block (until its closing tag is among
+            // the window's tokens), or every row under the worker's BASALT_NODE_TYPICAL
+            typ_p_ = typical_ > 0.0f ? typical_ : sampling_.think_close_id >= 0 && !typ_closed_ ? sampling_.think_accept : 0.0f;
+            int typ_rows = 0;
+            if (typ_p_ > 0.0f && node_ == 2 && (int) node_tok_.size() == h) {
+                typ_rows = h - 1;
+                if (typical_ <= 0.0f)
+                    for (int t = 0; t < h; ++t)
+                        if (node_tok_[(size_t) t] == sampling_.think_close_id) {
+                            typ_rows = std::min(typ_rows, t);
+                            break;
+                        }
+            }
+            if (typ_rows > 0 && typ_buffers()) {
+                for (int t = 0; t < typ_rows; ++t) h_typ_q_[t] = node_tok_[(size_t) t + 1];
+                cudaMemcpyAsync(d_typ_q_, h_typ_q_, (size_t) typ_rows * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) st);
                 kernels::sample_tokens_probe(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_,
-                                             d_typ_q_, h - 1, d_typ_p_, st);
-                cudaMemcpyAsync(h_typ_p_, d_typ_p_, (size_t) (h - 1) * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) st);
-                typ_n_ = h - 1;
+                                             d_typ_q_, typ_rows, d_typ_p_, st);
+                cudaMemcpyAsync(h_typ_p_, d_typ_p_, (size_t) typ_rows * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) st);
+                typ_n_ = typ_rows;
             } else {
                 kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
             }

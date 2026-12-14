@@ -228,7 +228,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             more = {**more, "stamps": stamps}
                         in_thinking = parser.state == "reasoning" or (
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
-                        pass_sampling, phase_thinking = phase_sampling(sampling, thinking, in_thinking)
+                        pass_sampling, phase_thinking = phase_sampling(sampling, thinking, in_thinking, self.think_close_id)
                         phase_stopped = False
                         if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
                             pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}

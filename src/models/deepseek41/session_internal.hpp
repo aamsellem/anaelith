@@ -513,6 +513,10 @@ private:
     float *d_typ_p_ = nullptr, *h_typ_p_ = nullptr;     // each row's chance of its draft
     int typ_n_ = 0;                                     // rows probed in the window being drawn
     uint64_t typ_forced_ = 0, typ_rows_ = 0, typ_windows_ = 0;
+    double typ_nll_ = 0.0;        // the kept-by-chance drafts' -log p, summed: what the reply's distribution moved by
+    float typ_p_ = 0.0f;          // the chance asked of the window being drawn
+    bool typ_closed_ = false;     // the request's closing tag has been among a window's tokens: the answer is drawn exactly
+    int64_t typ_closed_pos_ = -1;
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
     cudaStream_t stream_ = nullptr;
     cudaStream_t mix_st_ = nullptr;   // the hyper-connection mixes, a branch of the head

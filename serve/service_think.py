@@ -5,21 +5,36 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 
 
-def phase_sampling(sampling, thinking: bool, in_thinking: bool):
+def phase_sampling(sampling, thinking: bool, in_thinking: bool, close_id=None):
     """A pass's sampling and whether it runs at the thinking temperature. A request may run its thinking block at
     `thinking_temperature` and its answer at `temperature`. A pass that starts inside the block samples at the
     thinking temperature and keeps the closing tag with it (an engine that reads the reply's picks switches inside
     the window); the tag also ends the pass, so the next one starts in the answer phase and takes the answer
-    temperature even on a model that cannot switch."""
+    temperature even on a model that cannot switch.
+    `thinking_accept` (anaelith, NOT exact, a request's field): inside the thinking block a draft the model did not draw
+    is kept when the model gives it that chance or more (an engine that reads think_accept); `close_id` gives the
+    closing tag's token id the engine ends the setting at."""
     pass_sampling = sampling
     think_t = sampling.get("thinking_temperature") if sampling else None
     numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
-    phase_thinking = numeric and float(think_t) >= 0 and thinking and in_thinking
+    accept = bool(sampling and sampling.get("thinking_accept"))
+    phase_thinking = ((numeric and float(think_t) >= 0) or accept) and thinking and in_thinking
     if phase_thinking:
-        pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
-    elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
+        pass_sampling = dict(sampling or {})
+        if numeric and float(think_t) >= 0:
+            pass_sampling["temperature"] = float(think_t)
+        else:
+            pass_sampling.pop("thinking_temperature", None)
+        if accept and "think_close" not in pass_sampling:   # the engine ends the setting at the tag
+            try:
+                if close_id is None:
+                    raise ValueError("no closing tag")
+                pass_sampling["think_close"] = close_id()
+            except ValueError:
+                pass_sampling.pop("thinking_accept", None)
+    elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling or "thinking_accept" in sampling):
         pass_sampling = {k: v for k, v in sampling.items()
-                         if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                         if k not in ("thinking_temperature", "thinking_accept", "think_close", "think_close_seq")}
     return pass_sampling, phase_thinking
 
 

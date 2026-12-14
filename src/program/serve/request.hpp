@@ -25,6 +25,7 @@ protected:
     float req_temperature{};
     float req_think_temperature{-1.0f};   // think_temp=F: the thinking block's temperature (<0 disables the phase)
     int32_t req_think_close{-1};          // think_close=N: the `</think>` token id (<0 disables the phase)
+    float req_think_accept{0.0f};         // think_accept=P: NOT exact, inside the thinking block only (sampler.hpp); 0 off
     int32_t req_think_close_seq[4]{-1, -1, -1, -1};   // think_close_seq=a,b,c: the tag spelled as ordinary tokens
     int32_t req_think_close_seq_n{0};
     float req_top_p{};

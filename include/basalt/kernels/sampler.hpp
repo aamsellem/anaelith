@@ -35,6 +35,10 @@ struct SamplerParams {
     int32_t think_close_id = -1;   // a single-token closing tag (a special token), when the vocabulary has one
     int32_t think_close_seq[4] = {-1, -1, -1, -1};   // or the closing tag spelled as ordinary tokens
     int32_t think_close_seq_n = 0;                   // (e.g. "</", "think", ">"); 0 disables the sequence
+    // NOT exact (serve's `thinking_accept`, off at 0; read by the engines that say so): until think_close_id is among a
+    // window's tokens, a row keeps a draft it did not draw when the model gives that draft a chance of at least this.
+    // The closing tag itself and everything after it are drawn exactly.
+    float think_accept = 0.0f;
 
     int min_keep = 1;            // top_p keeps at least this many
     // The horde/koboldcpp truncation filters, list-scoped (the top_k survivors, in selection order).  All off
