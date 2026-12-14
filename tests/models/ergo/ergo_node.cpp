@@ -3,11 +3,15 @@
 //   ergo_node --loopback TINY.gguf TINY.basalt
 //       the tiny model cut in two, the worker on a thread behind a real socket on 127.0.0.1: each position's logits
 //       bitwise the one-card pass's, and its top token the reference's (a ctest)
-//   ergo_node --worker PACK CUT PORT CARD_MIB [ORDER]
+//   ergo_node --worker PACK CUT PORT CARD_MIB [ORDER [LOCK_MIB]]
 //   ergo_node --master PACK CUT HOST:PORT CARD_MIB TOKEN,TOKEN,... STEPS [ORDER] [LOGITS.f32]
 //       the two halves on two machines: the master reads the prompt, then STEPS greedy tokens, timed. ORDER: each
 //       block's experts most chosen first, read at start when the file exists (the card's experts), written at the end
 //       from this run's router counts. LOGITS: every position's logits (prompt, then the steps), [positions][vocab] FP32.
+//   ergo_node --master-gated PACK CUT HOST:PORT CARD_MIB TOKEN,TOKEN,... STEPS ROUNDS GATE_DIR ORDER [LOCK_MIB]
+//       the prompt, then ROUNDS rounds of STEPS greedy tokens, round k starting once GATE_DIR/go<k> exists and
+//       leaving GATE_DIR/done<k> when it ends: an outside script reads the disks' and the processes' counters at the
+//       rounds' edges.
 #include "ergo_reference.hpp"
 #include "models/ergo/node.hpp"
 
@@ -20,6 +24,7 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
 
 namespace ergo = basalt::models::ergo;
 using basalt::platform::NodeListener;
@@ -109,14 +114,16 @@ int main(int argc, char** argv) {
         ergo::Placement place;
         place.card_bytes = (int64_t) std::atoll(argv[5]) << 20;
         const std::string order = mode == "--worker" ? (argc > 6 ? argv[6] : "") : (argc > 8 ? argv[8] : "");
+        if (mode == "--worker" && argc > 7) place.lock_bytes = (int64_t) std::atoll(argv[7]) << 20;
         if (!order.empty()) place.order = read_order(order);
         const auto t0 = std::chrono::steady_clock::now();
         if (mode == "--worker") {
             ergo::NodeWorker w;
             if (!w.open(pack, cut, 8192, place, err)) return fail(err);
-            std::printf("worker: blocks %d.., %.2f GiB on the card (%lld experts), %lld on the CPU, loaded in %.1f s\n", cut,
-                        w.forward().device_bytes() / 1073741824.0, (long long) w.forward().card_experts(),
-                        (long long) w.forward().host_experts(),
+            std::printf("worker: blocks %d.., %.2f GiB on the card (%lld experts), %lld on the CPU (%.2f GiB locked), "
+                        "loaded in %.1f s\n", cut, w.forward().device_bytes() / 1073741824.0,
+                        (long long) w.forward().card_experts(), (long long) w.forward().host_experts(),
+                        w.forward().locked_bytes() / 1073741824.0,
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             std::fflush(stdout);
             auto l = NodeListener::open("0.0.0.0", std::atoi(argv[4]), err);
@@ -163,6 +170,43 @@ int main(int argc, char** argv) {
         std::printf("\nprompt %zu tokens in %.2f s (%.2f t/s); decode %d tokens, mean %.1f ms = %.2f t/s\n", toks.size(),
                     prompt_s, toks.size() / prompt_s, steps, steps ? sum / steps : 0.0, steps ? 1000.0 * steps / sum : 0.0);
         if (!order.empty()) write_order(order, m.forward().hot_order());
+        return 0;
+    }
+    if (mode == "--master-gated" && argc >= 11) {
+        if (!ergo::open_pack(argv[2], pack, err)) return fail(err);
+        ergo::Placement place;
+        place.card_bytes = (int64_t) std::atoll(argv[5]) << 20;
+        place.order = read_order(argv[10]);
+        if (argc > 11) place.lock_bytes = (int64_t) std::atoll(argv[11]) << 20;
+        std::string host;
+        int port = 0;
+        if (!basalt::platform::parse_host_port(argv[4], host, port)) return fail("HOST:PORT");
+        ergo::NodeMaster m;
+        if (!m.open(pack, std::atoi(argv[3]), 8192, place, host, port, err)) return fail(err);
+        std::printf("master pid %d ready, %.2f GiB of CPU experts locked\n", (int) getpid(),
+                    m.forward().locked_bytes() / 1073741824.0);
+        std::fflush(stdout);
+        std::vector<int32_t> toks;
+        std::stringstream ss(argv[6]);
+        for (std::string t; std::getline(ss, t, ',');) toks.push_back(std::atoi(t.c_str()));
+        int64_t pos = 0;
+        int32_t top = 0;
+        for (int32_t t : toks)
+            if (!m.step(t, pos++, top, nullptr, err)) return fail(err);
+        const int steps = std::atoi(argv[7]), rounds = std::atoi(argv[8]);
+        const std::string dir = argv[9];
+        for (int r = 0; r < rounds; ++r) {
+            std::printf("round %d waiting\n", r);
+            std::fflush(stdout);
+            while (!std::ifstream(dir + "/go" + std::to_string(r))) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto a = std::chrono::steady_clock::now();
+            for (int i = 0; i < steps; ++i)
+                if (!m.step(top, pos++, top, nullptr, err)) return fail(err);
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+            std::ofstream(dir + "/done" + std::to_string(r)) << s;
+            std::printf("round %d: %d tokens in %.2f s = %.2f t/s\n", r, steps, s, steps / s);
+            std::fflush(stdout);
+        }
         return 0;
     }
     std::fprintf(stderr, "usage: see tests/models/ergo/ergo_node.cpp\n");

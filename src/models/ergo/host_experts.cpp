@@ -46,6 +46,12 @@ bool HostExperts::open(const Pack& p, int first, int end, int threads, std::stri
     return true;
 }
 
+uint64_t HostExperts::lock(int l, int e) {
+    const ExpertLayer& E = layers_[(size_t) (l - first_)];
+    const platform::LockResult r = platform::lock_view(const_cast<uint8_t*>(blob(l, e)), E.blob_bytes);
+    return r.ok ? r.locked_bytes : 0;
+}
+
 const uint8_t* HostExperts::blob(int l, int e) const {
     const ExpertLayer& E = layers_[(size_t) (l - first_)];
     return map_->data() + (E.offset - base_) + (uint64_t) e * E.blob_bytes;

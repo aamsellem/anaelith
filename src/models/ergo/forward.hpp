@@ -27,6 +27,9 @@ struct Placement {
     int64_t card_bytes = -1;
     std::vector<std::vector<int>> order;
     int threads = 0;
+    /// Bytes of the CPU's experts to lock in RAM, the most used first (each block its share of the span's CPU
+    /// experts' bytes): they are then never read from the disk again. 0: none, every CPU expert stays pageable.
+    int64_t lock_bytes = 0;
 };
 
 class HostExperts;
@@ -40,6 +43,7 @@ public:
     /// The routed experts the card holds and those the CPU computes.
     int64_t card_experts() const { return card_experts_; }
     int64_t host_experts() const { return host_experts_; }
+    uint64_t locked_bytes() const { return locked_; }
     /// One token at `pos` (positions in order from 0): from `token` when the span embeds, else from the hidden row `x`
     /// (host, n_embd floats); leaves the hidden row in `x` and, when the span ends in the head, the logits in `logits`.
     bool step(int32_t token, int64_t pos, std::vector<float>& x, std::vector<float>* logits, std::string& err);
@@ -78,6 +82,7 @@ private:
     std::vector<std::vector<uint32_t>> counts_;      ///< per block and expert: the steps that chose it
     std::vector<std::vector<int32_t>> picks_;
     int64_t card_experts_ = 0, host_experts_ = 0;
+    uint64_t locked_ = 0;
     Geometry g_;
     Span span_;
     std::vector<Layer> layers_;

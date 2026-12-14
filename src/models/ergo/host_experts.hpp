@@ -28,6 +28,9 @@ public:
     /// Block l's experts ids[j] for the slots where `host[j]`, on the input row `a` (n_embd floats): row j of `y`
     /// ([k][n_embd]) for each such slot.
     void run(int l, const int32_t* ids, const bool* host, int k, const float* a, float* y);
+    /// Locks block l's expert e in RAM (its mapped pages read now and kept: no fault, no disk read on a later use).
+    /// The bytes locked; 0 when the system refuses (the lock limit).
+    uint64_t lock(int l, int e);
     /// The blob of block l's expert e in the mapping.
     const uint8_t* blob(int l, int e) const;
 

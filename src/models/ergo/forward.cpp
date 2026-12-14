@@ -182,6 +182,37 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
     if (any_host) {
         host_ = std::make_unique<HostExperts>();
         if (!host_->open(p, span_.first, span_.end, place.threads, err)) return false;
+        if (place.lock_bytes > 0) {   // each block's share of the lock, its most used CPU experts first
+            uint64_t host_bytes = 0;
+            for (size_t i = 0; i < layers_.size(); ++i)
+                for (size_t e = 0; e < layers_[i].on_card.size(); ++e)
+                    if (!layers_[i].on_card[e]) host_bytes += p.experts[(size_t) span_.first + i].blob_bytes;
+            for (size_t i = 0; i < layers_.size(); ++i) {
+                const int l = span_.first + (int) i;
+                if (layers_[i].on_card.empty()) continue;
+                const ExpertLayer& E = p.experts[(size_t) l];
+                uint64_t mine = 0;
+                for (bool c : layers_[i].on_card) mine += c ? 0 : E.blob_bytes;
+                const uint64_t share = (uint64_t) ((double) place.lock_bytes * (double) mine / (double) host_bytes);
+                std::vector<int> order;
+                if ((size_t) l < place.order.size()) order = place.order[(size_t) l];
+                for (int e = 0; e < E.n_expert; ++e)
+                    if (std::find(order.begin(), order.end(), e) == order.end()) order.push_back(e);
+                uint64_t done = 0;
+                for (int e : order) {
+                    if (done + E.blob_bytes > share) break;
+                    if (layers_[i].on_card[(size_t) e]) continue;
+                    const uint64_t got = host_->lock(l, e);
+                    if (got == 0) {
+                        err = "ergo: the system refused to lock more than " + std::to_string(locked_ >> 20) +
+                              " MiB of experts (the memory-lock limit)";
+                        return false;
+                    }
+                    done += got;
+                }
+                locked_ += done;
+            }
+        }
     }
     if (cudaMallocHost((void**) &host_y_, (size_t) g_.n_used * n * 4) != cudaSuccess ||
         cudaMallocHost((void**) &host_a_, (size_t) n * 4) != cudaSuccess ||
