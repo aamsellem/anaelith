@@ -19,6 +19,7 @@ Flow Request::read_prompt() {
     // `temperature`.  The serve sends the tag's token, or its ordinary spelling, with the temperature.
     req_sp.think_temperature = req_think_close >= 0 ? req_think_temperature : -1.0f;
     req_sp.think_close_id = req_think_close;
+    req_sp.think_accept = req_think_close >= 0 ? req_think_accept : 0.0f;
     req_sp.think_close_seq_n = req_think_close_seq_n;
     for (int i = 0; i < 4; ++i) req_sp.think_close_seq[i] = req_think_close_seq[i];
     req_sp.top_p = req_top_p;

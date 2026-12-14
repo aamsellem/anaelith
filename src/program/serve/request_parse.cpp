@@ -26,6 +26,7 @@ Flow Request::parse() {
     req_temperature = 0.0f;
     req_think_temperature = -1.0f;
     req_think_close = -1;
+    req_think_accept = 0.0f;
     req_think_close_seq[0] = req_think_close_seq[1] = req_think_close_seq[2] = req_think_close_seq[3] = -1;
     req_think_close_seq_n = 0;
     req_top_p = 1.0f;
@@ -91,6 +92,7 @@ Flow Request::parse() {
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
             else if (key == "think_close") req_think_close = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "think_accept") req_think_accept = fv;
             else if (key == "think_close_seq") {
                 const char* c = tok.c_str() + eq + 1;
                 req_think_close_seq_n = 0;
@@ -134,6 +136,7 @@ Flow Request::parse() {
     if (!std::isfinite(req_temperature) || req_temperature < 0.0f) bad = "temperature: a number >= 0";
     else if (!std::isfinite(req_think_temperature) || req_think_temperature < -1.0f) bad = "think_temp: a number >= -1";
     else if (req_think_close < -1) bad = "think_close: an integer >= -1";
+    else if (!(req_think_accept >= 0.0f && req_think_accept <= 1.0f)) bad = "think_accept: 0 <= think_accept <= 1";
     else if (!(req_top_p > 0.0f && req_top_p <= 1.0f)) bad = "top_p: 0 < top_p <= 1";
     else if (req_top_k < -1) bad = "top_k: an integer >= 0 (0 or -1 = off)";
     else if (!(req_min_p >= 0.0f && req_min_p <= 1.0f)) bad = "min_p: 0 <= min_p <= 1";

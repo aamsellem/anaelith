@@ -474,6 +474,11 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    # NOT exact, a request's field only (no launch default): inside the thinking block a draft the model did not draw is
+    # kept when the model gives it this chance or more; the answer after the closing tag is drawn exactly
+    ta = req.get("thinking_accept")
+    if ta is not None and not (_num(ta) and 0 <= ta <= 1):
+        raise ValueError(f"thinking_accept: expected a number from 0 to 1 (0 = off), not {ta!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")

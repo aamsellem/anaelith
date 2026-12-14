@@ -1094,6 +1094,11 @@ class ProcessEngine:
             # the window the penalties count over: the request's, else llama.cpp's default
             pln = sampling.get("penalty_last_n")
             keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
+        ta = sampling.get("thinking_accept")
+        if _number(ta) and float(ta) > 0.0 and _number(sampling.get("think_close")) and int(sampling.get("think_close")) >= 0:
+            keys += f" think_accept={float(ta)!r}"
+            if not _number(sampling.get("thinking_temperature")):   # the tag's id travels with either setting
+                keys += f" think_close={int(sampling.get('think_close'))}"
         tt = sampling.get("thinking_temperature")
         tc = sampling.get("think_close")
         if _number(tt) and _number(tc) and float(tt) >= 0.0 and int(tc) >= 0:

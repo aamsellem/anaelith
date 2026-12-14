@@ -1935,13 +1935,23 @@ class Service:
                         in_thinking = parser.state == "reasoning" or (
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
                         numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
-                        phase_thinking = numeric and float(think_t) >= 0 and thinking and in_thinking
+                        accept = bool(sampling and sampling.get("thinking_accept"))   # (not exact, thinking block only)
+                        phase_thinking = ((numeric and float(think_t) >= 0) or accept) and thinking and in_thinking
                         phase_stopped = False
                         if phase_thinking:
-                            pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
-                        elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
+                            pass_sampling = dict(sampling or {})
+                            if numeric and float(think_t) >= 0:
+                                pass_sampling["temperature"] = float(think_t)
+                            else:
+                                pass_sampling.pop("thinking_temperature", None)
+                            if accept and "think_close" not in pass_sampling:   # the engine ends the setting at the tag
+                                try:
+                                    pass_sampling["think_close"] = self.think_close_id()
+                                except ValueError:
+                                    pass_sampling.pop("thinking_accept", None)
+                        elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling or "thinking_accept" in sampling):
                             pass_sampling = {k: v for k, v in sampling.items()
-                                             if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                                             if k not in ("thinking_temperature", "thinking_accept", "think_close", "think_close_seq")}
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
 
                                                    session=session, **more) if emb \

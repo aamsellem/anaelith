@@ -1577,13 +1577,26 @@ protected:
                     return nullptr;
                 }
                 typ_n_ = 0;
-                if (typical_ > 0.0f && node_ == 2 && (int) node_tok_.size() == h && typ_buffers()) {
-                    for (int t = 0; t + 1 < h; ++t) h_typ_q_[t] = node_tok_[(size_t) t + 1];
-                    cudaMemcpyAsync(d_typ_q_, h_typ_q_, (size_t) (h - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) st);
+                // the rows that may keep a draft by its chance: the request's thinking block (until its closing tag is among
+                // the window's tokens), or every row under the worker's BASALT_NODE_TYPICAL
+                typ_p_ = typical_ > 0.0f ? typical_ : sampling_.think_close_id >= 0 && !typ_closed_ ? sampling_.think_accept : 0.0f;
+                int typ_rows = 0;
+                if (typ_p_ > 0.0f && node_ == 2 && (int) node_tok_.size() == h) {
+                    typ_rows = h - 1;
+                    if (typical_ <= 0.0f)
+                        for (int t = 0; t < h; ++t)
+                            if (node_tok_[(size_t) t] == sampling_.think_close_id) {
+                                typ_rows = std::min(typ_rows, t);
+                                break;
+                            }
+                }
+                if (typ_rows > 0 && typ_buffers()) {
+                    for (int t = 0; t < typ_rows; ++t) h_typ_q_[t] = node_tok_[(size_t) t + 1];
+                    cudaMemcpyAsync(d_typ_q_, h_typ_q_, (size_t) typ_rows * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) st);
                     kernels::sample_tokens_probe(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_,
-                                                 d_typ_q_, h - 1, d_typ_p_, st);
-                    cudaMemcpyAsync(h_typ_p_, d_typ_p_, (size_t) (h - 1) * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) st);
-                    typ_n_ = h - 1;
+                                                 d_typ_q_, typ_rows, d_typ_p_, st);
+                    cudaMemcpyAsync(h_typ_p_, d_typ_p_, (size_t) typ_rows * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) st);
+                    typ_n_ = typ_rows;
                 } else {
                     kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
                 }
@@ -2723,6 +2736,23 @@ public:
             std::fputc('\n', tf);
         }
         const DsparkDraft duo_drawn = last_drawn_;   // (BASALT_DUO_TRACE) the master's drawn drafts, before the draw takes them
+        // the thinking block's end, for think_accept: a closing tag among a window's tokens ends it until a window says
+        // otherwise (another pass, without the setting) or the conversation goes back before it
+        if (!(h.has_sampling && sp.think_accept > 0.0f)) {
+            typ_closed_ = false;
+            typ_closed_pos_ = -1;
+        } else {
+            if (typ_closed_pos_ >= 0) {   // a tag stood at that position in a window: kept when the text went past it
+                typ_closed_ = h.pos > typ_closed_pos_;
+                if (!typ_closed_) typ_closed_pos_ = -1;
+            }
+            if (!typ_closed_ && sp.think_close_id >= 0)
+                for (int t = 0; t < h.T; ++t)
+                    if (node_tok_[(size_t) t] == sp.think_close_id) {
+                        typ_closed_pos_ = h.pos + t;
+                        break;
+                    }
+        }
         sp.drafts = nullptr;   // device rows of the master's: not carried
         sp.q_ids = nullptr;
         sp.q_p = nullptr;
@@ -2809,13 +2839,15 @@ public:
             for (int t = 0; t < typ_n_; ++t) {
                 ++typ_rows_;
                 if (p[t] == node_tok_[(size_t) t + 1]) continue;
-                if (!(h_typ_p_[t] >= typical_)) break;
+                // the closing tag is never kept by its chance: where the thinking ends is the model's own draw
+                if (!(h_typ_p_[t] >= typ_p_) || (typical_ <= 0.0f && node_tok_[(size_t) t + 1] == sp.think_close_id)) break;
                 h_next_[t] = node_tok_[(size_t) t + 1];
                 ++typ_forced_;
+                typ_nll_ += -std::log(std::max((double) h_typ_p_[t], 1e-9));
             }
-            if (typ_windows_ % 500 == 0)
-                basalt::log::info("basalt node", "typical: %llu windows, %llu draft rows looked at, %llu kept by the chance alone",
-                                  (unsigned long long) typ_windows_, (unsigned long long) typ_rows_, (unsigned long long) typ_forced_);
+            if (typ_windows_ % 250 == 0)
+                basalt::log::info("basalt node", "typical: %llu windows, %llu draft rows looked at, %llu kept by the chance alone (their -log p summed: %.1f)",
+                                  (unsigned long long) typ_windows_, (unsigned long long) typ_rows_, (unsigned long long) typ_forced_, typ_nll_);
         }
         typ_n_ = 0;
         picks.assign(p, p + head);
@@ -4650,6 +4682,10 @@ private:
     float *d_typ_p_ = nullptr, *h_typ_p_ = nullptr;     // each row's chance of its draft
     int typ_n_ = 0;                                     // rows probed in the window being drawn
     uint64_t typ_forced_ = 0, typ_rows_ = 0, typ_windows_ = 0;
+    double typ_nll_ = 0.0;        // the kept-by-chance drafts' -log p, summed: what the reply's distribution moved by
+    float typ_p_ = 0.0f;          // the chance asked of the window being drawn
+    bool typ_closed_ = false;     // the request's closing tag has been among a window's tokens: the answer is drawn exactly
+    int64_t typ_closed_pos_ = -1;
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
     cudaStream_t stream_ = nullptr;
     cudaStream_t mix_st_ = nullptr;   // the hyper-connection mixes, a branch of the head
