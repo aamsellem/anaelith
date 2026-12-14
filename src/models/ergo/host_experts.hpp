@@ -55,7 +55,7 @@ private:
     std::vector<std::vector<uint8_t>> hq_;
     int ph_ = 0, parts_ = 1;
     std::atomic<int> next_{0}, arrived_{0};
-    uint64_t round_ = 0;
+    std::atomic<uint64_t> round_{0};   ///< bumped (under mu_) to start a phase
     bool quit_ = false;
     std::mutex mu_;
     std::condition_variable cv_;

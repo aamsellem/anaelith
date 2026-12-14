@@ -2,6 +2,7 @@
 #include "models/ergo/host_experts.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 namespace basalt::models::ergo {
 
@@ -80,11 +81,17 @@ void HostExperts::phase(int ph) {
 void HostExperts::work(int) {
     uint64_t seen = 0;
     for (;;) {
+        // a short spin first: the next block's phase usually starts within a millisecond (the card's attention), and a
+        // worker that slept in the kernel meanwhile wakes on a core that left its fast state
+        const auto spin0 = std::chrono::steady_clock::now();
+        while (round_.load(std::memory_order_acquire) == seen &&
+               std::chrono::steady_clock::now() - spin0 < std::chrono::microseconds(2000))
+            std::this_thread::yield();
         int ph;
         {
             std::unique_lock<std::mutex> g(mu_);
-            cv_.wait(g, [&] { return round_ != seen; });
-            seen = round_;
+            cv_.wait(g, [&] { return round_.load() != seen; });
+            seen = round_.load();
             if (quit_) return;
             ph = ph_;
         }
