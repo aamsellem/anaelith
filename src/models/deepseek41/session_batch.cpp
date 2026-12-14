@@ -170,7 +170,17 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
                 err = "the drawn drafts upload failed";
                 return nullptr;
             }
-            kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            typ_n_ = 0;
+            if (typical_ > 0.0f && node_ == 2 && (int) node_tok_.size() == h && typ_buffers()) {
+                for (int t = 0; t + 1 < h; ++t) h_typ_q_[t] = node_tok_[(size_t) t + 1];
+                cudaMemcpyAsync(d_typ_q_, h_typ_q_, (size_t) (h - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) st);
+                kernels::sample_tokens_probe(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_,
+                                             d_typ_q_, h - 1, d_typ_p_, st);
+                cudaMemcpyAsync(h_typ_p_, d_typ_p_, (size_t) (h - 1) * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) st);
+                typ_n_ = h - 1;
+            } else {
+                kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            }
         } else {
             argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
         }
@@ -190,6 +200,22 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         return nullptr;
     }
     return h_next_;
+}
+
+bool Session::typ_buffers() {
+    if (d_typ_q_ != nullptr) return true;
+    void *a = nullptr, *b = nullptr;
+    if (cudaMalloc(&a, kMaxWindow * sizeof(int32_t)) != cudaSuccess || cudaMalloc(&b, kMaxWindow * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_typ_q_, kMaxWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_typ_p_, kMaxWindow * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+        typical_ = 0.0f;
+        return false;
+    }
+    allocs_.push_back(a);
+    allocs_.push_back(b);
+    d_typ_q_ = (int32_t*) a;
+    d_typ_p_ = (float*) b;
+    return true;
 }
 
 // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,

@@ -53,6 +53,8 @@ Session::~Session() {
     if (h_next_) cudaFreeHost(h_next_);
     if (h_emb4_) cudaFreeHost(h_emb4_);
     if (h_drawn_) cudaFreeHost(h_drawn_);
+    if (h_typ_q_) cudaFreeHost(h_typ_q_);
+    if (h_typ_p_) cudaFreeHost(h_typ_p_);
 }
 
 // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
@@ -113,6 +115,11 @@ bool Session::init(std::string& err) {
         node_pipe_ = pp != nullptr ? std::clamp(std::atoi(pp), 0, 2) : 0;
         if (const char* pb = std::getenv("BASALT_NODE_PIPE_BIAS"); pb != nullptr && std::atof(pb) > 0.0) pipe_bias_ = (float) std::atof(pb);
     } else if (node_ == 2) {
+        if (const char* ty = std::getenv("BASALT_NODE_TYPICAL"); ty != nullptr && std::atof(ty) > 0.0) {
+            typical_ = (float) std::atof(ty);
+            basalt::log::warn("basalt node", "BASALT_NODE_TYPICAL=%.3f: sampled windows keep a draft the model gives that chance or more (a trial: the reply "
+                              "no longer has the model's distribution)", (double) typical_);
+        }
         if (const char* tr = std::getenv("BASALT_NODE_TRACE"); tr != nullptr && *tr && node_trace_file() == nullptr)
             node_trace_file() = std::fopen(tr, "w");
         const char* g = std::getenv("BASALT_NODE_GUESS");

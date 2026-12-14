@@ -418,6 +418,20 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
     node_prof_[0] = ms(wr0, wr1);
     node_prof_[1] = ms(wl0, wl1);
     node_prof_[2] = ms(wl1, std::chrono::steady_clock::now());
+    if (typ_n_ > 0 && head == h.T) {   // (the trial) a draft the row did not draw is kept when the model gives it the chance asked
+        ++typ_windows_;
+        for (int t = 0; t < typ_n_; ++t) {
+            ++typ_rows_;
+            if (p[t] == node_tok_[(size_t) t + 1]) continue;
+            if (!(h_typ_p_[t] >= typical_)) break;
+            h_next_[t] = node_tok_[(size_t) t + 1];
+            ++typ_forced_;
+        }
+        if (typ_windows_ % 500 == 0)
+            basalt::log::info("basalt node", "typical: %llu windows, %llu draft rows looked at, %llu kept by the chance alone",
+                              (unsigned long long) typ_windows_, (unsigned long long) typ_rows_, (unsigned long long) typ_forced_);
+    }
+    typ_n_ = 0;
     picks.assign(p, p + head);
     if (std::FILE* df = duo_trace_file(); df != nullptr && head > 0) {
         DuoWinRec wr{};

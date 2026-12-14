@@ -266,6 +266,7 @@ protected:
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool typ_buffers();
     bool batch_end(std::optional<cudaError_t> synced) override;
     // session_node.cpp
     model::Result node_window(const model::DecodeRequest& q);
@@ -511,6 +512,13 @@ private:
     core::HeadDraws draws_;          // the request's bias and the requests on the head rows, on the head card
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
+    // BASALT_NODE_TYPICAL=P on a two-node worker (a trial, LOSSY: the reply no longer has the model's distribution): a
+    // sampled window keeps a draft the row did not draw when the model gives that draft a chance of at least P.
+    float typical_ = 0.0f;
+    int32_t *d_typ_q_ = nullptr, *h_typ_q_ = nullptr;   // the window's drafts, row by row
+    float *d_typ_p_ = nullptr, *h_typ_p_ = nullptr;     // each row's chance of its draft
+    int typ_n_ = 0;                                     // rows probed in the window being drawn
+    uint64_t typ_forced_ = 0, typ_rows_ = 0, typ_windows_ = 0;
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
     cudaStream_t stream_ = nullptr;
     cudaStream_t mix_st_ = nullptr;   // the hyper-connection mixes, a branch of the head
