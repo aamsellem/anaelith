@@ -43,6 +43,8 @@ public:
     /// One token at `pos` (positions in order from 0): from `token` when the span embeds, else from the hidden row `x`
     /// (host, n_embd floats); leaves the hidden row in `x` and, when the span ends in the head, the logits in `logits`.
     bool step(int32_t token, int64_t pos, std::vector<float>& x, std::vector<float>* logits, std::string& err);
+    /// Block l's chosen experts at the last step (in slot order), when the span has experts off the card.
+    const std::vector<int32_t>& picks(int l) const { return picks_[(size_t) (l - span_.first)]; }
     /// Bytes the span placed on the card.
     uint64_t device_bytes() const { return bytes_; }
 
@@ -69,6 +71,7 @@ private:
     std::unique_ptr<HostExperts> host_;
     std::vector<float> host_y_, host_a_;
     std::vector<int32_t> host_ids_;
+    std::vector<std::vector<int32_t>> picks_;
     int64_t card_experts_ = 0, host_experts_ = 0;
     Geometry g_;
     Span span_;

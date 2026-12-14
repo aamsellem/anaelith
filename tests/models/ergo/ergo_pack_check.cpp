@@ -64,6 +64,16 @@ int main(int argc, char** argv) {
         }
         const double rel = std::sqrt(num / den), cs = dot / std::sqrt(den * nx);
         bad += !(rel < 0.05 && cs > 0.998);
+        int flip = -1, same = 0, total = 0;   // the first block whose chosen experts differ from the reference's
+        for (int l = pack.geo.n_dense; l < blocks; ++l) {
+            std::vector<int> a(fwd.picks(l).begin(), fwd.picks(l).end()), b = ref.picked(l);
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            if (a != b && flip < 0) flip = l;
+            for (int e : a) same += std::binary_search(b.begin(), b.end(), e);
+            total += (int) a.size();
+        }
+        std::printf("    routing: %d/%d picks the same, first block that differs %d\n", same, total, flip);
         std::printf("pos %d token %d: rel RMS %.4f cos %.6f  (card step %.1f ms)\n", pos, tok, rel, cs, ms);
         ++pos;
     }

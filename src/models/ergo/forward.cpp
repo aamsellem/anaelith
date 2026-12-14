@@ -183,6 +183,7 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
     host_y_.resize((size_t) g_.n_used * n);
     host_a_.resize((size_t) n);
     host_ids_.resize((size_t) g_.n_used);
+    picks_.assign(layers_.size(), {});
     const int k = g_.n_used, qkv_rows = (nh + 2 * nkv) * hd;
     const int widest = std::max({n, qkv_rows, nh * hd, max_ff});
     x_ = (float*) dev((uint64_t) n * 4);
@@ -269,6 +270,7 @@ bool Forward::step(int32_t token, int64_t pos, std::vector<float>& x, std::vecto
                 cudaMemcpyAsync(host_ids_.data(), ids_, (size_t) k * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(host_a_.data(), a_, (size_t) n * 4, cudaMemcpyDeviceToHost, s);
                 cudaStreamSynchronize(s);
+                picks_[i] = host_ids_;
                 bool host[64];
                 bool any = false;
                 for (int j = 0; j < k; ++j) any |= (host[j] = !L.on_card[(size_t) host_ids_[(size_t) j]]);
