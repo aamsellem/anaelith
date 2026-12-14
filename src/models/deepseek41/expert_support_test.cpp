@@ -1,6 +1,7 @@
 // src/models/deepseek41/expert_support_test.cpp - the grouped expert kernels' support for the DeepSeek packs (the
-// published ones and UD-Q2_K_XL) and their quantization pairs at the expert geometry: every gate/up x down pair those
-// packs carry is taken, MXFP4 is refused as gate/up. The check is a host function; no GPU.
+// published ones, UD-Q2_K_XL and Xylolabs' IQ2_XXS with Q2_K down layers) and their quantization pairs at the expert
+// geometry: every gate/up x down pair those packs carry is taken, MXFP4 is refused as gate/up. The check is a host
+// function; no GPU.
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include "basalt/ggml/ggml.h"
@@ -26,6 +27,9 @@ int main() {
             ++pairs;
         }
     bad += !native_expert_supported(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, kNEmbd, kNFf);
+    ++pairs;
+    // Xylolabs' IQ2_XXS set: IQ2_XXS gate/up with Q2_K down on five layers
+    bad += !native_expert_supported(GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K, kNEmbd, kNFf);
     ++pairs;
     bad += !native_expert_supported(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 2048, 2048);
     ++pairs;
