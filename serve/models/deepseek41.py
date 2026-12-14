@@ -35,6 +35,22 @@ _CONTENT_HOLD = (CALLS_GAP + CALLS_START, CALLS_START)
 _VALUE_HOLD = (PARAM_END,)
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
+# A request that offers tools gets a tolerant reading of the call markup, for a model that drops parts of it: an
+# invoke element of an offered tool without its block header, the tags without the DSML marker (`<invoke name="N">`,
+# `<parameter name="P">`), and a parameter without its `string` attribute (typed by the tool's schema).
+_D = "(?:" + re.escape(enc.dsml_token) + " )?"
+INVOKE_ANY = re.compile(r'^<' + _D + r'invoke name="([^"]*)">')
+PARAM_ANY = re.compile(r'^<(' + re.escape(enc.dsml_token) + r' )?parameter name="([^"]*)"(?: string="(true|false)")?>')
+BARE_INVOKE_PREFIX = '<invoke name="'
+BARE_INVOKE_END = "</invoke>"
+BARE_PARAM_PREFIX = '<parameter name="'
+BARE_PARAM_END = "</parameter>"
+BLOCK_ENDS = (CALLS_END, "</calls>", "</function_calls>", "</tool_calls>")
+BLOCK_HEADS = ("<function_calls>", "<calls>", "<tool_calls>")   # a header of another dialect before a bare invoke: dropped
+LOOSE_OPENERS = (INVOKE_PREFIX, BARE_INVOKE_PREFIX)
+LOOSE_HOLD = LOOSE_OPENERS + tuple(CALLS_GAP + o for o in LOOSE_OPENERS)   # held back while they may be arriving
+_CONTENT_HOLD_LOOSE = _CONTENT_HOLD + LOOSE_HOLD
+
 # the frontend's levels -> the encoder's scale (low 50, high 75, max 100, or 1-100); medium is the model's default (high)
 EFFORTS = {"low": "low", "medium": None, "high": "high", "max": "max"}
 
@@ -88,6 +104,18 @@ class DeepseekParser:
         self.pname, self.pstring = "", True
         self._pvalue_parts: list[str] = []
         self.block_called = False
+        # the offered tools' parameter types by tool name; empty: the strict reading only
+        self.schemas: dict[str, dict] = {}
+        for t in tools or []:
+            f = t.get("function", t) if isinstance(t, dict) else {}
+            if isinstance(f, dict) and isinstance(f.get("name"), str):
+                props = (f.get("parameters") or {}).get("properties") if isinstance(f.get("parameters"), dict) else None
+                self.schemas[f["name"]] = props if isinstance(props, dict) else {}
+        self.loose = bool(self.schemas)
+        self.pclose = PARAM_END         # the close tag of the value being read
+        self.fenced = False             # the content so far is inside a ``` fence
+        self.ticks = 0                  # backticks at its end that do not make a fence yet
+        self.line = ""                  # the content so far after its last newline
 
     @property
     def pvalue(self) -> str:
@@ -102,6 +130,73 @@ class DeepseekParser:
         self._args(out, "}")
         out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=self.args, id=self.call.id)))
         self.call = None
+
+    def _text(self, out: list, text: str) -> None:
+        """Content out, with the fence and line state a bare invoke is judged by."""
+        if not text:
+            return
+        out.append(Event("content", text))
+        if self.loose:
+            self.fenced, self.ticks = self._fence(text)
+            cut = text.rfind("\n")
+            self.line = text[cut + 1:] if cut >= 0 else (self.line + text)[-200:]
+
+    def _fence(self, text: str) -> tuple[bool, int]:
+        """(inside a ``` fence, backticks of an unfinished run) once `text` follows the content so far."""
+        fenced, run = self.fenced, self.ticks
+        if "`" not in text:
+            return fenced, 0
+        for ch in text:
+            run = run + 1 if ch == "`" else 0
+            if run == 3:
+                fenced, run = not fenced, 0
+        return fenced, run
+
+    def _param_is_string(self, name: str, attr: str | None):
+        """True: text; False: JSON; None: no `string` attribute and no declared type, settled by the value."""
+        if attr is not None:
+            return attr == "true"
+        kind = (self.schemas.get(self.call.name if self.call else "", {}).get(name) or {}).get("type")
+        if kind == "string":
+            return True
+        return False if isinstance(kind, str) else None
+
+    def _open_call(self, out: list, name: str) -> None:
+        self.call = ToolCall(name=name, arguments={})
+        self.args, self.first, self.sub, self.block_called = {}, True, "invoke", True
+        if self.stream_tools:
+            out.append(Event("tool_start", call=self.call))
+        self._args(out, "{")
+
+    def _loose_call(self, out: list, limit: int) -> bool | None:
+        """An invoke element of an offered tool that starts in the content without its block header, before `limit`
+        (the block header's place, -1 for none). True: the state changed (the call is open, or its text was passed
+        on); False: wait for more text; None: nothing of the kind."""
+        at = min((i for i in (self.buf.find(o) for o in LOOSE_OPENERS) if i >= 0), default=-1)
+        if at < 0 or 0 <= limit < at:
+            return None
+        start = self.buf.rfind("\n", 0, at) + 1        # the opener's line
+        before = self.buf[start:at] if start else self.line + self.buf[:at]
+        m = INVOKE_ANY.match(self.buf[at:])
+        if m is None:
+            rest = self.buf[at:]
+            if ">" not in rest and "\n" not in rest and len(rest) < 256:   # the tag is still arriving
+                self._text(out, self.buf[:start])
+                self.buf = self.buf[start:]
+                return False
+        if m is None or m.group(1) not in self.schemas or before.strip() or self._fence(self.buf[:start])[0]:
+            end = at + (m.end() if m else 1)             # text: an example, an unknown name, mid-sentence, in a fence
+            self._text(out, self.buf[:end])
+            self.buf = self.buf[end:]
+            return True
+        text = self.buf[:start].rstrip()
+        for head in BLOCK_HEADS:
+            if text.endswith(head):
+                text = text[:len(text) - len(head)].rstrip()
+        self._text(out, text)
+        self.buf, self.state = self.buf[at + m.end():], "call"
+        self._open_call(out, m.group(1))
+        return True
 
     # ------------------------------------------------------------------ text outside the call block
     def _reasoning(self, out: list) -> bool:
@@ -136,19 +231,21 @@ class DeepseekParser:
         if not buf:
             return False
         if "<" not in buf and not buf.endswith("\n"):
-            out.append(Event("content", buf))
+            self._text(out, buf)
             self.buf = ""
             return False
         calls = buf.find(CALLS_START)
+        if self.loose:
+            loose = self._loose_call(out, calls)
+            if loose is not None:
+                return loose
         if calls >= 0:
-            text = buf[:calls].rstrip("\n")
-            if text:
-                out.append(Event("content", text))
+            self._text(out, buf[:calls].rstrip("\n"))
             self.buf, self.state, self.sub, self.block_called = buf[calls + len(CALLS_START):], "call", "between", False
             return True
-        keep = frontend.hold_back(buf, _CONTENT_HOLD)
+        keep = frontend.hold_back(buf, _CONTENT_HOLD_LOOSE if self.loose else _CONTENT_HOLD)
         if len(buf) > keep:
-            out.append(Event("content", buf[:len(buf) - keep]))
+            self._text(out, buf[:len(buf) - keep])
             self.buf = buf[len(buf) - keep:]
         return False
 
@@ -164,22 +261,23 @@ class DeepseekParser:
                         out.append(Event("tool_args", _encode_str(buf)[1:-1], self.call))
                     self.buf = ""
                 return False
-            end = buf.find(PARAM_END)
+            end = buf.find(self.pclose)
             if end >= 0:
                 text = buf[:end]
                 if text:
                     self._pvalue_parts.append(text)
                 pvalue = "".join(self._pvalue_parts)
                 self._pvalue_parts = []
-                self.args[self.pname] = _value(pvalue, self.pstring)
+                # pstring None: no `string` attribute and no declared type, the value settles it
+                self.args[self.pname] = _value(pvalue.strip() if self.pstring is None else pvalue, bool(self.pstring))
                 if self.stream_tools:
                     if self.pstring:
                         self._args(out, _encode_str(text)[1:-1] + '"')
                     else:
                         self._args(out, _JSON_ENCODE(self.args[self.pname]))
-                self.buf, self.sub = buf[end + len(PARAM_END):], "invoke"
+                self.buf, self.sub = buf[end + len(self.pclose):], "invoke"
                 return True
-            keep = frontend.hold_back(buf, _VALUE_HOLD)
+            keep = frontend.hold_back(buf, _VALUE_HOLD if self.pclose == PARAM_END else (self.pclose,))
             cut = len(buf) - keep
             if cut:
                 text = buf[:cut]
@@ -193,17 +291,20 @@ class DeepseekParser:
             if s.startswith(CALLS_END):
                 self.buf, self.state = s[len(CALLS_END):], "content"
                 return True
-            m = INVOKE_HEAD.match(s)
+            if self.loose:
+                for end in BLOCK_ENDS[1:]:
+                    if s.startswith(end):
+                        self.buf, self.state = s[len(end):], "content"
+                        return True
+            m = (INVOKE_ANY if self.loose else INVOKE_HEAD).match(s)
             if m:
-                self.call = ToolCall(name=m.group(1), arguments={})
-                self.args, self.first, self.sub, self.block_called = {}, True, "invoke", True
                 self.buf = s[m.end():]
-                if self.stream_tools:
-                    out.append(Event("tool_start", call=self.call))
-                self._args(out, "{")
+                self._open_call(out, m.group(1))
                 return True
             if s and not (CALLS_END.startswith(s) or INVOKE_PREFIX.startswith(s) or
-                          (s.startswith(INVOKE_PREFIX) and ">" not in s and "\n" not in s)):
+                          (s.startswith(INVOKE_PREFIX) and ">" not in s and "\n" not in s) or
+                          (self.loose and (any(e.startswith(s) for e in BLOCK_ENDS) or BARE_INVOKE_PREFIX.startswith(s) or
+                                           (s.startswith(BARE_INVOKE_PREFIX) and ">" not in s and "\n" not in s)))):
                 if not self.block_called:
                     out.append(Event("content", CALLS_START))    # not a call block: the opener is text
                 else:
@@ -212,16 +313,23 @@ class DeepseekParser:
                 return True
             return False
         s = self.buf.lstrip()           # invoke
-        if s.startswith(INVOKE_END):
-            self.buf, self.sub = s[len(INVOKE_END):], "between"
-            self._end_call(out)
-            return True
+        for end in (INVOKE_END, BARE_INVOKE_END) if self.loose else (INVOKE_END,):
+            if s.startswith(end):
+                self.buf, self.sub = s[len(end):], "between"
+                self._end_call(out)
+                return True
         m = PARAM_HEAD.match(s)
-        if m:
-            self.pname, self.pstring = m.group(1), m.group(2) == "true"
+        loose = PARAM_ANY.match(s) if self.loose and m is None else None
+        if m or loose:
+            if m:
+                self.pname, self.pstring, self.pclose = m.group(1), m.group(2) == "true", PARAM_END
+            else:                       # no DSML marker, or no `string` attribute: the tool's schema types it
+                self.pname, self.pclose = loose.group(2), PARAM_END if loose.group(1) else BARE_PARAM_END
+                self.pstring = self._param_is_string(self.pname, loose.group(3))
+                m = loose
             self._pvalue_parts = []
             if self.stream_tools:
-                self._args(out, ("" if self.first else ",") + _encode_str(m.group(1)) + ":")
+                self._args(out, ("" if self.first else ",") + _encode_str(self.pname) + ":")
             self.first = False
             if self.pstring:
                 self._args(out, '"')
@@ -230,6 +338,9 @@ class DeepseekParser:
         if not s or INVOKE_END.startswith(s) or PARAM_PREFIX.startswith(s) or (
                 s.startswith(PARAM_PREFIX) and ">" not in s and "\n" not in s):
             return False                # a tag still arriving
+        if self.loose and (BARE_INVOKE_END.startswith(s) or BARE_PARAM_PREFIX.startswith(s) or (
+                s.startswith(BARE_PARAM_PREFIX) and ">" not in s and "\n" not in s)):
+            return False
         # malformed tag or unexpected text inside an invoke: close streamed JSON (no tool_call) and recover
         self._args(out, "}")
         self.call = None
@@ -249,6 +360,10 @@ class DeepseekParser:
                         return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
                     return []
             elif not delta.endswith("\n"):
+                if self.loose and self.state == "content":   # the fence and line state a bare invoke is judged by
+                    out0: list[Event] = []
+                    self._text(out0, delta)
+                    return out0
                 return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []
