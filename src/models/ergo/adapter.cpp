@@ -1,8 +1,16 @@
-// Ergo adapter: registers the architecture, validates and describes the file from its `ergo.*` metadata, and gives
-// the server the model's token names, chat forms and pre-tokenizer.
+// Ergo adapter: registers the architecture, validates and describes the file from its `ergo.*` metadata, makes its
+// ErgoModel (one card, or a two-node run's master or worker), and gives the server the model's token names, chat forms
+// and tokenizer.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
+#include "basalt/model/flags.hpp"
+#include "basalt/platform/node_link.hpp"
 #include "basalt/program/options.hpp"
 #include "models/ergo/meta.hpp"
+#include "models/ergo/model.hpp"
+
+#include <cstdlib>
 
 namespace basalt::models::ergo {
 namespace {
@@ -20,6 +28,32 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "ergo"}; }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<ErgoModel>(); }
+    // a two-node run (model.hpp): the flags set the environment the model reads, which works alone too
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&,
+                    int& code) const override {
+        using model::Flag;
+        const std::string v = value.text != nullptr ? value.text : "";
+        switch (row.id) {
+        case Flag::node_role: ::setenv("BASALT_NODE_ROLE", v.c_str(), 1); break;
+        case Flag::node_peer:
+        case Flag::node_listen: {
+            const bool peer = row.id == Flag::node_peer;
+            std::string host;
+            int port = 0;
+            if (!platform::parse_host_port(v, host, port)) {
+                basalt::log::error("basalt ergo", "%s %s: %s", row.name, v.c_str(),
+                                   peer ? "HOST:PORT, the worker's address" : "ADDR:PORT, where the worker listens");
+                code = 2;
+            }
+            ::setenv(peer ? "BASALT_NODE_PEER" : "BASALT_NODE_LISTEN", v.c_str(), 1);
+            break;
+        }
+        case Flag::node_cut: ::setenv("BASALT_NODE_CUT", std::to_string(value.number).c_str(), 1); break;
+        default: return false;
+        }
+        return true;
+    }
     // A call: <ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>, the arguments in the tool schema's order.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;

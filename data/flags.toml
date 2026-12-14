@@ -246,15 +246,15 @@ route-tail-skip.doc = {type = "`true` or 1 to k-1 (k: the model's routed experts
 route-prior.flag = {value = "[LAMBDA]", form = "optional", type = "custom", models = ["qwen4exp", "deepseek41", "hy4flash", "ernie55"]}
 route-prior.help = "MoE models that take it (docs/configuration): a decode window picks its k\nexperts as if each one a GPU holds had LAMBDA added to its router logit; the\nweights stay the router's.  Faster, but LESS ACCURATE than the model\n(docs/precision/quality.md#lossy-routing-flags).\nLAMBDA in (0, 16], higher routes harder toward held experts; the flag alone = the\nmodel's own value (docs/configuration).  Default off (exact)"
 route-prior.doc = {type = "`true` or 0 to 16", default = "off", text = "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"}
-node-role.flag = {value = "master|worker", type = "choice", choices = ["master", "worker"], default = "", error = "--node-role: master or worker", models = ["qwen4exp", "deepseek41"]}
+node-role.flag = {value = "master|worker", type = "choice", choices = ["master", "worker"], default = "", error = "--node-role: master or worker", models = ["qwen4exp", "deepseek41", "ergo"]}
 node-role.help = "two machines, one model (docs/architecture/two-node.md): the master runs the\nfirst layers, the drafter and the server; the worker the layers from the cut, the\nhead and the sampling.  Each holds its own layers' experts in its VRAM and RAM"
-node-peer.flag = {value = "HOST:PORT", type = "string", models = ["qwen4exp", "deepseek41"]}
+node-peer.flag = {value = "HOST:PORT", type = "string", models = ["qwen4exp", "deepseek41", "ergo"]}
 node-peer.help = "the master's: the worker's address"
-node-listen.flag = {value = "ADDR:PORT", type = "string", models = ["qwen4exp", "deepseek41"]}
+node-listen.flag = {value = "ADDR:PORT", type = "string", models = ["qwen4exp", "deepseek41", "ergo"]}
 node-listen.help = "the worker's: where it listens for the master"
 node-back.flag = {value = "ADDR:PORT", type = "string", models = ["qwen4exp"]}
 node-back.help = "on both nodes or neither: the worker's answers come back on a second connection\nthe worker opens to the master (two nodes in pods behind exposed ports)"
-node-cut.flag = {value = "L", type = "i64", models = ["qwen4exp", "deepseek41"]}
+node-cut.flag = {value = "L", type = "i64", models = ["qwen4exp", "deepseek41", "ergo"]}
 node-cut.help = "the worker's first layer, the same on both (default: the model's own)"
 node-spin-us.flag = {value = "U", type = "int", min = 0, default = 200, models = ["qwen4exp"]}
 node-spin-us.help = "a receive polls the link U us before it sleeps (default {default})"

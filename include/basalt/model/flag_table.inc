@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 13a15a58ba5eabcf49a618dad629400377c499831052a54d59ede06d3c5bdb11
+// table sha256 d088bb57beacac34c3c2f9687af1c1100eba9317cc5294a85e066c81115d8342
 // models sha256 b5f62f5c641b1975a401feb55af03c74e882632c582e5c3a81cea24f7ff442b1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -98,11 +98,11 @@ BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "ba
 BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(node_back, "--node-back", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(node_chain, "--node-chain", Choice, false, false, 0x2, 0x0, 0, "on|off", "--node-chain: on (the default) or off", "basalt")
-BASALT_FLAG(node_cut, "--node-cut", I64, false, false, 0x3, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(node_listen, "--node-listen", String, false, false, 0x3, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(node_peer, "--node-peer", String, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(node_cut, "--node-cut", I64, false, false, 0x203, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(node_listen, "--node-listen", String, false, false, 0x203, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(node_peer, "--node-peer", String, false, false, 0x203, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(node_pipe, "--node-pipe", Choice, false, false, 0x2, 0x0, 0, "off|on|auto", "--node-pipe: off, on or auto", "basalt")
-BASALT_FLAG(node_role, "--node-role", Choice, false, false, 0x3, 0x0, 0, "master|worker", "--node-role: master or worker", "basalt")
+BASALT_FLAG(node_role, "--node-role", Choice, false, false, 0x203, 0x0, 0, "master|worker", "--node-role: master or worker", "basalt")
 BASALT_FLAG(node_spin_us, "--node-spin-us", Int, false, false, 0x1, 0x3ff, 0, "", "", "basalt")
 BASALT_FLAG(peer_adapt_swaps, "--peer-adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_exclusive, "--peer-exclusive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

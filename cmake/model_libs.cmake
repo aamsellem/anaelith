@@ -16,7 +16,8 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model PUBLIC artifact warnings)
+# start.cpp places a start through core::Loader: a build of one model that links nothing else of core still links it
+target_link_libraries(model PUBLIC artifact warnings core)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -603,12 +604,12 @@ endif()
 
 if(BASALT_MODEL_ERGO)
 # Ergo (ergo): the adapter validates and describes the file and gives the server its chat forms; the pack reader is
-# shared with the tests. The GPU forward pass is not here yet, so the model does not load.
+# shared with the tests. ErgoModel serves it on one card or over two nodes (src/models/ergo/model.hpp).
 add_library(ergo_kernels STATIC src/models/ergo/kernels/glue.cu)
 target_include_directories(ergo_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ergo_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_ergo STATIC src/models/ergo/adapter.cpp src/models/ergo/pack.cpp src/models/ergo/forward.cpp src/models/ergo/forward_prefill.cpp
-  src/models/ergo/host_experts.cpp src/models/ergo/node.cpp)
+  src/models/ergo/host_experts.cpp src/models/ergo/node.cpp src/models/ergo/model.cpp)
 target_include_directories(model_ergo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_ergo PUBLIC model core ergo_kernels kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BUILD_TESTING)
