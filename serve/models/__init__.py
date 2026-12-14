@@ -109,6 +109,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
+    if arch == "ergo":
+        from serve.models.ergo import Ergo
+        return Ergo()
     if arch == "gemma4":
         from serve.models.gemma4 import Gemma4
         return Gemma4()
