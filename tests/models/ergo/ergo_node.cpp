@@ -107,9 +107,17 @@ int main(int argc, char** argv) {
     // leading flags: --write-order (the ORDER file is rewritten from the run's router counts; read-only otherwise),
     // --spin-us N (the CPU workers' wait before they sleep)
     bool write = false;
-    int spin_us = 1000;
-    while (argc > 1 && (std::string(argv[1]) == "--write-order" || std::string(argv[1]) == "--spin-us")) {
-        if (std::string(argv[1]) == "--write-order") {
+    int spin_us = 1000, chunk = 0;
+    bool serve_many = false;
+    while (argc > 1 && (std::string(argv[1]) == "--write-order" || std::string(argv[1]) == "--spin-us" ||
+                        std::string(argv[1]) == "--chunk" || std::string(argv[1]) == "--serve-many")) {
+        if (std::string(argv[1]) == "--serve-many") {
+            serve_many = true;
+            --argc, ++argv;
+        } else if (std::string(argv[1]) == "--chunk" && argc > 2) {   // the master reads the prompt in chunks of N tokens
+            chunk = std::atoi(argv[2]);
+            argc -= 2, argv += 2;
+        } else if (std::string(argv[1]) == "--write-order") {
             write = true;
             --argc, ++argv;
         } else if (argc > 2) {
@@ -143,7 +151,10 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             std::fflush(stdout);
             auto l = NodeListener::open("0.0.0.0", std::atoi(argv[4]), err);
-            if (!l || !w.serve(*l, err)) return fail(err);
+            if (!l) return fail(err);
+            do {   // one master after another (--serve-many), else the first one only
+                if (!w.serve(*l, err)) return fail(err);
+            } while (serve_many);
             std::printf("worker: %.1f experts a token on the CPU\n", (double) w.forward().cpu_picks() / std::max(1, w.steps()));
             if (write && !order.empty()) write_order(order, w.forward().hot_order());
             return 0;
@@ -166,9 +177,19 @@ int main(int argc, char** argv) {
         int32_t top = 0;
         std::vector<float> logits;
         const auto p0 = std::chrono::steady_clock::now();
-        for (int32_t t : toks) {
-            if (!m.step(t, pos++, top, lf ? &logits : nullptr, err)) return fail(err);
+        if (chunk > 0) {   // the prompt in chunks; the logits file gets the last prompt row's, then the steps'
+            for (size_t c0 = 0; c0 < toks.size(); c0 += (size_t) chunk) {
+                const int rows = (int) std::min(toks.size() - c0, (size_t) chunk);
+                const bool last = c0 + (size_t) rows == toks.size();
+                if (!m.prefill(toks.data() + c0, rows, pos, top, last && lf ? &logits : nullptr, err)) return fail(err);
+                pos += rows;
+            }
             if (lf) std::fwrite(logits.data(), 4, logits.size(), lf);
+        } else {
+            for (int32_t t : toks) {
+                if (!m.step(t, pos++, top, lf ? &logits : nullptr, err)) return fail(err);
+                if (lf) std::fwrite(logits.data(), 4, logits.size(), lf);
+            }
         }
         const double prompt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
         std::vector<double> ms;

@@ -607,7 +607,7 @@ if(BASALT_MODEL_ERGO)
 add_library(ergo_kernels STATIC src/models/ergo/kernels/glue.cu)
 target_include_directories(ergo_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ergo_kernels PUBLIC ${_gpu_runtime_target})
-add_library(model_ergo STATIC src/models/ergo/adapter.cpp src/models/ergo/pack.cpp src/models/ergo/forward.cpp
+add_library(model_ergo STATIC src/models/ergo/adapter.cpp src/models/ergo/pack.cpp src/models/ergo/forward.cpp src/models/ergo/forward_prefill.cpp
   src/models/ergo/host_experts.cpp src/models/ergo/node.cpp)
 target_include_directories(model_ergo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_ergo PUBLIC model core ergo_kernels kernels kernels_cpu platform ${_gpu_runtime_target})

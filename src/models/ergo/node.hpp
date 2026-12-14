@@ -23,6 +23,9 @@ public:
     /// Loads blocks [0, cut) and the embedding, then connects to the worker at host:port.
     bool open(const Pack& p, int cut, int64_t context, const Placement& place, const std::string& host, int port,
               std::string& err);
+    /// A prompt chunk of `rows` tokens at pos0..: through both spans at once, one hop for the chunk's rows; the
+    /// worker's pick after the last row into `top`, that row's logits into `logits` when given.
+    bool prefill(const int32_t* tokens, int rows, int64_t pos0, int32_t& top, std::vector<float>* logits, std::string& err);
     /// One token at `pos`: the worker's pick into `top`, its logits into `logits` when given.
     bool step(int32_t token, int64_t pos, int32_t& top, std::vector<float>* logits, std::string& err);
     Forward& forward() { return fwd_; }

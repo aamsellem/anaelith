@@ -26,6 +26,9 @@ void relu2_scaled(const float* u, int rows, int n, float* h, void* stream);
 void moe_combine(const float* y, const float* w, const int32_t* ids, int k, const float* pen, const float* sh,
                  const float* sh_w, float eps, int n, float* ffn, void* stream);
 
+/// Rows i of `src` into `dst` (n floats each) where flag[i] is set: the CPU's expert rows beside the card's.
+void copy_flagged_rows(const float* src, const uint8_t* flag, int rows, int n, float* dst, void* stream);
+
 /// The `pad` routed experts past `n` a router pads to: bias -1e30 so they are never chosen.
 void fill_f32(float* x, int64_t n, float v, void* stream);
 

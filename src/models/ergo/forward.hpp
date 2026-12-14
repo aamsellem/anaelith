@@ -55,6 +55,12 @@ public:
     int64_t cpu_picks() const;
     /// Block l's chosen experts at the last step (in slot order), when the span has experts off the card.
     const std::vector<int32_t>& picks(int l) const { return picks_[(size_t) (l - span_.first)]; }
+    /// A prompt chunk: `rows` tokens at positions pos0.. (in order after every earlier position) through the span's
+    /// blocks together, each routed expert read once for the chunk. From `tokens` when the span embeds, else from the
+    /// hidden rows `x` ([rows][n_embd]); leaves the rows in `x` and, when the span ends in the head, the last row's
+    /// logits in `logits`. Each row gives what `step` gives it, to the rounding of the products' column counts.
+    bool prefill(const int32_t* tokens, int rows, int64_t pos0, std::vector<float>& x, std::vector<float>* logits,
+                 std::string& err);
     /// Bytes the span placed on the card.
     uint64_t device_bytes() const { return bytes_; }
 
@@ -77,6 +83,20 @@ private:
     const void* tensor(const Pack& p, const std::string& name, int* type, std::string& err);
     bool read(const Pack& p, uint64_t offset, uint64_t bytes, void* dst, std::string& err);
     void mmvq(int type, const void* w, const float* x, int n_in, int n_out, float* y);
+    void mmvq_cols(int type, const void* w, const float* x, int n_in, int n_out, int cols, float* y);
+    bool chunk_buffers(int rows, std::string& err);
+    // a prompt chunk's rows (forward_prefill.cpp), sized for chunk_cap_ rows on first use
+    int chunk_cap_ = 0;
+    float *cx_ = nullptr, *ca_ = nullptr, *cqkv_ = nullptr, *cq_ = nullptr, *catt_ = nullptr, *co_ = nullptr;
+    float *cu_ = nullptr, *ch_ = nullptr, *cy_ = nullptr, *cyh_ = nullptr, *csh_ = nullptr, *cffn_ = nullptr;
+    float *crlog_ = nullptr, *cwts_ = nullptr;
+    void *cxq_ = nullptr, *cscr_ = nullptr;
+    int32_t *ctok_in_ = nullptr, *cids_ = nullptr, *cstart_ = nullptr, *cng_ = nullptr, *cdst_ = nullptr, *cetok_ = nullptr;
+    unsigned long long* cgptr_ = nullptr;
+    uint8_t* cflag_ = nullptr;
+    float *ch_a_ = nullptr, *ch_y_ = nullptr;   ///< page-locked: the chunk's inputs and the CPU's rows
+    int32_t* ch_ids_ = nullptr;
+    uint8_t* ch_flag_ = nullptr;
 
     std::unique_ptr<HostExperts> host_;
     float *host_y_ = nullptr, *host_a_ = nullptr;   ///< page-locked: the copies run beside the card's work

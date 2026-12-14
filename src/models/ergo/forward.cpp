@@ -33,7 +33,8 @@ Forward::Forward() = default;
 Forward::~Forward() {
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
     for (void* p : allocs_) cudaFree(p);
-    for (void* p : {(void*) host_y_, (void*) host_a_, (void*) host_ids_})
+    for (void* p : {(void*) host_y_, (void*) host_a_, (void*) host_ids_, (void*) ch_a_, (void*) ch_y_, (void*) ch_ids_,
+                    (void*) ch_flag_})
         if (p) cudaFreeHost(p);
     if (ready_) cudaEventDestroy((cudaEvent_t) ready_);
     if (stream_) cudaStreamDestroy((cudaStream_t) stream_);

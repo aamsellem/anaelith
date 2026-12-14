@@ -130,6 +130,13 @@ __global__ void __launch_bounds__(kThreads) moe_combine_kernel(const float* __re
     }
 }
 
+__global__ void copy_flagged_kernel(const float* __restrict__ src, const uint8_t* __restrict__ flag, int n,
+                                    float* __restrict__ dst) {
+    if (!flag[blockIdx.x]) return;
+    const long long o = (long long) blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[o + i] = src[o + i];
+}
+
 __global__ void fill_kernel(float* x, long long n, float v) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long) gridDim.x * blockDim.x)
         x[i] = v;
@@ -156,6 +163,10 @@ void relu2_scaled(const float* u, int rows, int n, float* h, void* stream) {
 void moe_combine(const float* y, const float* w, const int32_t* ids, int k, const float* pen, const float* sh,
                  const float* sh_w, float eps, int n, float* ffn, void* stream) {
     moe_combine_kernel<<<1, kThreads, 0, (cudaStream_t) stream>>>(y, w, ids, k, pen, sh, sh_w, eps, n, ffn);
+}
+
+void copy_flagged_rows(const float* src, const uint8_t* flag, int rows, int n, float* dst, void* stream) {
+    if (rows > 0) copy_flagged_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(src, flag, n, dst);
 }
 
 void fill_f32(float* x, int64_t n, float v, void* stream) {

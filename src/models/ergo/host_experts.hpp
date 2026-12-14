@@ -29,6 +29,9 @@ public:
     /// Block l's experts ids[j] for the slots where `host[j]`, on the input row `a` (n_embd floats): row j of `y`
     /// ([k][n_embd]) for each such slot.
     void run(int l, const int32_t* ids, const bool* host, int k, const float* a, float* y);
+    /// The same for `rows` tokens at once (a prompt chunk): ids, host [rows][k], a [rows][n_embd], y [rows * k][n_embd].
+    /// The tokens that chose one expert go through it together, so its rows are read once for the chunk.
+    void run_rows(int l, int rows, const int32_t* ids, const bool* host, int k, const float* a, float* y);
     /// Locks block l's expert e in RAM (its mapped pages read now and kept: no fault, no disk read on a later use).
     /// The bytes locked; 0 when the system refuses (the lock limit).
     uint64_t lock(int l, int e);
@@ -36,10 +39,10 @@ public:
     const uint8_t* blob(int l, int e) const;
 
 private:
-    struct Job {
+    struct Job {   ///< one expert and the (token, slot) entries that chose it
         const kernels::cpu::NativeFmt* f = nullptr;
         const uint8_t* blob = nullptr;
-        float* y = nullptr;
+        int e0 = 0, ne = 0;   ///< its entries in ent_
     };
     void work(int w);
     void phase(int ph);
@@ -51,7 +54,10 @@ private:
     int first_ = 0;
     // the round in flight
     std::vector<Job> jobs_;
-    std::vector<uint8_t> act_;
+    std::vector<uint8_t> act_;   ///< [rows][act stride]: each token's input quantized once
+    size_t act_stride_ = 0;
+    std::vector<int> ent_tok_;   ///< per entry: its token
+    std::vector<float*> ent_y_;  ///< per entry: its output row
     std::vector<std::vector<float>> ff_;
     std::vector<std::vector<uint8_t>> hq_;
     int ph_ = 0, parts_ = 1, spin_us_ = 1000;

@@ -93,7 +93,35 @@ int main(int argc, char** argv) {
         std::printf("pos %2d token %3d  ref top %3zu  card top %3zu  KL %.2e\n", n, t, tr, tg, kl);
         ++n;
     }
-    const bool ok = agree == n && kl_sum / n < 1e-3 && worst_rel < 0.05 && split_bad == 0 &&
+    // the same 12 tokens read as prompt chunks of 5 (rows through each block together), on the card alone and with
+    // the CPU taking most experts: the last row's logits against the one-token pass's
+    int chunk_bad = 0;
+    for (ergo::Placement* pl : {(ergo::Placement*) nullptr, &some}) {
+        ergo::Forward cf;
+        if (!cf.load(pack, {}, 64, err, pl ? *pl : ergo::Placement{})) {
+            std::fprintf(stderr, "ergo_forward_parity: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<float> cx, cl, wl;
+        for (int c0 = 0; c0 < 12; c0 += 5) {
+            const int rows = std::min(5, 12 - c0);
+            if (!cf.prefill(toks + c0, rows, c0, cx, c0 + rows == 12 ? &cl : nullptr, err)) {
+                std::fprintf(stderr, "ergo_forward_parity: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        ergo::Forward one;
+        one.load(pack, {}, 64, err, pl ? *pl : ergo::Placement{});
+        std::vector<float> ox;
+        for (int t = 0; t < 12; ++t) one.step(toks[t], t, ox, t == 11 ? &wl : nullptr, err);
+        double num = 0, den = 0;
+        for (size_t i = 0; i < wl.size(); ++i) num += (cl[i] - wl[i]) * (cl[i] - wl[i]), den += wl[i] * wl[i];
+        const bool same_top = std::max_element(cl.begin(), cl.end()) - cl.begin() == std::max_element(wl.begin(), wl.end()) - wl.begin();
+        std::printf("prompt in chunks of 5 (%s): last row's logits rel RMS %.2e against one token a step, top-1 %s\n",
+                    pl ? "CPU experts" : "card", std::sqrt(num / den), same_top ? "same" : "DIFFERS");
+        chunk_bad += !(same_top && std::sqrt(num / den) < 0.02);
+    }
+    const bool ok = chunk_bad == 0 && agree == n && kl_sum / n < 1e-3 && worst_rel < 0.05 && split_bad == 0 &&
                     host_agree >= 2 * n - 2 && host_kl / (2 * n) < 1e-3;   // the CPU's Q8_K rounding may flip a near tie
     std::printf("experts off the card (all; all but two a block: %lld on the card, %lld on the CPU): top-1 %d/%d, mean KL %.2e\n",
                 (long long) host_some.card_experts(), (long long) host_some.host_experts(), host_agree, 2 * n,
