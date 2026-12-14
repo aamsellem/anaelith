@@ -159,6 +159,8 @@ public:
         if (h_next_) cudaFreeHost(h_next_);
         if (h_emb4_) cudaFreeHost(h_emb4_);
         if (h_drawn_) cudaFreeHost(h_drawn_);
+        if (h_typ_q_) cudaFreeHost(h_typ_q_);
+        if (h_typ_p_) cudaFreeHost(h_typ_p_);
     }
 
     // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
@@ -213,6 +215,11 @@ public:
             node_pipe_ = pp != nullptr ? std::clamp(std::atoi(pp), 0, 2) : 0;
             if (const char* pb = std::getenv("BASALT_NODE_PIPE_BIAS"); pb != nullptr && std::atof(pb) > 0.0) pipe_bias_ = (float) std::atof(pb);
         } else if (node_ == 2) {
+            if (const char* ty = std::getenv("BASALT_NODE_TYPICAL"); ty != nullptr && std::atof(ty) > 0.0) {
+                typical_ = (float) std::atof(ty);
+                basalt::log::warn("basalt node", "BASALT_NODE_TYPICAL=%.3f: sampled windows keep a draft the model gives that chance or more (a trial: the reply "
+                                  "no longer has the model's distribution)", (double) typical_);
+            }
             if (const char* tr = std::getenv("BASALT_NODE_TRACE"); tr != nullptr && *tr && node_trace_file() == nullptr)
                 node_trace_file() = std::fopen(tr, "w");
             const char* g = std::getenv("BASALT_NODE_GUESS");
@@ -1569,7 +1576,17 @@ protected:
                     err = "the drawn drafts upload failed";
                     return nullptr;
                 }
-                kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+                typ_n_ = 0;
+                if (typical_ > 0.0f && node_ == 2 && (int) node_tok_.size() == h && typ_buffers()) {
+                    for (int t = 0; t + 1 < h; ++t) h_typ_q_[t] = node_tok_[(size_t) t + 1];
+                    cudaMemcpyAsync(d_typ_q_, h_typ_q_, (size_t) (h - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) st);
+                    kernels::sample_tokens_probe(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_,
+                                                 d_typ_q_, h - 1, d_typ_p_, st);
+                    cudaMemcpyAsync(h_typ_p_, d_typ_p_, (size_t) (h - 1) * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) st);
+                    typ_n_ = h - 1;
+                } else {
+                    kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+                }
             } else {
                 argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
             }
@@ -1589,6 +1606,21 @@ protected:
             return nullptr;
         }
         return h_next_;
+    }
+    bool typ_buffers() {
+        if (d_typ_q_ != nullptr) return true;
+        void *a = nullptr, *b = nullptr;
+        if (cudaMalloc(&a, kMaxWindow * sizeof(int32_t)) != cudaSuccess || cudaMalloc(&b, kMaxWindow * sizeof(float)) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_typ_q_, kMaxWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_typ_p_, kMaxWindow * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+            typical_ = 0.0f;
+            return false;
+        }
+        allocs_.push_back(a);
+        allocs_.push_back(b);
+        d_typ_q_ = (int32_t*) a;
+        d_typ_p_ = (float*) b;
+        return true;
     }
     // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
     // where the engine is served.
@@ -2772,6 +2804,20 @@ public:
         node_prof_[0] = ms(wr0, wr1);
         node_prof_[1] = ms(wl0, wl1);
         node_prof_[2] = ms(wl1, std::chrono::steady_clock::now());
+        if (typ_n_ > 0 && head == h.T) {   // (the trial) a draft the row did not draw is kept when the model gives it the chance asked
+            ++typ_windows_;
+            for (int t = 0; t < typ_n_; ++t) {
+                ++typ_rows_;
+                if (p[t] == node_tok_[(size_t) t + 1]) continue;
+                if (!(h_typ_p_[t] >= typical_)) break;
+                h_next_[t] = node_tok_[(size_t) t + 1];
+                ++typ_forced_;
+            }
+            if (typ_windows_ % 500 == 0)
+                basalt::log::info("basalt node", "typical: %llu windows, %llu draft rows looked at, %llu kept by the chance alone",
+                                  (unsigned long long) typ_windows_, (unsigned long long) typ_rows_, (unsigned long long) typ_forced_);
+        }
+        typ_n_ = 0;
         picks.assign(p, p + head);
         if (std::FILE* df = duo_trace_file(); df != nullptr && head > 0) {
             DuoWinRec wr{};
@@ -4597,6 +4643,13 @@ private:
     uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
+    // BASALT_NODE_TYPICAL=P on a two-node worker (a trial, LOSSY: the reply no longer has the model's distribution): a
+    // sampled window keeps a draft the row did not draw when the model gives that draft a chance of at least P.
+    float typical_ = 0.0f;
+    int32_t *d_typ_q_ = nullptr, *h_typ_q_ = nullptr;   // the window's drafts, row by row
+    float *d_typ_p_ = nullptr, *h_typ_p_ = nullptr;     // each row's chance of its draft
+    int typ_n_ = 0;                                     // rows probed in the window being drawn
+    uint64_t typ_forced_ = 0, typ_rows_ = 0, typ_windows_ = 0;
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
     cudaStream_t stream_ = nullptr;
     cudaStream_t mix_st_ = nullptr;   // the hyper-connection mixes, a branch of the head

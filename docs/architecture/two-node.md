@@ -334,6 +334,14 @@ worker, `--route-prior 0.5`, context 1,048,576: French prose 52.0 to 77.7 tokens
 the thinking load 73.4 to 78.8 (2.20 to 2.46), code 78.6 to 80.8 (2.84 to 3.54). `BASALT_DSPARK_PROF=FILE` writes each
 stage's kept experts and what the full routers asked for, every 200 blocks.
 
+A trial that is NOT exact, off unless asked: `BASALT_NODE_TYPICAL=P` on the worker makes a sampled window keep a draft its
+row did not draw whenever the model gives that draft a chance of at least P (the sampler's probe returns each row's chance
+of its draft; the host then takes the draft for the pick). The reply no longer has the model's distribution: it leans
+towards the drafter's tokens wherever the model finds them plausible. It applies to the whole reply (a setting for the
+thinking block alone would need the worker to know where that block ends). Measured on the thinking load, interleaved
+twice: P = 0.1 gives 80.1 to 86.3 tokens/s on requests without a seed (6.9 % of the draft rows kept by the chance alone)
+and 73.3 to 84.6 with a seed (13.6 %); P = 0.3 gives 82.9 and 81.2.
+
 `BASALT_DUO_TRACE=FILE` on both nodes writes an oracle trace (`duo_trace.hpp`, read by `tools/duo_oracle.py`): the best 64
 logits of each drafter step and of each head row, to measure offline what a change to the drafts or to the verify rule
 would keep before building it.
