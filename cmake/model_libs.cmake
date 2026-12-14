@@ -601,6 +601,22 @@ add_library(model_qwen35moe INTERFACE)
 target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
 endif()
 
+if(BASALT_MODEL_ERGO)
+# Ergo (ergo): the adapter validates and describes the file and gives the server its chat forms; the pack reader is
+# shared with the tests. The GPU forward pass is not here yet, so the model does not load.
+add_library(model_ergo STATIC src/models/ergo/adapter.cpp src/models/ergo/pack.cpp)
+target_include_directories(model_ergo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(model_ergo PUBLIC model core)
+if(BUILD_TESTING)
+  add_executable(ergo_pack_test tests/models/ergo/ergo_pack_test.cpp)
+  target_link_libraries(ergo_pack_test PRIVATE model_ergo)
+  basalt_cpu_test(NAME ergo_pack_test COMMAND ergo_pack_test)
+  # the CPU reference forward pass, the parity anchor (a GGUF in, each position's logits out)
+  add_executable(ergo_reference tests/models/ergo/ergo_reference.cpp tests/models/ergo/ergo_reference_main.cpp)
+  target_link_libraries(ergo_reference PRIVATE model_ergo kernels_cpu artifact)
+endif()
+endif()
+
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)

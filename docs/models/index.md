@@ -32,3 +32,6 @@ answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
 the engine measured against llama.cpp over the same IQ1_S bytes, and what its expert tier does to the
 reproducibility of any measurement in this table.
+
+Ergo 1.0 (`ergo`) is not in the table yet: its pack converts and its chat dialect is in place, but the GPU forward
+pass is not written, so it does not run. Its [page](ergo.md) says what there is.
