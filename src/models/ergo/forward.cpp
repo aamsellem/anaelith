@@ -33,6 +33,9 @@ Forward::Forward() = default;
 Forward::~Forward() {
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
     for (void* p : allocs_) cudaFree(p);
+    for (void* p : {(void*) host_y_, (void*) host_a_, (void*) host_ids_})
+        if (p) cudaFreeHost(p);
+    if (ready_) cudaEventDestroy((cudaEvent_t) ready_);
     if (stream_) cudaStreamDestroy((cudaStream_t) stream_);
 }
 
@@ -180,10 +183,16 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
         host_ = std::make_unique<HostExperts>();
         if (!host_->open(p, span_.first, span_.end, place.threads, err)) return false;
     }
-    host_y_.resize((size_t) g_.n_used * n);
-    host_a_.resize((size_t) n);
-    host_ids_.resize((size_t) g_.n_used);
+    if (cudaMallocHost((void**) &host_y_, (size_t) g_.n_used * n * 4) != cudaSuccess ||
+        cudaMallocHost((void**) &host_a_, (size_t) n * 4) != cudaSuccess ||
+        cudaMallocHost((void**) &host_ids_, (size_t) g_.n_used * 4) != cudaSuccess ||
+        cudaEventCreateWithFlags((cudaEvent_t*) &ready_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "ergo: no page-locked host rows";
+        return false;
+    }
     picks_.assign(layers_.size(), {});
+    counts_.assign(layers_.size(), {});
+    for (size_t i = 0; i < layers_.size(); ++i) counts_[i].assign((size_t) g_.n_expert[(size_t) span_.first + i], 0);
     const int k = g_.n_used, qkv_rows = (nh + 2 * nkv) * hd;
     const int widest = std::max({n, qkv_rows, nh * hd, max_ff});
     x_ = (float*) dev((uint64_t) n * 4);
@@ -226,6 +235,17 @@ void Forward::mmvq(int type, const void* w, const float* x, int n_in, int n_out,
     kernels::native_mmvq(type, w, xq_, y, n_in, n_out, 1, stream_);
 }
 
+std::vector<std::vector<int>> Forward::hot_order() const {
+    std::vector<std::vector<int>> out((size_t) span_.first);
+    for (const std::vector<uint32_t>& c : counts_) {
+        std::vector<int> o((size_t) c.size());
+        for (size_t e = 0; e < o.size(); ++e) o[e] = (int) e;
+        std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return c[(size_t) a] > c[(size_t) b]; });
+        out.push_back(std::move(o));
+    }
+    return out;
+}
+
 bool Forward::step(int32_t token, int64_t pos, std::vector<float>& x, std::vector<float>* logits, std::string& err) {
     const int n = g_.n_embd, hd = g_.head_dim, nh = g_.n_head, nkv = g_.n_kv, k = g_.n_used;
     cudaStream_t s = (cudaStream_t) stream_;
@@ -263,28 +283,34 @@ bool Forward::step(int32_t token, int64_t pos, std::vector<float>& x, std::vecto
             ra.weight_scale = g_.weights_scale;
             ra.gate = kernels::RouterGate::Sigmoid;
             kernels::router_bf16(a_, L.router, L.bias, 1, ra, rlog_, ids_, wts_, s);
+            if (host_) {   // the choices and the input to the host now: the CPU works while the card runs its share
+                cudaMemcpyAsync(host_ids_, ids_, (size_t) k * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(host_a_, a_, (size_t) n * 4, cudaMemcpyDeviceToHost, s);
+                cudaEventRecord((cudaEvent_t) ready_, s);
+            }
             kernels::moe_plan(ids_, 1, k, L.n_pad, L.blobs, gptr_, start_, ngroups_, dst_, etok_, s);
             kernels::native_quantize_q8_1(a_, xq_, n, 1, s);
             kernels::native_expert_grouped(L.L, gptr_, start_, ngroups_, dst_, etok_, k, k, xq_, exp_scratch_, y_, s);
-            if (host_) {   // the chosen experts the card does not hold: the CPU's rows into their slots
-                cudaMemcpyAsync(host_ids_.data(), ids_, (size_t) k * 4, cudaMemcpyDeviceToHost, s);
-                cudaMemcpyAsync(host_a_.data(), a_, (size_t) n * 4, cudaMemcpyDeviceToHost, s);
-                cudaStreamSynchronize(s);
-                picks_[i] = host_ids_;
-                bool host[64];
-                bool any = false;
-                for (int j = 0; j < k; ++j) any |= (host[j] = !L.on_card[(size_t) host_ids_[(size_t) j]]);
-                if (any) {
-                    host_->run(l, host_ids_.data(), host, k, host_a_.data(), host_y_.data());
-                    for (int j = 0; j < k; ++j)
-                        if (host[j])
-                            cudaMemcpyAsync(y_ + (size_t) j * n, host_y_.data() + (size_t) j * n, (size_t) n * 4,
-                                            cudaMemcpyHostToDevice, s);
-                }
-            }
             mmvq(L.sh_up_t, L.sh_up, a_, n, g_.n_ff_shexp, u_);
             relu2_scaled(u_, 1, g_.n_ff_shexp, h_, s);
             mmvq(L.sh_down_t, L.sh_down, h_, g_.n_ff_shexp, n, sh_);
+            if (host_) {   // the chosen experts the card does not hold: the CPU's rows into their slots
+                cudaEventSynchronize((cudaEvent_t) ready_);
+                picks_[i].assign(host_ids_, host_ids_ + k);
+                bool host[64];
+                bool any = false;
+                for (int j = 0; j < k; ++j) {
+                    ++counts_[i][(size_t) host_ids_[j]];
+                    any |= (host[j] = !L.on_card[(size_t) host_ids_[j]]);
+                }
+                if (any) {
+                    host_->run(l, host_ids_, host, k, host_a_, host_y_);
+                    for (int j = 0; j < k; ++j)
+                        if (host[j])
+                            cudaMemcpyAsync(y_ + (size_t) j * n, host_y_ + (size_t) j * n, (size_t) n * 4,
+                                            cudaMemcpyHostToDevice, s);
+                }
+            }
             moe_combine(y_, wts_, ids_, k, L.pen, sh_, L.sh_w, g_.rms_eps, n, ffn_, s);
         }
         post_norm_residual(ffn_, L.post_ffw, L.ffn_rs, g_.rms_eps, n, x_, s);

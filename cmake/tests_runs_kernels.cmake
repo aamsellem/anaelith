@@ -310,6 +310,9 @@ if(NOT _iq_python STREQUAL "")
     basalt_gpu_test(NAME ergo_forward_parity COMMAND ergo_forward_parity ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.gguf
              ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.basalt)
     set_tests_properties(ergo_forward_parity PROPERTIES FIXTURES_REQUIRED ergo_tiny_files)
+    basalt_gpu_test(NAME ergo_node_loopback COMMAND ergo_node --loopback ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.gguf
+             ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.basalt)
+    set_tests_properties(ergo_node_loopback PROPERTIES FIXTURES_REQUIRED ergo_tiny_files)
   endif()
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
