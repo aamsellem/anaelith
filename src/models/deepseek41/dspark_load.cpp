@@ -45,6 +45,18 @@ DsparkDrafter::Impl::~Impl() {
     if (h_out) cudaFreeHost(h_out);
     if (h_conf) cudaFreeHost(h_conf);
     if (h_trace_col) cudaFreeHost(h_trace_col);
+    if (mover.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(move_mu);
+            move_quit = true;
+        }
+        move_cv.notify_all();
+        mover.join();
+    }
+    if (h_want) cudaFreeHost(h_want);
+    for (uint8_t* b : move_buf)
+        if (b) cudaFreeHost(b);
+    if (pack_fd >= 0) platform::close_fd(pack_fd);
     if (h_draw_meta) cudaFreeHost(h_draw_meta);
     if (h_q_ids) cudaFreeHost(h_q_ids);
     if (h_q_p) cudaFreeHost(h_q_p);
@@ -179,6 +191,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     };
     // a stage's kept experts, and their router rows and biases, in ascending order
     const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+    uint64_t last_exp_off = 0;
     auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
@@ -186,8 +199,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         const size_t one = bytes_of(*t) / kExperts;
         if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
+        exp_one = one;
+        last_exp_off = section.offset + g->data_start() + t->offset;
         return true;
     };
+    std::vector<int> every((size_t) kExperts);
+    for (int e = 0; e < kExperts; ++e) every[(size_t) e] = e;
+    const char* adapt_env = std::getenv("BASALT_DSPARK_ADAPT");
+    const bool adapt_asked = adapt_env == nullptr || std::atoi(adapt_env) != 0;
     auto rows_of = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
@@ -209,8 +228,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
                   wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
                   wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
                   wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && (exp_off[l][0] = last_exp_off, true) &&
+                  experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) && (exp_off[l][1] = last_exp_off, true) &&
+                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp) && (exp_off[l][2] = last_exp_off, true);
+        slot_expert[l] = kp;
+        expert_slot[l].assign((size_t) kExperts, -1);
+        for (size_t i = 0; i < kp.size(); ++i) expert_slot[l][(size_t) kp[i]] = (int) i;
+        want[l].assign((size_t) kExperts, 0.0f);
+        picked[l].assign((size_t) kExperts, 0);
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
@@ -218,6 +243,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
              ft(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 20480 * 24) && ft(b + "hc_ffn_scale.weight", s.hc_ffn_scale, 3) &&
              ft(b + "hc_ffn_base.weight", s.hc_ffn_base, 24) && rows_of(b + "ffn_gate_inp.weight", s.router, (size_t) kN, kp) &&
              rows_of(b + "exp_probs_b.bias", s.router_bias, 1, kp);
+        if (ok && adapt_asked && s.n_exp < kExperts)
+            ok = rows_of(b + "ffn_gate_inp.weight", router_full[l], (size_t) kN, every) &&
+                 rows_of(b + "exp_probs_b.bias", router_bias_full[l], 1, every);
         if (!ok) {
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
             return false;
@@ -370,6 +398,21 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         cudaHostAlloc((void**) &h_trace_col, (size_t) kT * (size_t) main.geo().n_vocab * 4, cudaHostAllocPortable) != cudaSuccess) {
         err = "dspark: cannot allocate the trace rows";
         return false;
+    }
+    if (router_full[0] != nullptr) {
+        if (!buf(rlogits_f, (size_t) cap_rows * kExperts) || !buf(rw_f, (size_t) cap_rows * kUsed) || !buf(ids_f, (size_t) cap_rows * kUsed) ||
+            cudaHostAlloc((void**) &h_want, (size_t) kStages * cap_rows * kUsed * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+            err = "dspark: cannot allocate the full routers' scratch";
+            return false;
+        }
+        want_stride = cap_rows * kUsed;
+        std::fill(h_want, h_want + (size_t) kStages * want_stride, -1);
+        pack_fd = platform::open_fd_utf8(section.path);
+        adapt = pack_fd >= 0 && exp_one > 0 &&
+                cudaHostAlloc((void**) &move_buf[0], 3 * exp_one, cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostAlloc((void**) &move_buf[1], 3 * exp_one, cudaHostAllocPortable) == cudaSuccess;
+        if (adapt) mover = std::thread([this] { move_reads(); });
+        if (const char* pp = std::getenv("BASALT_DSPARK_PROF"); pp != nullptr && *pp) prof_path = pp;
     }
     if (batch_cap > 1) {
         if (cudaHostAlloc((void**) &h_emb_b, (size_t) batch_cap * kN * sizeof(float),

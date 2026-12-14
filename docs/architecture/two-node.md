@@ -317,6 +317,27 @@ A guess of a window's experts ahead of the window (`ExpertTier::predict`, `BASAL
 `BASALT_NODE_PREFETCH`) is in the tree as a trial: the worker's routers over the rows as the master has them early name 43% of the
 experts the window then asks for (77% at the worker's first layer, 25% at its last), which does not yet pay for the copies.
 
+The drafter's experts follow the text (`dspark.cpp`, on by default when the drafter keeps fewer than all its experts;
+`BASALT_DSPARK_ADAPT=0` keeps the fixed set). The DSpark drafter has 128 routed experts a stage and keeps 32 of them on the
+card (`--draft-experts`), chosen once from a ranking made on English and code. On French prose that set is the wrong one:
+measured on two Olares Ones, the model is sure of its next token (0.93 on average) and the drafter's first draft is kept
+26 % of the time, 1.3 tokens a window. Every expert's router row now stays on the card (2.6 MB a stage) and routes each
+block a second time over all 128; the host counts what that router asks for, older blocks fading, and when an expert the
+card does not hold is asked for more than twice as often as the kept expert asked for least, a thread reads its three
+matrices from the pack (18.8 MB) and the next block's end queues their copies into that expert's slot, with its router
+row and bias. One expert a block at most, so a change of language is followed within a few seconds and costs no window
+anything. Only the drafter's proposals change: the rows the model runs, its head and its sampler are the same code on
+the same inputs, so a draft is kept exactly when it was kept before, and what comes out has the model's distribution.
+(In the apps' settings a seeded reply does not repeat from one run to the next with or without this, the tiers' placement
+moving the rounding, so there is no text to compare.) Interleaved twice from a master at 66 C, the lighter pack on the
+worker, `--route-prior 0.5`, context 1,048,576: French prose 52.0 to 77.7 tokens/s (1.27 to 2.16 tokens a window),
+the thinking load 73.4 to 78.8 (2.20 to 2.46), code 78.6 to 80.8 (2.84 to 3.54). `BASALT_DSPARK_PROF=FILE` writes each
+stage's kept experts and what the full routers asked for, every 200 blocks.
+
+`BASALT_DUO_TRACE=FILE` on both nodes writes an oracle trace (`duo_trace.hpp`, read by `tools/duo_oracle.py`): the best 64
+logits of each drafter step and of each head row, to measure offline what a change to the drafts or to the verify rule
+would keep before building it.
+
 ## What is not planned
 
 Experts computed on the other machine, or a layer sharded across both: each would cross the link in every layer of every window.

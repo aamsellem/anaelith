@@ -10,6 +10,9 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.adapt)
+        basalt::log::info("basalt deepseek41", "drafter experts: %.1f %% of what the full routers asked for was on the card, %llu moved in",
+                          d.want_total ? 100.0 * (double) d.want_held / (double) d.want_total : 0.0, (unsigned long long) d.swaps);
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
@@ -277,6 +280,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     ++d.blocks;
     d.ms_body += body;
     d.ms_head += all - body;
+    if (d.adapt) d.follow(kT);
     out.n = d.n_out;
     out.drawn = d.block_drawn;
     out.pos = d.block_pos;
@@ -388,6 +392,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             d.blocks += S;
             d.ms_body += body;
             d.ms_head += all - body;
+            if (d.adapt) d.follow(S * kT);
             for (int s = 0; s < S; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 DsparkDraft& o = out[base + s];

@@ -31,6 +31,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <stdexcept>
 
 namespace basalt::models::deepseek41 {
@@ -132,6 +138,33 @@ struct DsparkDrafter::Impl {
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
     float* h_trace_col = nullptr;   // (BASALT_DUO_TRACE) [kT][n_vocab]: each step's logits after the Markov bias
+    // Experts that follow the text (a drafter that keeps fewer than all of them): every expert's router row stays on the card
+    // and routes each block a second time over all of them; what that asks for and the card does not hold takes the place
+    // of the kept expert asked for least, read from the pack between two blocks. A stage's slot r then holds expert
+    // slot_expert[r]: its three matrices, its router row and its bias.
+    bool adapt = false;
+    float *router_full[kStages] = {}, *router_bias_full[kStages] = {};
+    float *rlogits_f = nullptr, *rw_f = nullptr;
+    int32_t *ids_f = nullptr, *h_want = nullptr;        // the full router's picks: device scratch, host [kStages][want_stride]
+    int want_stride = 0;                                  // a stage's ints in h_want: the largest batch's rows x kUsed
+    std::vector<int> slot_expert[kStages], expert_slot[kStages];
+    std::vector<float> want[kStages];                     // per expert: its picks, older blocks fading
+    std::vector<uint64_t> picked[kStages];                // per expert: its picks in all (BASALT_DSPARK_PROF)
+    uint64_t exp_off[kStages][3] = {};                    // file offsets of a stage's gate, up and down expert tensors
+    size_t exp_one = 0;                                   // bytes of one expert's matrix
+    int pack_fd = -1;
+    // An expert on its way in: a thread reads its three matrices from the pack into one of two page-locked buffers (the
+    // other may still be the source of the copies of the move before), and the next block's end queues the copies.
+    uint8_t* move_buf[2] = {};
+    std::thread mover;
+    std::mutex move_mu;
+    std::condition_variable move_cv;
+    bool move_quit = false;
+    int read_l = -1, read_e = -1, read_b = 0;     // asked of the thread (read_l < 0: none)
+    int ready_l = -1, ready_e = -1, ready_b = 0;  // read, waiting for a block's end (ready_l < 0: none)
+    int copying_b = -1;                           // the buffer the queued copies read
+    uint64_t swaps = 0, want_total = 0, want_held = 0;
+    std::string prof_path;
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
@@ -180,6 +213,9 @@ struct DsparkDrafter::Impl {
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
     // dspark_run.cpp
     void run_body();
+    void follow(int rows);
+    void move_reads();
+    void write_prof() const;
     void run_head(int n, bool draw_stochastic);
     void run_stage_pre_attn_batch(int S, int l);
     void run_stage_post_ffn_batch(int S, int l);
