@@ -87,7 +87,16 @@ IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 spli
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
 SENTENCEPIECE = {"gemma4"}
 PRE_PATTERNS["gemma4"] = [r"(?s).+"]
+# SentencePiece's own unigram-scored merge (llama.cpp llm_tokenizer_spm, GGUF tokenizer.ggml.model "llama"): pieces and
+# scores, no merges. A span between special tokens is one piece, its spaces written U+2581; it starts as its characters
+# and the adjacent pair that spells the highest-scored entry merges first (the leftmost on a tie); a final symbol that
+# is no entry becomes its bytes' fallback tokens. An unknown token (type 2) is a literal only with parse_special, as a
+# control one. The pack spells an entry's U+2581 as a space in the byte alphabet (a special keeps its text); its
+# scores are tokenizer/scores.json.
+SPM_SCORES = {"ergo"}
+PRE_PATTERNS["ergo"] = [r"(?s).+"]
 TYPE_BYTE = 6
+TYPE_UNKNOWN = 2
 
 
 def _one_character(spelled: str) -> bool:
@@ -100,12 +109,54 @@ def _one_character(spelled: str) -> bool:
         return False
 
 
+# Texts llama.cpp's vocabulary load makes control tokens whatever their GGUF type (src/llama-vocab.cpp, "control-looking
+# token ... its type will be overridden"): the end-of-generation names always, the end-of-turn ones when the GGUF names
+# no eot token, the fill-in-the-middle ones and <|eom_id|> when it names none of theirs. A literal of one of them then
+# splits a text only with parse_special.
+LLAMA_EOG_TEXTS = ("<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
+                   "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]",
+                   "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>",
+                   "<\uff5cend\u2581of\u2581sentence\uff5c>", "[e~[", "<|ifm|im_end|>")
+LLAMA_EOT_TEXTS = ("<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>",
+                   "_<EOT>", "[EOT]", "<\uff5cend\u2581of\u2581sentence\uff5c>", "<end_of_utterance>")
+LLAMA_FIM_TEXTS = ("<|eom_id|>", "<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<\uff5cfim\u2581begin\uff5c>", "<PRE>",
+                   "\u2581<PRE>", "<|code_prefix|>", "<|prefix|>", "<|plamo:fim_prefix|>", "<|fim_suffix|>",
+                   "<fim-suffix>", "<fim_suffix>", "<\uff5cfim\u2581hole\uff5c>", "<SUF>", "\u2581<SUF>", "<|code_suffix|>",
+                   "<|suffix|>", "<|plamo:fim_suffix|>", "<|fim_middle|>", "<fim-middle>", "<fim_middle>",
+                   "<\uff5cfim\u2581end\uff5c>", "<MID>", "\u2581<MID>", "<|code_middle|>", "<|middle|>",
+                   "<|plamo:fim_middle|>", "<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]", "<|fim_repo|>",
+                   "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>", "<|file_sep|>", "<|plamo:file_separator|>")
+
+
+def llama_control_types(md: dict, tokens: list[str], types: list[int]) -> list[int]:
+    """`types` with the tokens llama.cpp's load makes control ones (LLAMA_*_TEXTS) typed 3."""
+    names = set(LLAMA_EOG_TEXTS)
+    if "tokenizer.ggml.eot_token_id" not in md:
+        names |= set(LLAMA_EOT_TEXTS)
+    if not any(k.startswith("tokenizer.ggml.fim_") or k == "tokenizer.ggml.eom_token_id" for k in md):
+        names |= set(LLAMA_FIM_TEXTS)
+    return [3 if t in names and ty != 3 else ty for t, ty in zip(tokens, types)]
+
+
+def spm_pack_tokens(tokens: list[str], types: list[int]) -> list[str]:
+    """A SentencePiece vocabulary's GGUF texts as the pack writes them: an ordinary entry's U+2581 as a space, spelled in
+    the byte alphabet; a byte-fallback, unknown, control or user-defined entry as it stands."""
+    out = []
+    for t, ty in zip(tokens, types):
+        if ty in (TYPE_UNKNOWN, 3, 4, TYPE_BYTE):
+            out.append(t)
+        else:
+            out.append("".join(BYTE_TO_UNICODE[b] for b in t.replace("\u2581", " ").encode("utf-8")))
+    return out
+
+
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, scores: list[float] | None = None):
         self.tokens = tokens
         self.pre = pre
         self.token_types = token_types
+        self.spm_scores = pre in SPM_SCORES
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
@@ -114,6 +165,8 @@ class Tokenizer:
         # merges as (left, right) -> rank; a non-total order or an unknown token would silently change ids, so check
         self.ranks: dict[tuple[str, str], int] = {}
         for i, m in enumerate(merges):
+            if not m:   # an empty merges.txt (a scored SentencePiece vocabulary has none) reads as one empty line
+                continue
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
@@ -134,6 +187,24 @@ class Tokenizer:
             # the one-character entries a piece starts from (spelled in the byte alphabet, so one character's bytes)
             self.chars = {t for i, t in enumerate(tokens)
                           if (not types or types[i] not in (3, 4, TYPE_BYTE)) and _one_character(t)}
+        if self.spm_scores:
+            types = token_types or []
+            if scores is None or len(scores) != len(tokens) or len(types) != len(tokens):
+                raise ValueError("a scored SentencePiece vocabulary needs a score and a type for every token")
+            self.scores = [float(x) for x in scores]
+            self.byte_ids = {}       # byte -> its fallback token id
+            self.spm_ids = {}        # an entry's text as the model writes it (U+2581 for a space) -> id
+            for i, (t, ty) in enumerate(zip(tokens, types)):
+                if ty == TYPE_BYTE:
+                    self.byte_ids[int(t[3:5], 16)] = i
+                    text = t
+                elif ty in (TYPE_UNKNOWN, 3, 4):
+                    text = t
+                else:
+                    text = bytes(UNICODE_TO_BYTE[c] for c in t).decode("utf-8").replace(" ", "\u2581")
+                self.spm_ids[text] = i
+            if len(self.byte_ids) != 256:
+                raise ValueError("a SentencePiece vocabulary needs a byte-fallback token for every byte")
 
         # Literals matched directly instead of through BPE (GGUF token types):
         #   * type 4 (USER_DEFINED: `<think>`, `<tool_call>`, ...) always matches, with or without parse_special;
@@ -142,7 +213,7 @@ class Tokenizer:
         self.special_tokens: dict[str, int] = {}
         if token_types:
             for i, ty in enumerate(token_types):
-                if ty in (3, 4):
+                if ty in (3, 4) or (self.spm_scores and ty == TYPE_UNKNOWN):
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         # longest literal first so `<|im_end|>` cannot match a shorter prefix; regex.escape for metacharacters
@@ -161,17 +232,27 @@ class Tokenizer:
         return cls.from_metadata(_gguf_metadata(path))
 
     @classmethod
-    def from_metadata(cls, md: dict) -> "Tokenizer":
-        """From GGUF tokenizer metadata (`tokenizer.ggml.*`), as a GGUF file or a converter carries it."""
+    def from_metadata(cls, md: dict, pre: str | None = None) -> "Tokenizer":
+        """From GGUF tokenizer metadata (`tokenizer.ggml.*`), as a GGUF file or a converter carries it. `pre` names a
+        scored SentencePiece vocabulary's rule (SPM_SCORES), which a "llama" GGUF does not name itself."""
+        model = md.get("tokenizer.ggml.model")
+        special = {k: int(md[k]) for k in md
+                   if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        if model == "llama" and pre in SPM_SCORES:
+            need = ["tokenizer.ggml.tokens", "tokenizer.ggml.scores", "tokenizer.ggml.token_type"]
+            missing = [k for k in need if k not in md]
+            if missing:
+                raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
+            types = llama_control_types(md, list(md["tokenizer.ggml.tokens"]),
+                                        [int(x) for x in md["tokenizer.ggml.token_type"]])
+            return cls(spm_pack_tokens(list(md["tokenizer.ggml.tokens"]), types), [], types, pre, special,
+                       [float(x) for x in md["tokenizer.ggml.scores"]])
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
         missing = [k for k in need if k not in md]
         if missing:
             raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
-        model = md.get("tokenizer.ggml.model")
         if model != "gpt2":
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
-        special = {k: int(md[k]) for k in md
-                   if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
@@ -260,6 +341,10 @@ class Tokenizer:
         cache = self.__dict__.setdefault("_piece_ids", {})
         for piece in self._split(text):
             got = cache.get(piece)
+            if got is None and self.spm_scores:
+                got = self._spm(piece)
+                if len(cache) < self.PIECE_CACHE_MAX:
+                    cache[piece] = got
             if got is None and self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
                 if len(cache) < self.PIECE_CACHE_MAX:
@@ -278,6 +363,54 @@ class Tokenizer:
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
+        return out
+
+    def _spm(self, piece: str) -> list[int]:
+        """llama.cpp's llm_tokenizer_spm_session over one piece: its characters, the best-scored adjacent pair that is an
+        entry merged first (the leftmost on a tie), a symbol that is no entry as its bytes."""
+        import heapq
+        text = piece.replace(" ", "\u2581")
+        n = len(text)
+        if n == 0:
+            return []
+        start = list(range(n))
+        size = [1] * n                 # characters; 0 once merged into the symbol on its left
+        nxt = list(range(1, n)) + [-1]
+        prv = list(range(-1, n - 1))
+        ids, scores = self.spm_ids, self.scores
+        heap = []
+
+        def bigram(left, right):
+            if left < 0 or right < 0:
+                return
+            t = text[start[left]:start[left] + size[left] + size[right]]
+            i = ids.get(t)
+            if i is not None:
+                heapq.heappush(heap, (-scores[i], left, size[left] + size[right], right))
+
+        for i in range(1, n):
+            bigram(i - 1, i)
+        while heap:
+            _, left, total, right = heapq.heappop(heap)
+            if size[left] == 0 or size[right] == 0 or size[left] + size[right] != total:
+                continue
+            size[left] = total
+            size[right] = 0
+            nxt[left] = nxt[right]
+            if nxt[right] >= 0:
+                prv[nxt[right]] = left
+            bigram(prv[left], left)
+            bigram(left, nxt[left])
+        out = []
+        i = 0
+        while i != -1:
+            t = text[start[i]:start[i] + size[i]]
+            tid = ids.get(t)
+            if tid is not None:
+                out.append(tid)
+            else:
+                out.extend(self.byte_ids[b] for b in t.encode("utf-8"))
+            i = nxt[i]
         return out
 
     def _spm_symbols(self, piece: str) -> list[str]:
@@ -347,7 +480,10 @@ class Tokenizer:
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
-            if self.sentencepiece and self.token_types[i] == TYPE_BYTE:   # <0xNN>: that byte
+            if self.spm_scores and self.token_types[i] in (TYPE_UNKNOWN, 3, 4):   # a special's text, U+2581 a space
+                b = cache[i] = self.tokens[i].replace("\u2581", " ").encode("utf-8")
+                return b
+            if (self.sentencepiece or self.spm_scores) and self.token_types[i] == TYPE_BYTE:   # <0xNN>: that byte
                 b = cache[i] = bytes([int(self.tokens[i][3:5], 16)])
                 return b
             raw = bytearray()
@@ -373,18 +509,19 @@ def _gguf_metadata(path) -> dict:
     return GGUFFile(pathlib.Path(path)).metadata
 
 
-def extract(gguf_path, out_dir) -> dict:
+def extract(gguf_path, out_dir, pre: str | None = None) -> dict:
     """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    return extract_metadata(_gguf_metadata(gguf_path), out_dir)
+    return extract_metadata(_gguf_metadata(gguf_path), out_dir, pre)
 
 
-def extract_metadata(md: dict, out_dir) -> dict:
-    """`extract` from GGUF tokenizer metadata held in a dict."""
+def extract_metadata(md: dict, out_dir, pre: str | None = None) -> dict:
+    """`extract` from GGUF tokenizer metadata held in a dict. `pre`: a scored SentencePiece vocabulary's rule
+    (SPM_SCORES), for a "llama" GGUF; it adds tokenizer/scores.json and leaves merges.txt empty."""
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
-    tk = Tokenizer.from_metadata(md)
+    tk = Tokenizer.from_metadata(md, pre)
     cfg = {
-        "model": "gpt2",
+        "model": "llama" if tk.spm_scores else "gpt2",
         "pre": tk.pre,
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
@@ -396,6 +533,8 @@ def extract_metadata(md: dict, out_dir) -> dict:
         cfg["pre_patterns"] = PRE_PATTERNS[tk.pre]
         cfg["pre_pattern_source"] = ("the checkpoint's tokenizer.json: SentencePiece-style BPE, a span between special tokens one piece"
                                      if tk.pre in SENTENCEPIECE else
+                                     "llama.cpp llm_tokenizer_spm: SentencePiece by scores, a span between special tokens one piece"
+                                     if tk.pre in SPM_SCORES else
                                      "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_%s), applied in order" % PRE_SOURCES[tk.pre])
     else:
         cfg["pre_pattern"] = QWEN35_PATTERN
@@ -405,6 +544,8 @@ def extract_metadata(md: dict, out_dir) -> dict:
                                               sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8",
                                     newline="\n")
     (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
+    if tk.spm_scores:   # float32 values, written so that they read back to the same float32
+        (out / "scores.json").write_text(json.dumps(tk.scores), encoding="utf-8")
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8",
                                         newline="\n")
     # fine-tunes change the chat template, so the model's own is shipped

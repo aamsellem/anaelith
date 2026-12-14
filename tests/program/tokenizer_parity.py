@@ -27,7 +27,8 @@ def load_reference(tdir: pathlib.Path):
     merges = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
     types = json.loads((tdir / "token_type.json").read_text())
     pre = json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8")).get("pre", "qwen35")
-    return ST.Tokenizer(tokens, merges, types, pre=pre)
+    scores = json.loads((tdir / "scores.json").read_text()) if (tdir / "scores.json").exists() else None
+    return ST.Tokenizer(tokens, merges, types, pre=pre, scores=scores)
 
 
 def corpus(tk, big):
@@ -101,7 +102,8 @@ def main():
                 ids = tk.encode(text, parse_special=special, plain=plain, cuts=cuts)
                 raw = text.encode("utf-8")
                 spans = ",".join("%d:%d" % (len(text[:a].encode()), len(text[:b].encode())) for a, b in plain)
-                f.write(("CASE %s %d %d %d %d\n" % (name.replace(" ", "_"), int(special), len(raw), len(ids), len(plain))).encode())
+                name = "".join(c if c.isprintable() and not c.isspace() else "_" for c in name)   # a literal may be "\\n"
+                f.write(("CASE %s %d %d %d %d\n" % (name, int(special), len(raw), len(ids), len(plain))).encode())
                 f.write(raw + b"\n")
                 f.write((spans + "\n").encode())
                 f.write((",".join(str(len(text[:c].encode())) for c in cuts) + "\n").encode())

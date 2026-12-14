@@ -361,6 +361,72 @@ void sentencepiece() {
 // ships for the same pre-type, so the two implementations are checked against one another, not against my reading of it.
 // The cases are chosen where glm4 and qwen35 part company: a word run is \p{L} alone (a combining mark starts a piece),
 // a digit run holds at most three digits, and the punctuation class keeps the marks.
+// SentencePiece by scores (llama.cpp llm_tokenizer_spm): the best-scored pair first, the leftmost on a tie, U+2581 for
+// a space, bytes for a symbol that is no entry; user-defined literals always, unknown and control ones with
+// parse_special.
+void scored_spm() {
+    std::vector<std::string> toks;
+    std::vector<int> tys;
+    std::vector<float> scores;
+    for (int b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "<0x%02X>", b);
+        toks.push_back(buf);
+        tys.push_back(6);
+        scores.push_back(0);
+    }
+    auto add = [&](const std::string& t, int ty, float sc) { toks.push_back(ty == 1 ? spell(t) : t); tys.push_back(ty); scores.push_back(sc); };
+    add(" ", 1, -1);            // 256: U+2581
+    add("a", 1, -2);            // 257
+    add("b", 1, -3);            // 258
+    add("ab", 1, -5);           // 259
+    add(" a", 1, -4);           // 260
+    add(" ab", 1, -10);         // 261
+    add("bb", 1, -1);           // 262
+    add("<ctl>", 3, 0);         // 263
+    add("\xE2\x96\x81\xE2\x96\x81", 4, 0);   // 264: two U+2581, user-defined
+    add("<unk>", 2, 0);         // 265
+    add("xa", 1, -7);           // 266
+    add("ay", 1, -7);           // 267
+    std::string vocab = "{", types = "[", sc = "[";
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (i) { vocab += ','; types += ','; sc += ','; }
+        std::string esc;
+        for (char c : toks[i]) { if (c == '"' || c == '\\') esc += '\\'; esc += c; }
+        vocab += "\"" + esc + "\":" + std::to_string(i);
+        types += std::to_string(tys[i]);
+        sc += std::to_string(scores[i]);
+    }
+    vocab += '}';
+    types += ']';
+    sc += ']';
+    Tokenizer t;
+    std::string err;
+    t.set_pretokenize([](const char*, size_t size, std::vector<size_t>& ends) {
+        ends.clear();
+        if (size > 0) ends.push_back(size);
+    });
+    t.set_scored(true);
+    CHECK(t.load(vocab, "", types, err, sc));
+    std::vector<int32_t> ids;
+    // bb (-1) before " a" (-4); "ab" (-5) then finds its "a" merged away
+    CHECK(t.encode(" abb", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{260, 262}));
+    // two spaces merge into the user-defined entry; its literal only matches U+2581 itself
+    CHECK(t.encode("  ", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{264}));
+    CHECK(t.encode("\xE2\x96\x81\xE2\x96\x81" "a", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{264, 257}));
+    CHECK(t.token_bytes(264) == "  ");
+    // no entry: bytes
+    CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{'z'}));
+    // a tie: the leftmost pair
+    CHECK(t.encode("xay", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{266, 'y'}));
+    // unknown and control literals with parse_special only
+    CHECK(t.encode("<unk>", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{265}));
+    CHECK(t.encode("<unk>", false, {}, {}, ids, err) && ids.size() == 5 && ids[0] == '<');
+    CHECK(t.encode("a<ctl>b", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{257, 263, 258}));
+    CHECK(t.is_special(265) && t.is_special(264) && !t.is_special(257));
+    CHECK(!t.load(vocab, "", types, err, "[0.5]"));   // a score short
+}
+
 void glm4_pieces() {
     struct Case { const char* text; std::vector<std::string> pieces; };
     const std::vector<Case> cases = {
@@ -543,7 +609,13 @@ int parity(const std::string& dir, const std::string& golden) {
     const auto t0 = std::chrono::steady_clock::now();
     // the rule the pack names
     const std::string cfg = read_all(dir + "/tokenizer.json");
-    const PreTok pre = cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
+    const bool scored = cfg.find("\"pre\": \"ergo\"") != std::string::npos;   // SentencePiece by scores, one piece
+    const PreTok whole = [](const char*, size_t size, std::vector<size_t>& ends) {
+        ends.clear();
+        if (size > 0) ends.push_back(size);
+    };
+    const PreTok pre = scored                                                       ? whole
+                       : cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
@@ -554,7 +626,9 @@ int parity(const std::string& dir, const std::string& golden) {
     }
     t.set_pretokenize(pre);
     t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
-    if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
+    t.set_scored(scored);
+    if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err,
+                scored ? read_all(dir + "/scores.json") : std::string())) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
     }
@@ -616,13 +690,18 @@ int parity(const std::string& dir, const std::string& golden) {
         const bool ok = t.encode(text, special != 0, plain, cuts, got, err);
         std::string back;
         for (int32_t id : got) back += t.token_bytes(id);
-        if (!ok || got != want || back != text) {
+        // by scores, a user-defined literal of U+2581 marks decodes to spaces
+        const auto spaced = [&](std::string v) {
+            for (size_t at; scored && (at = v.find("\xE2\x96\x81")) != std::string::npos;) v.replace(at, 3, " ");
+            return v;
+        };
+        if (!ok || got != want || spaced(back) != spaced(text)) {
             ++bad;
             size_t d = 0;
             while (d < got.size() && d < want.size() && got[d] == want[d]) ++d;
             std::fprintf(stderr, "MISMATCH %s: got %zu ids, want %zu, first difference at %zu%s%s\n", name, got.size(),
                          want.size(), d, ok ? "" : ", error: ", ok ? "" : err.c_str());
-            if (back != text) std::fprintf(stderr, "  round trip differs\n");
+            if (spaced(back) != spaced(text)) std::fprintf(stderr, "  round trip differs\n");
         }
     }
     std::fprintf(stderr, "%zu cases, %zu mismatches\n", cases, bad);
@@ -634,6 +713,7 @@ int parity(const std::string& dir, const std::string& golden) {
 int main(int argc, char** argv) {
     synthetic();
     sentencepiece();
+    scored_spm();
     glm4_pieces();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);

@@ -7,7 +7,8 @@
 namespace basalt::models::ergo {
 namespace {
 
-// A SentencePiece tokenizer with no pre-tokenizer: a span between special tokens is one piece.
+// A SentencePiece tokenizer by scores (tokenizer/scores.json) with no pre-tokenizer: a span between special tokens is
+// one piece.
 void pretok_ergo(const char*, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size > 0) ends.push_back(size);
@@ -41,7 +42,7 @@ public:
         PreTokenizer p;
         p.name = "ergo";
         p.split = pretok_ergo;
-        p.sentencepiece = true;
+        p.scored = true;
         return p;
     }
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }

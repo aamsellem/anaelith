@@ -2,6 +2,9 @@
 // Reads the flat shapes the pack's tokenizer files use (an object of string -> integer, an array of integers).
 #pragma once
 
+#include <locale>
+#include <sstream>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -75,6 +78,19 @@ struct Scan {
         if (i >= s.size()) return false;
         ++i;
         return true;
+    }
+    /// A JSON number (sign, fraction, exponent) as a double.
+    bool number(double& v) {
+        ws();
+        const size_t b = i;
+        while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' ||
+                                s[i] == 'E'))
+            ++i;
+        if (i == b) return false;
+        std::istringstream in(std::string(s.substr(b, i - b)));   // the C locale's decimal point, whatever the process's
+        in.imbue(std::locale::classic());
+        in >> v;
+        return !in.fail() && in.peek() == std::char_traits<char>::eof();
     }
     bool integer(int64_t& v) {
         ws();

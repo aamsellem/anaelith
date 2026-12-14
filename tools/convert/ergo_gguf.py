@@ -8,7 +8,8 @@
                       layers were pruned to different expert counts (ergo.layer_expert_counts).
   gguf                every other tensor as stored, in the GGUF's names and types (Q8_0 attention, dense layer and head,
                       Q4_K shared expert, BF16 router, F32 norms, scales and biases), and the GGUF's metadata as typed.
-  tokenizer/*, meta   extracted from the source GGUF.
+  tokenizer/*, meta   extracted from the source GGUF (the release's SentencePiece tokenizer with its scores.json;
+                      add_tokenizer() adds them to a pack converted before).
 
 Needs numpy.
 """
@@ -68,6 +69,36 @@ def expert_counts(kv: dict, n_layers: int) -> list[int]:
     if len(counts) != n_layers:
         raise S.ConvertError(f"{len(counts)} expert counts for {n_layers} layers")
     return counts
+
+
+def tokenizer_files(kv: dict, first: pathlib.Path, tmp_dir: pathlib.Path, export_tokenizer) -> list[pathlib.Path]:
+    """The tokenizer/ files of an Ergo GGUF: a byte-level BPE one as any model's, a SentencePiece one by scores (the
+    release's) under the "ergo" rule."""
+    if kv.get("tokenizer.ggml.model") == "gpt2" and "tokenizer.ggml.merges" in kv:
+        return export_tokenizer(first, tmp_dir)
+    if kv.get("tokenizer.ggml.model") == "llama":
+        import tokenizer
+        tokenizer.extract_metadata(kv, tmp_dir, pre=ARCH)
+        return sorted(p for p in (tmp_dir / "tokenizer").iterdir() if p.is_file())
+    return []
+
+
+def add_tokenizer(pack: pathlib.Path, gguf: pathlib.Path, undo_dir: pathlib.Path) -> None:
+    """Adds the tokenizer/ sections to a pack converted without them (no other section moves): each one goes past the
+    file's end with the meta after it (model_file.append_section; undo_dir/<n> keeps what undo_append restores)."""
+    from model_file import ModelFile, append_section
+    kv = GGUFFile(gguf).metadata
+    with tempfile.TemporaryDirectory(prefix="basalt_ergo_tok_") as tmp:
+        files = tokenizer_files(kv, gguf, pathlib.Path(tmp), None)
+        if not files:
+            raise S.ConvertError(f"{gguf}: no tokenizer this pack can carry")
+        for i, f in enumerate(files):
+            name = "tokenizer/" + f.name
+            if name in ModelFile(str(pack)).sections:
+                continue
+            meta = ModelFile(str(pack)).read("meta")
+            append_section(str(pack), name, str(f), meta, str(undo_dir / str(i)))
+            print(f"{pack.name}: + {name} ({f.stat().st_size} bytes)")
 
 
 def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
@@ -131,10 +162,9 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     workers = max(1, a.workers)
     with tempfile.TemporaryDirectory(prefix="basalt_ergo_") as tmp:
         tmp_dir = pathlib.Path(tmp)
-        # The release's tokenizer is SentencePiece (tokenizer.ggml.model "llama": pieces and scores, no merges), which the
-        # BPE export does not take: its pieces, scores and types stay in the gguf section's metadata.
-        tok_files = (export_tokenizer(paths[0], tmp_dir)
-                     if src_kv.get("tokenizer.ggml.model") == "gpt2" and "tokenizer.ggml.merges" in src_kv else [])
+        # The release's tokenizer is SentencePiece by scores (tokenizer.ggml.model "llama": pieces and scores, no
+        # merges): tokenizer/ gets its pieces, types and scores.json under the "ergo" rule (tools/tokenizer.py).
+        tok_files = tokenizer_files(src_kv, paths[0], tmp_dir, export_tokenizer)
         partial, mw = S.stage_pack(out)
         try:
             job = Job(mw)
@@ -199,3 +229,10 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             raise
         S.publish_pack(partial, out, a.force)
     print(f"done: {out} ({out.stat().st_size / (1 << 30):.2f} GiB) in {time.monotonic() - t0:.1f} s")
+
+
+if __name__ == "__main__":
+    # python tools/convert/ergo_gguf.py --add-tokenizer PACK FIRST_GGUF UNDO_DIR
+    if len(sys.argv) != 5 or sys.argv[1] != "--add-tokenizer":
+        sys.exit("usage: ergo_gguf.py --add-tokenizer PACK FIRST_GGUF UNDO_DIR")
+    add_tokenizer(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
