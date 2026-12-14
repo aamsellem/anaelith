@@ -1,9 +1,11 @@
 // src/models/deepseek41/engram_rows_test.cpp - Engram table rows as floats against the formats' definitions: MXFP4 (OCP
 // microscaling: E2M1 codes times 2^(e - 127) per 32 values; low nibble value j, high nibble j + 16) for every scale
 // exponent and code, Q5_K and Q6_K super-blocks bit-exact against ports of ggml's dequantize_row_q5_K and
-// dequantize_row_q6_K, MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they
-// always took. No GPU.
+// dequantize_row_q6_K, Q2_K super-blocks against ggml's own dequantize_row_q2_K (the ggml_quants library's to_float),
+// MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they always took. No GPU.
 #include "models/deepseek41/engram_rows.hpp"
+
+#include "basalt/ggml/ggml.h"
 
 #include <cmath>
 #include <cstdio>
@@ -140,6 +142,40 @@ int main() {
         bad4 += std::memcmp(got.data(), want.data(), (size_t) values * sizeof(float)) != 0;
     }
     std::printf("Q6_K rows, 512 random super-blocks: %s\n", bad4 ? "FAIL" : "bit-exact with ggml");
+    // Q2_K: against ggml's dequantize_row_q2_K itself. The two may contract d * q - m into one FMA differently (a C
+    // file and a C++ header built apart), so a value may differ by that one rounding: at most 2^-23 of |d * q| + |m|
+    // per value, which a wrong scale, plane or nibble exceeds by orders of magnitude.
+    int bad6 = 0, q2_inexact = 0;
+    const ggml_to_float_t q2k_to_float = ggml_get_type_traits(GGML_TYPE_Q2_K)->to_float;
+    for (int trial = 0; trial < 1024; ++trial) {
+        const int values = trial % 2 ? 512 : 256;
+        const int blocks = values / 256;
+        std::vector<uint8_t> row((size_t) blocks * 84);
+        for (auto& c : row) c = (uint8_t) rng();
+        for (int b = 0; b < blocks; ++b)
+            for (int w = 0; w < 2; ++w) {
+                const uint16_t h = (uint16_t) (rng() & 0x7bff);   // d and dmin finite
+                std::memcpy(row.data() + (size_t) b * 84 + 80 + w * 2, &h, 2);
+            }
+        std::vector<float> want(values), got(values);
+        q2k_to_float(row.data(), want.data(), values);
+        engram_row_f32(kEngramQ2K, values, row.data(), got.data());
+        if (std::memcmp(got.data(), want.data(), (size_t) values * sizeof(float)) == 0) continue;
+        ++q2_inexact;
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t* blk = row.data() + (size_t) b * 84;
+            const float d = basalt::fp16_to_fp32(read_u16(blk + 80)), mn = basalt::fp16_to_fp32(read_u16(blk + 82));
+            for (int i = 0; i < 256; ++i) {
+                const int g = (i / 128) * 8 + (i % 128) / 16;   // the group's scale byte, as dequantize_row_q2_K walks
+                const float bound = std::ldexp(std::fabs(d * (float) (blk[g] & 0xF)) * 3.f +
+                                                   std::fabs(mn * (float) (blk[g] >> 4)), -23);
+                const size_t k = (size_t) b * 256 + (size_t) i;
+                bad6 += !(std::fabs(got[k] - want[k]) <= bound);
+            }
+        }
+    }
+    std::printf("Q2_K rows, 1024 random super-blocks against ggml's dequantize_row_q2_K: %s\n",
+                bad6 ? "FAIL" : q2_inexact ? "within one FMA rounding" : "bit-exact");
     // MXFP8: 512 random rows against the definition (an E4M3 code times 2^(scale - 127) per 32 values). The scales keep
     // every product finite; the reserved NaN code reads as 0.
     int bad5 = 0;
@@ -186,7 +222,9 @@ int main() {
                        engram_row_bytes(kEngramMxfp8, 256) == 264 && engram_row_bytes(kEngramMxfp8, 512) == 528 &&
                        engram_row_bytes(kEngramMxfp8, 33) == 0 && engram_row_bytes(kEngramQ5K, 128) == 0 &&
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
+                       engram_row_bytes(kEngramQ2K, 256) == 84 && engram_row_bytes(kEngramQ2K, 512) == 168 &&
+                       engram_row_bytes(kEngramQ2K, 128) == 0 &&
                        engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad6 || !sizes ? 1 : 0;
 }
