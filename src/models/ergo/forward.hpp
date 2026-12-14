@@ -61,6 +61,8 @@ public:
     /// logits in `logits`. Each row gives what `step` gives it, to the rounding of the products' column counts.
     bool prefill(const int32_t* tokens, int rows, int64_t pos0, std::vector<float>& x, std::vector<float>* logits,
                  std::string& err);
+    /// The prompt is read: its chunk buffers go back to the card, so the decode's products have their room again.
+    void end_prompt();
     /// Bytes the span placed on the card.
     uint64_t device_bytes() const { return bytes_; }
 
@@ -87,6 +89,8 @@ private:
     bool chunk_buffers(int rows, std::string& err);
     // a prompt chunk's rows (forward_prefill.cpp), sized for chunk_cap_ rows on first use
     int chunk_cap_ = 0;
+    bool chunk_alloc_ = false;          ///< dev() files its allocations under chunk_allocs_
+    std::vector<void*> chunk_allocs_;
     float *cx_ = nullptr, *ca_ = nullptr, *cqkv_ = nullptr, *cq_ = nullptr, *catt_ = nullptr, *co_ = nullptr;
     float *cu_ = nullptr, *ch_ = nullptr, *cy_ = nullptr, *cyh_ = nullptr, *csh_ = nullptr, *cffn_ = nullptr;
     float *crlog_ = nullptr, *cwts_ = nullptr;

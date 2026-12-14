@@ -26,15 +26,23 @@ void Forward::mmvq_cols(int type, const void* w, const float* x, int n_in, int n
 }
 
 bool Forward::chunk_buffers(int rows, std::string& err) {
-    if (rows <= chunk_cap_) return true;
-    if (chunk_cap_ > 0) {
-        err = "ergo: a prompt chunk wider than the first one (" + std::to_string(chunk_cap_) + " rows)";
-        return false;
-    }
+    if (chunk_cap_ > 0) return true;   // sized once: a wider chunk goes through in pieces of chunk_cap_ rows
     const int n = g_.n_embd, hd = g_.head_dim, nh = g_.n_head, nkv = g_.n_kv, k = g_.n_used;
     const int ff = std::max({g_.n_ff, g_.n_ff_shexp, g_.n_ff_exp});
-    rows = std::max(rows, 512);   // one size for every later chunk up to 512 rows
+    // the rows the card has room for beside the experts, a margin left for the products' own workspaces
+    const uint64_t per_row = 4ull * (6 * n + (nh + 2 * nkv) * hd + 2 * nh * hd + 2 * ff + 2 * k * n + 256 + 2 * k) +
+                             (uint64_t) std::max(n, std::max(ff, nh * hd)) / 32 * 36 + (uint64_t) k * (3ull * g_.n_ff_exp * 4 + 64);
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const uint64_t margin = 320ull << 20;
+    const int fit = free_b > margin ? (int) std::min<uint64_t>((free_b - margin) / per_row, 4096) : 0;
+    if (fit < std::min(rows, 8)) {
+        err = "ergo: no room on the card for a prompt chunk (" + std::to_string(free_b >> 20) + " MiB free)";
+        return false;
+    }
+    rows = std::min(rows, fit);
     const uint64_t R = (uint64_t) rows, E = R * k;
+    chunk_alloc_ = true;
     cx_ = (float*) dev(R * n * 4);
     ca_ = (float*) dev(R * n * 4);
     cqkv_ = (float*) dev(R * (nh + 2 * nkv) * hd * 4);
@@ -68,12 +76,40 @@ bool Forward::chunk_buffers(int rows, std::string& err) {
         err = "ergo: no room for a prompt chunk of " + std::to_string(rows) + " rows";
         return false;
     }
+    chunk_alloc_ = false;
     chunk_cap_ = rows;
     return true;
 }
 
+void Forward::end_prompt() {
+    if (chunk_cap_ == 0 && chunk_allocs_.empty()) return;
+    if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
+    for (void* p : chunk_allocs_) cudaFree(p);
+    chunk_allocs_.clear();
+    for (void* p : {(void*) ch_a_, (void*) ch_y_, (void*) ch_ids_, (void*) ch_flag_})
+        if (p) cudaFreeHost(p);
+    ch_a_ = ch_y_ = nullptr;
+    ch_ids_ = nullptr;
+    ch_flag_ = nullptr;
+    chunk_cap_ = 0;
+}
+
 bool Forward::prefill(const int32_t* tokens, int rows, int64_t pos0, std::vector<float>& x, std::vector<float>* logits,
                       std::string& err) {
+    if (!chunk_buffers(rows, err)) return false;
+    if (rows > chunk_cap_) {   // in pieces the card has room for
+        const int n = g_.n_embd;
+        std::vector<float> all, part;
+        for (int r0 = 0; r0 < rows; r0 += chunk_cap_) {
+            const int m = std::min(chunk_cap_, rows - r0);
+            if (!span_.embed) part.assign(x.begin() + (size_t) r0 * n, x.begin() + (size_t) (r0 + m) * n);
+            if (!prefill(tokens ? tokens + r0 : nullptr, m, pos0 + r0, part, r0 + m == rows ? logits : nullptr, err))
+                return false;
+            all.insert(all.end(), part.begin(), part.end());
+        }
+        x.swap(all);
+        return true;
+    }
     const int n = g_.n_embd, hd = g_.head_dim, nh = g_.n_head, nkv = g_.n_kv, k = g_.n_used;
     cudaStream_t s = (cudaStream_t) stream_;
     if (pos0 + rows > context_) {

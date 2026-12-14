@@ -31,10 +31,10 @@ bool cuda_ok(const char* what, std::string& err) {
 Forward::Forward() = default;
 
 Forward::~Forward() {
+    end_prompt();
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
     for (void* p : allocs_) cudaFree(p);
-    for (void* p : {(void*) host_y_, (void*) host_a_, (void*) host_ids_, (void*) ch_a_, (void*) ch_y_, (void*) ch_ids_,
-                    (void*) ch_flag_})
+    for (void* p : {(void*) host_y_, (void*) host_a_, (void*) host_ids_})
         if (p) cudaFreeHost(p);
     if (ready_) cudaEventDestroy((cudaEvent_t) ready_);
     if (stream_) cudaStreamDestroy((cudaStream_t) stream_);
@@ -43,7 +43,7 @@ Forward::~Forward() {
 void* Forward::dev(uint64_t bytes) {
     void* p = nullptr;
     if (cudaMalloc(&p, (bytes + kQkvAlign - 1) / kQkvAlign * kQkvAlign + kQkvAlign) != cudaSuccess) return nullptr;
-    allocs_.push_back(p);
+    (chunk_alloc_ ? chunk_allocs_ : allocs_).push_back(p);
     bytes_ += bytes;
     return p;
 }

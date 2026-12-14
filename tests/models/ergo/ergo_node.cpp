@@ -185,6 +185,7 @@ int main(int argc, char** argv) {
                 pos += rows;
             }
             if (lf) std::fwrite(logits.data(), 4, logits.size(), lf);
+            m.forward().end_prompt();
         } else {
             for (int32_t t : toks) {
                 if (!m.step(t, pos++, top, lf ? &logits : nullptr, err)) return fail(err);

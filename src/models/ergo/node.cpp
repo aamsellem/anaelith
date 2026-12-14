@@ -125,6 +125,7 @@ bool NodeWorker::serve(platform::NodeListener& listener, std::string& err) {
             if (!link->send_parts(kPick, parts, want ? 2 : 1, err)) return false;
             continue;
         }
+        fwd_.end_prompt();   // a step after a prompt's chunks: their buffers go back
         if (f.type != kStep || f.bytes != 12 + x.size() * 4) {
             err = "ergo: frame " + std::to_string(f.type) + " of " + std::to_string(f.bytes) + " bytes is no step";
             return false;
