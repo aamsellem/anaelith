@@ -2,10 +2,13 @@
 // reference on the same pack (its gguf section and its experts, one expert at a time): each position's hidden row after
 // those blocks, relative RMS distance and cosine. The card holds `card_mib` MiB of experts; the CPU computes the rest.
 //
-//     ergo_pack_check PACK BLOCKS CARD_MIB TOKEN,TOKEN,...
+//     ergo_pack_check PACK BLOCKS CARD_MIB TOKEN,TOKEN,... [STEPS]
+//
+// STEPS: then that many more positions on the card alone (no reference), timed: the span's warm step time.
 #include "ergo_reference.hpp"
 #include "models/ergo/forward.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,8 +18,8 @@
 namespace ergo = basalt::models::ergo;
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: ergo_pack_check PACK BLOCKS CARD_MIB TOKEN,TOKEN,...\n");
+    if (argc != 5 && argc != 6) {
+        std::fprintf(stderr, "usage: ergo_pack_check PACK BLOCKS CARD_MIB TOKEN,TOKEN,... [STEPS]\n");
         return 2;
     }
     std::string err;
@@ -65,5 +68,23 @@ int main(int argc, char** argv) {
         ++pos;
     }
     std::printf("%s ergo pack check: %d blocks, %d positions\n", bad ? "FAIL" : "ok  ", blocks, pos);
+    const int steps = argc == 6 ? std::atoi(argv[5]) : 0;
+    if (steps > 0) {
+        std::vector<double> ms;
+        for (int i = 0; i < steps; ++i, ++pos) {
+            std::vector<float> x;
+            const auto a = std::chrono::steady_clock::now();
+            if (!fwd.step((int32_t) (1000 + 37 * i), pos, x, nullptr, err)) {
+                std::fprintf(stderr, "ergo_pack_check: %s\n", err.c_str());
+                return 1;
+            }
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
+        }
+        std::sort(ms.begin(), ms.end());
+        double sum = 0;
+        for (double v : ms) sum += v;
+        std::printf("speed: %d blocks, %d steps: median %.1f ms, mean %.1f ms, min %.1f ms per token\n", blocks, steps,
+                    ms[ms.size() / 2], sum / ms.size(), ms.front());
+    }
     return bad ? 1 : 0;
 }
