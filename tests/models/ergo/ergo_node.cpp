@@ -7,7 +7,7 @@
 //   ergo_node --master PACK CUT HOST:PORT CARD_MIB TOKEN,TOKEN,... STEPS [ORDER] [LOGITS.f32]
 //       the two halves on two machines: the master reads the prompt, then STEPS greedy tokens, timed. ORDER: each
 //       block's experts most chosen first, read at start when the file exists (the card's experts), written at the end
-//       from this run's router counts. LOGITS: the prompt positions' logits, [tokens][vocab] FP32.
+//       from this run's router counts. LOGITS: every position's logits (prompt, then the steps), [positions][vocab] FP32.
 #include "ergo_reference.hpp"
 #include "models/ergo/node.hpp"
 
@@ -146,17 +146,18 @@ int main(int argc, char** argv) {
             if (!m.step(t, pos++, top, lf ? &logits : nullptr, err)) return fail(err);
             if (lf) std::fwrite(logits.data(), 4, logits.size(), lf);
         }
-        if (lf) std::fclose(lf);
         const double prompt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
         std::vector<double> ms;
         std::printf("generated:");
         for (int i = 0; i < steps; ++i) {
             const auto a = std::chrono::steady_clock::now();
             const int32_t in = top;
-            if (!m.step(in, pos++, top, nullptr, err)) return fail(err);
+            if (!m.step(in, pos++, top, lf ? &logits : nullptr, err)) return fail(err);
+            if (lf) std::fwrite(logits.data(), 4, logits.size(), lf);
             ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
             std::printf(" %d", top);
         }
+        if (lf) std::fclose(lf);
         double sum = 0;
         for (double v : ms) sum += v;
         std::printf("\nprompt %zu tokens in %.2f s (%.2f t/s); decode %d tokens, mean %.1f ms = %.2f t/s\n", toks.size(),
