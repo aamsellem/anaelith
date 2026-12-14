@@ -173,7 +173,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                        for ti in g_out.tensors}
             job.file("gguf", gguf_tmp)
 
-            kv_meta = {k: v for k, v in src_kv.items() if not k.startswith(("tokenizer.ggml.", *SKIP_KV))}
+            kv_meta = {k: v for k, v in src_kv.items() if not k.startswith(SKIP_KV)}
             kv_meta["general.name"] = name
             meta = {
                 "format": "basalt",

@@ -1,7 +1,7 @@
 """Write a tiny Ergo GGUF for the parity tests: the release's tensor names and types at small widths.
 
 Four blocks of hidden 256 (block 0 dense, the others pruned to 6, 5 and 8 experts, 2 routed), 4 query heads and 1 key
-head of 64, a window of 4 positions on blocks 0-2 and full attention on block 3, Q8_0 attention, dense MLP, embedding
+head of 128 (the release's width), a window of 4 positions on blocks 0-2 and full attention on block 3, Q8_0 attention, dense MLP, embedding
 and head, Q4_K shared expert, BF16 router, IQ2_XXS up experts with IQ2_XXS and Q2_K down, F32 norms and scales. Its
 vocabulary is GPT-2's 256 byte tokens and a few specials, so llama.cpp loads it as it is. Block values are random
 with finite scales sized so the residual stream stays of order one.
@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gguf_reader import BLOCK_GEOMETRY  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 
-HIDDEN, HEADS, KV_HEADS, HEAD_DIM, WINDOW = 256, 4, 1, 64, 4
+HIDDEN, HEADS, KV_HEADS, HEAD_DIM, WINDOW = 256, 4, 1, 128, 4
 DENSE_FF, EXPERT_FF, SHARED_FF = 512, 256, 256
 COUNTS = [0, 6, 5, 8]
 DOWN = [None, "IQ2_XXS", "Q2_K", "IQ2_XXS"]

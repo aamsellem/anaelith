@@ -1,0 +1,73 @@
+// src/models/ergo/forward.hpp - Ergo's forward pass on one card, one token a step: every weight of a block range on the
+// card (the routed experts too), fp16 K/V caches (a ring of the window on window layers), the shared products
+// (native GGUF matvecs, the BF16 router, the grouped native experts with the ReLU^2 layout, windowed attention) and the
+// model's glue kernels. The parity anchor the engine's placements are checked against.
+#pragma once
+
+#include "basalt/kernels/iq_kernels.hpp"
+#include "models/ergo/pack.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::models::ergo {
+
+/// Which part of the model one card runs: blocks [first, end), and the embedding before them and the head after them.
+struct Span {
+    int first = 0, end = -1;   ///< end -1: every block
+    bool embed = true, head = true;
+};
+
+class Forward {
+public:
+    ~Forward();
+    /// Places the span's weights on the current card with caches for `context` positions.
+    bool load(const Pack& p, const Span& span, int64_t context, std::string& err);
+    /// One token at `pos` (positions in order from 0): from `token` when the span embeds, else from the hidden row `x`
+    /// (host, n_embd floats); leaves the hidden row in `x` and, when the span ends in the head, the logits in `logits`.
+    bool step(int32_t token, int64_t pos, std::vector<float>& x, std::vector<float>* logits, std::string& err);
+    /// Bytes the span placed on the card.
+    uint64_t device_bytes() const { return bytes_; }
+
+private:
+    struct Layer {
+        const void *qkv = nullptr, *o = nullptr, *up = nullptr, *down = nullptr, *sh_up = nullptr, *sh_down = nullptr;
+        int qkv_t = 0, o_t = 0, up_t = 0, down_t = 0, sh_up_t = 0, sh_down_t = 0;
+        const float *attn_norm = nullptr, *post_attn = nullptr, *attn_rs = nullptr, *ffn_norm = nullptr;
+        const float *post_ffw = nullptr, *ffn_rs = nullptr, *qn = nullptr, *kn = nullptr, *bias = nullptr;
+        const float *pen = nullptr, *sh_w = nullptr;
+        const uint16_t* router = nullptr;
+        int n_pad = 0;
+        kernels::NativeExpertLayout L;
+        unsigned long long* blobs = nullptr;
+        uint16_t *kc = nullptr, *vc = nullptr;
+        int64_t cap = 0;
+    };
+    void* dev(uint64_t bytes);
+    const void* tensor(const Pack& p, const std::string& name, int* type, std::string& err);
+    bool read(const Pack& p, uint64_t offset, uint64_t bytes, void* dst, std::string& err);
+    void mmvq(int type, const void* w, const float* x, int n_in, int n_out, float* y);
+
+    Geometry g_;
+    Span span_;
+    std::vector<Layer> layers_;
+    std::vector<void*> allocs_;
+    uint64_t bytes_ = 0;
+    const void* embd_ = nullptr;
+    const void* head_ = nullptr;
+    const float* out_norm_ = nullptr;
+    int embd_t_ = 0, head_t_ = 0;
+    int64_t context_ = 0;
+    void* stream_ = nullptr;
+    // work rows
+    float *x_ = nullptr, *a_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *att_ = nullptr, *o_ = nullptr, *u_ = nullptr;
+    float *h_ = nullptr, *y_ = nullptr, *sh_ = nullptr, *ffn_ = nullptr, *rlog_ = nullptr, *wts_ = nullptr, *logits_ = nullptr;
+    float* attn_scratch_ = nullptr;
+    int64_t attn_cells_ = 0;
+    void *xq_ = nullptr, *exp_scratch_ = nullptr;
+    int32_t *tok_ = nullptr, *ids_ = nullptr, *start_ = nullptr, *ngroups_ = nullptr, *dst_ = nullptr, *etok_ = nullptr;
+    unsigned long long* gptr_ = nullptr;
+};
+
+}  // namespace basalt::models::ergo
