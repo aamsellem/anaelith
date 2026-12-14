@@ -67,12 +67,18 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
+    /// Gate-less experts (native_expert_layout_relu2): the blob is [up rows | down rows], h = relu(up . x)^2; the down
+    /// activation is scaled by a power of two per entry to stay in q8_1's fp16 range, the output scaled back.
+    bool relu2 = false;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
 /// `up_type`: the up rows' type (-1: gu_type).
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.0f,
                                         int up_type = -1);
+/// A gate-less ReLU^2 layer's layout: `up_type` up rows, then `d_type` down rows, no tail (not the EXL3, NVFP4 or MXFP8
+/// types). The gate/up phase reads the up rows as both halves; the activation ignores the gate half.
+NativeExpertLayout native_expert_layout_relu2(int up_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).  A layer
 /// whose up type differs (`up_type`, -1: the same) is covered only for the mixes the kernels are built for.

@@ -3,6 +3,7 @@
 //
 //     build/relu2_expert_parity            the checks (CPU only)
 //     build/relu2_expert_parity --bench    the checks, then a single-thread microbench line per pair
+//     build/relu2_expert_parity --gpu      also the card's grouped experts (native_expert_grouped, relu2 layout)
 //
 // (1) Each token's rows are bitwise ggml's single-token dot (then relu^2 for the up rows) at every token count 1..9 and
 // for a row range that starts mid-tile. (2) The expert against a double reference: the weights dequantized with ggml's
@@ -10,6 +11,10 @@
 // Random bytes are valid IQ2_XXS codes once their fp16 block scale is set; Q2_K rows are ggml's rounding of normal values.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#ifdef BASALT_RELU2_GPU
+#include "basalt/kernels/iq_kernels.hpp"
+#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -175,6 +180,127 @@ int check_pair(int up_type, int d_type, bool bench) {
     return bad ? 1 : 0;
 }
 
+#ifdef BASALT_RELU2_GPU
+// (3) The card's grouped experts on the same blobs: two experts, three tokens (one 30 times larger, so h passes the fp16
+// range of a q8_1 block), every (token, expert) entry. Each entry's row against the CPU tier's (q8_1 against Q8_K
+// activations: rounding only), finite, and bitwise the same alone as in the full call.
+int check_gpu(int up_type, int d_type) {
+    namespace kg = basalt::kernels;
+    const kg::NativeExpertLayout L = kg::native_expert_layout_relu2(up_type, d_type, H, FF);
+    cpu::NativeFmt f;
+    std::string err;
+    cpu::native_fmt_relu2(up_type, d_type, H, FF, f, err);
+    if (L.bytes != f.bytes) {
+        std::printf("FAIL gpu layout %zu bytes, cpu %zu\n", L.bytes, f.bytes);
+        return 1;
+    }
+    std::mt19937 rng(91 + up_type + d_type);
+    constexpr int NB = 2, NT = 3;
+    const size_t slot = (L.bytes + 255) & ~(size_t) 255;
+    std::vector<std::vector<uint8_t>> blobs(NB, std::vector<uint8_t>(f.bytes));
+    uint8_t* dblobs = nullptr;
+    cudaMalloc(&dblobs, slot * NB + 4096);
+    for (int b = 0; b < NB; ++b) {
+        fill_rows(blobs[b].data(), up_type, FF, H, f.up_row, rng, (uint16_t) 0x2A00);
+        fill_rows(blobs[b].data() + f.down_off, d_type, H, FF, f.d_row, rng, (uint16_t) 0x2800);
+        cudaMemcpy(dblobs + slot * b, blobs[b].data(), f.bytes, cudaMemcpyHostToDevice);
+    }
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) NT * H);
+    for (int t = 0; t < NT; ++t)
+        for (int64_t c = 0; c < H; ++c) x[(size_t) (t * H + c)] = nd(rng) * (t == 1 ? 30.f : 1.f);
+    float* dx = nullptr;
+    void* xq = nullptr;
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&xq, (size_t) NT * H / 32 * 36);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaStream_t s;
+    cudaStreamCreate(&s);
+    kg::quantize_q8_1_rows(dx, NT, H, xq, s);
+    // entries (token, expert): every pair, grouped by expert
+    auto run = [&](const std::vector<std::pair<int, int>>& ent, std::vector<float>& rows) {
+        const int n = (int) ent.size();
+        std::vector<unsigned long long> gptr;
+        std::vector<int32_t> start{0}, dst(n), tok(n);
+        int e = 0;
+        for (int b = 0; b < NB; ++b) {
+            bool any = false;
+            for (int i = 0; i < n; ++i)
+                if (ent[(size_t) i].second == b) {
+                    dst[e] = i;
+                    tok[e] = ent[(size_t) i].first;
+                    ++e;
+                    any = true;
+                }
+            if (any) {
+                gptr.push_back((unsigned long long) (dblobs + slot * b));
+                start.push_back(e);
+            }
+        }
+        const int ng = (int) gptr.size();
+        unsigned long long* dptr;
+        int32_t *dstart, *dng, *ddst, *dtok;
+        float* dout;
+        void* scr;
+        cudaMalloc(&dptr, 8 * ng);
+        cudaMalloc(&dstart, 4 * (ng + 1));
+        cudaMalloc(&dng, 4);
+        cudaMalloc(&ddst, 4 * n);
+        cudaMalloc(&dtok, 4 * n);
+        cudaMalloc(&dout, (size_t) n * H * 4);
+        cudaMalloc(&scr, kg::native_expert_scratch_bytes(L, n));
+        cudaMemcpy(dptr, gptr.data(), 8 * ng, cudaMemcpyHostToDevice);
+        cudaMemcpy(dstart, start.data(), 4 * (ng + 1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dng, &ng, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddst, dst.data(), 4 * n, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok, tok.data(), 4 * n, cudaMemcpyHostToDevice);
+        kg::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
+        cudaStreamSynchronize(s);
+        rows.resize((size_t) n * H);
+        cudaMemcpy(rows.data(), dout, rows.size() * 4, cudaMemcpyDeviceToHost);
+        cudaFree(dptr); cudaFree(dstart); cudaFree(dng); cudaFree(ddst); cudaFree(dtok); cudaFree(dout); cudaFree(scr);
+    };
+    std::vector<std::pair<int, int>> all;
+    for (int t = 0; t < NT; ++t)
+        for (int b = 0; b < NB; ++b) all.push_back({t, b});
+    std::vector<float> got;
+    run(all, got);
+    int bad = cudaGetLastError() != cudaSuccess;
+    double worst = 0;
+    std::vector<uint8_t> act(f.act_bytes), hq(f.h_bytes);
+    std::vector<float> ffv(FF), outv(H);
+    for (size_t i = 0; i < all.size(); ++i) {
+        const auto [t, b] = all[i];
+        cpu::native_quant_act(f, x.data() + (size_t) t * H, act.data());
+        const void* a[1] = {act.data()};
+        float* fp[1] = {ffv.data()};
+        cpu::native_gu_rows(f, blobs[(size_t) b].data(), a, 1, fp, 0, (int) FF);
+        cpu::native_quant_h(f, ffv.data(), hq.data());
+        const void* hp[1] = {hq.data()};
+        float* op[1] = {outv.data()};
+        cpu::native_down_rows(f, blobs[(size_t) b].data(), hp, 1, op, 0, (int) H);
+        double num = 0, den = 0;
+        for (int64_t c = 0; c < H; ++c) {
+            const float g = got[i * H + (size_t) c];
+            if (!std::isfinite(g)) ++bad;
+            num += ((double) g - outv[(size_t) c]) * ((double) g - outv[(size_t) c]);
+            den += (double) outv[(size_t) c] * outv[(size_t) c];
+        }
+        worst = std::max(worst, std::sqrt(num / std::max(den, 1e-30)));
+        std::vector<float> alone;
+        run({all[i]}, alone);
+        if (std::memcmp(alone.data(), got.data() + i * H, (size_t) H * 4) != 0) ++bad;
+    }
+    if (worst > 0.05) ++bad;
+    std::printf("%s gpu %s/%s relu2: %zu entries vs cpu tier rel RMS %.3g (worst), finite, window-independent\n",
+                bad ? "FAIL" : "ok  ", ggml_type_name((ggml_type) up_type), ggml_type_name((ggml_type) d_type),
+                all.size(), worst);
+    cudaFree(dblobs); cudaFree(dx); cudaFree(xq);
+    cudaStreamDestroy(s);
+    return bad ? 1 : 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -182,5 +308,11 @@ int main(int argc, char** argv) {
     int rc = 0;
     rc |= check_pair(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, bench);
     rc |= check_pair(GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K, bench);
+#ifdef BASALT_RELU2_GPU
+    if (argc > 1 && std::string(argv[1]) == "--gpu") {
+        rc |= check_gpu(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS);
+        rc |= check_gpu(GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K);
+    }
+#endif
     return rc;
 }
