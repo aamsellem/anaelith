@@ -23,6 +23,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/duo_trace.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -481,6 +482,13 @@ public:
             dm.min_p = sampling_.min_p;
         }
         std::string err;
+        if (std::FILE* df = duo_trace_file()) {   // the block the drafter makes without the window before's rows
+            const int gap = feat_n_ > 0 ? (int) std::clamp<int64_t>(pos - feat_pos0_, 0, feat_n_) : 0;
+            DsparkDraft sd;
+            if (gap > 0 && drafter_->draft_begin(dwin_, anchor, pos, cap, err, nullptr, gap) && drafter_->draft_end(sd, err))
+                duo_block('S', sd, gap, df);
+            err.clear();
+        }
         if (!flush_features(pos, err) ||
             !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
             return {model::Status::Error, err};
@@ -567,6 +575,29 @@ public:
         return {};
     }
 
+    // (BASALT_DUO_TRACE) a block's record: its drafts, stated chances and each step's best logits
+    void duo_block(char tag, const DsparkDraft& d, int gap, std::FILE* df) {
+        DuoBlockRec br{};
+        br.pos = d.pos;
+        br.anchor = d.anchor;
+        br.n = d.n;
+        br.drawn = d.drawn ? 1 : 0;
+        br.gap = gap;
+        for (int i = 0; i < d.n && i < 8; ++i) {
+            br.token[i] = d.token[i];
+            br.conf[i] = d.conf[i];
+        }
+        std::fputc(tag, df);
+        std::fwrite(&br, sizeof br, 1, df);
+        const float* cols = drafter_->trace_cols();
+        for (int i = 0; i < d.n; ++i) {
+            DuoTop top{};
+            if (cols != nullptr) duo_top(cols + (size_t) i * (size_t) g_.n_vocab, g_.n_vocab, top);
+            std::fwrite(&top, sizeof top, 1, df);
+        }
+        std::fflush(df);
+    }
+
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
         std::string err;
@@ -578,6 +609,7 @@ public:
             return {model::Status::Error, err};
         }
         last_drawn_ = d;
+        if (std::FILE* df = duo_trace_file()) duo_block('D', d, 0, df);
         n = std::min(max_n, d.n);
         std::copy(d.token, d.token + n, ids);
         std::copy(d.conf, d.conf + n, conf);
@@ -2658,6 +2690,7 @@ public:
             for (int32_t t : node_tok_) std::fprintf(tf, " %d", (int) t);
             std::fputc('\n', tf);
         }
+        const DsparkDraft duo_drawn = last_drawn_;   // (BASALT_DUO_TRACE) the master's drawn drafts, before the draw takes them
         sp.drafts = nullptr;   // device rows of the master's: not carried
         sp.q_ids = nullptr;
         sp.q_p = nullptr;
@@ -2720,6 +2753,11 @@ public:
         }
         const auto wl1 = std::chrono::steady_clock::now();
         batch_take(v1, 0);
+        std::vector<float> duo_rows;   // (BASALT_DUO_TRACE) the head rows' logits, before the draw
+        if (duo_trace_file() != nullptr && head > 0) {
+            duo_rows.resize((size_t) head * (size_t) g_.n_vocab);
+            cudaMemcpyAsync(duo_rows.data(), logits_, duo_rows.size() * sizeof(float), cudaMemcpyDeviceToHost, st1);
+        }
         const int32_t* p = head > 0 ? batch_draw(v1, 0, err) : nullptr;
         if (node_n_taps_ > 0)   // the taps' rows, behind the window on its stream
             cudaMemcpyAsync(node_hfeat_, node_dfeat_, (size_t) node_n_taps_ * (size_t) node_tap_cap() * n * sizeof(float), cudaMemcpyDeviceToHost, st1);
@@ -2735,6 +2773,37 @@ public:
         node_prof_[1] = ms(wl0, wl1);
         node_prof_[2] = ms(wl1, std::chrono::steady_clock::now());
         picks.assign(p, p + head);
+        if (std::FILE* df = duo_trace_file(); df != nullptr && head > 0) {
+            DuoWinRec wr{};
+            wr.pos = h.pos;
+            wr.T = h.T;
+            wr.head = head;
+            wr.n_drawn = duo_drawn.drawn && h.n_drawn > 0 ? std::min(duo_drawn.n, kDsparkBlock) : 0;
+            wr.greedy = !h.has_sampling || sp.greedy ? 1 : 0;
+            wr.top_k = sp.top_k;
+            wr.chain = h.chain;
+            wr.temperature = sp.temperature;
+            wr.top_p = sp.top_p;
+            wr.min_p = sp.min_p;
+            wr.think_temperature = sp.think_temperature;
+            wr.seed = sp.seed;
+            wr.counter = sp.counter;
+            std::fputc('T', df);
+            std::fwrite(&wr, sizeof wr, 1, df);
+            std::fwrite(node_tok_.data(), sizeof(int32_t), (size_t) h.T, df);
+            std::fwrite(p, sizeof(int32_t), (size_t) head, df);
+            if (wr.n_drawn > 0) {
+                std::fwrite(duo_drawn.token, sizeof(int32_t), kDsparkBlock, df);
+                std::fwrite(duo_drawn.q_ids, sizeof(int32_t), (size_t) kDsparkBlock * kDsparkQMax, df);
+                std::fwrite(duo_drawn.q_p, sizeof(float), (size_t) kDsparkBlock * kDsparkQMax, df);
+            }
+            for (int i = 0; i < head; ++i) {
+                DuoTop top;
+                duo_top(duo_rows.data() + (size_t) i * (size_t) g_.n_vocab, g_.n_vocab, top);
+                std::fwrite(&top, sizeof top, 1, df);
+            }
+            std::fflush(df);
+        }
         if (head > 0) {
             node_last_pick_ = p[head - 1];
             node_last_end_ = h.pos + h.T;

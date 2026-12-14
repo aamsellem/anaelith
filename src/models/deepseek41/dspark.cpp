@@ -6,6 +6,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/duo_trace.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
@@ -148,6 +149,7 @@ struct DsparkDrafter::Impl {
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
+    float* h_trace_col = nullptr;   // (BASALT_DUO_TRACE) [kT][n_vocab]: each step's logits after the Markov bias
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
@@ -194,6 +196,7 @@ struct DsparkDrafter::Impl {
         if (h_meta) cudaFreeHost(h_meta);
         if (h_out) cudaFreeHost(h_out);
         if (h_conf) cudaFreeHost(h_conf);
+        if (h_trace_col) cudaFreeHost(h_trace_col);
         if (h_draw_meta) cudaFreeHost(h_draw_meta);
         if (h_q_ids) cudaFreeHost(h_q_ids);
         if (h_q_p) cudaFreeHost(h_q_p);
@@ -519,6 +522,11 @@ struct DsparkDrafter::Impl {
             err = "dspark: cannot allocate pinned staging";
             return false;
         }
+        if (duo_trace_file() != nullptr &&
+            cudaHostAlloc((void**) &h_trace_col, (size_t) kT * (size_t) main.geo().n_vocab * 4, cudaHostAllocPortable) != cudaSuccess) {
+            err = "dspark: cannot allocate the trace rows";
+            return false;
+        }
         if (batch_cap > 1) {
             if (cudaHostAlloc((void**) &h_emb_b, (size_t) batch_cap * kN * sizeof(float),
                               cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
@@ -702,6 +710,7 @@ struct DsparkDrafter::Impl {
             after(st, br_st, ev_br[0]);
             dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
             dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
+            if (h_trace_col) cudaMemcpyAsync(h_trace_col + (size_t) i * V, col, V * sizeof(float), cudaMemcpyDeviceToHost, st);
             if (draw_stochastic) {
                 dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
                                   d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
@@ -1078,8 +1087,10 @@ void DsparkDrafter::after_staging(void* stream) {
     if (p_->staging_used) cudaStreamWaitEvent((cudaStream_t) stream, p_->ev_staged, 0);
 }
 
+const float* DsparkDrafter::trace_cols() const { return p_->h_trace_col; }
+
 bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err,
-                                const DsparkDrawMeta* draw) {
+                                const DsparkDrawMeta* draw, int gap) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
     if (w < 0 || (size_t) w >= d.ring_pos.size()) {
@@ -1087,7 +1098,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         return false;
     }
     const std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
-    n_out = std::clamp(n_out, 1, kT);
+    n_out = d.h_trace_col ? kT : std::clamp(n_out, 1, kT);   // a traced block makes every draft
     // An abandoned block may still be reading the mapped host staging on d.st.
     if (d.block_live) {
         const cudaError_t se = cudaStreamSynchronize(d.st);
@@ -1102,13 +1113,14 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         // then the index arrays (the last block, which read them, has ended; an inject before this block may still run)
         if (!d.main.embedding_row(anchor, d.h_emb, err)) return false;
         // the window is the run of positions before `pos` the rings hold
-        int64_t start = pos;
-        while (start > 0 && pos - start < kDsparkWindow && ring_pos[(size_t) ((start - 1) % kWindowSlots)] == start - 1) --start;
+        const int64_t wend = std::max<int64_t>(pos - std::max(gap, 0), 0);   // (gap > 0: a block ahead of its window's last rows)
+        int64_t start = wend;
+        while (start > 0 && wend - start < kDsparkWindow && ring_pos[(size_t) ((start - 1) % kWindowSlots)] == start - 1) --start;
         int32_t* m = d.h_meta;
         for (int t = 0; t < kT; ++t) {
             m[t] = (int32_t) (pos + t);
             m[kT + t] = (int32_t) start;
-            m[2 * kT + t] = (int32_t) (pos - start);
+            m[2 * kT + t] = (int32_t) (wend - start);
             m[3 * kT + t] = kT;
             for (int j = 0; j < kT; ++j) m[4 * kT + t * kT + j] = j;
         }

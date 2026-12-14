@@ -102,8 +102,13 @@ public:
     void after_staging(void* stream);
     /// Starts the block over window `w` for the anchor token `anchor` at position `pos`; its first `n_out` rows become drafts.
     /// When `draw != nullptr && draw->temperature > 0.0f`, draws stochastically and exports proposal (q_ids, q_p).
+    /// `gap` (a trial, BASALT_DUO_TRACE): the block reads the window that ends `gap` positions before `pos`, as a block
+    /// drafted before the rows of the last `gap` positions exist.
     bool draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err,
-                     const DsparkDrawMeta* draw = nullptr);
+                     const DsparkDrawMeta* draw = nullptr, int gap = 0);
+    /// (BASALT_DUO_TRACE) the last block's logits after the Markov bias, a vocabulary row a step, on the host once
+    /// `draft_end` returned; null when the trace is off.
+    const float* trace_cols() const;
     /// Waits for the block.
     bool draft_end(DsparkDraft& out, std::string& err);
     /// Runs `count` blocks in batched GPU passes (chunked internally), producing outputs bitwise identical to calling
