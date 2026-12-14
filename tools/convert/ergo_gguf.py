@@ -131,7 +131,10 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     workers = max(1, a.workers)
     with tempfile.TemporaryDirectory(prefix="basalt_ergo_") as tmp:
         tmp_dir = pathlib.Path(tmp)
-        tok_files = export_tokenizer(paths[0], tmp_dir)
+        # The release's tokenizer is SentencePiece (tokenizer.ggml.model "llama": pieces and scores, no merges), which the
+        # BPE export does not take: its pieces, scores and types stay in the gguf section's metadata.
+        tok_files = (export_tokenizer(paths[0], tmp_dir)
+                     if src_kv.get("tokenizer.ggml.model") == "gpt2" and "tokenizer.ggml.merges" in src_kv else [])
         partial, mw = S.stage_pack(out)
         try:
             job = Job(mw)
