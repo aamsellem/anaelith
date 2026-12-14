@@ -6,8 +6,9 @@ size, so a base pack is built without the routed experts ever reaching the disk.
     python3 tools/convert/range_fetch.py basalt URL/PACK.basalt --sections 'dspark/*,vision/*,meta' --out DIR
     python3 tools/convert/range_fetch.py fill URL/MODEL-0000k-of-0000N.gguf --pack BASE.basalt [--section engram]
 
-  gguf     every shard's header and every tensor that is not a routed expert (model_sections.EXPERT_RE), each from its
-           offset up to the next tensor's (padding included), plus the first and last 64 MiB convert.py's source
+  gguf     every shard's header and every tensor that is not a routed expert (model_sections.EXPERT_RE; --experts
+           takes those too), each from its offset up to the next tensor's (padding included), plus the first and last
+           64 MiB convert.py's source
            fingerprint reads; the routed experts stay holes (they read as zeros). With `convert.py --no-experts` the
            pack built from these files is byte for byte the one the whole files give, minus `experts` / `experts.layout`.
   basalt   the 64 KiB header, the named sections (comma-separated fnmatch patterns; `meta` is always fetched) and the
@@ -164,7 +165,8 @@ def gguf_header(url: str, size: int) -> tuple[GGUFFile, bytes]:
         n *= 4
 
 
-def gguf_plan(g: GGUFFile, size: int, only: str | None = None, skip: str | None = None) -> tuple[list[tuple[int, int]], dict]:
+def gguf_plan(g: GGUFFile, size: int, only: str | None = None, skip: str | None = None,
+              experts: bool = False) -> tuple[list[tuple[int, int]], dict]:
     """The [a, b) ranges of one shard to fetch, and what they hold."""
     ts = sorted(g.tensors, key=lambda t: t.offset)
     starts = [g.data_start + t.offset for t in ts] + [size]
@@ -175,7 +177,7 @@ def gguf_plan(g: GGUFFile, size: int, only: str | None = None, skip: str | None 
         a, b = starts[i], starts[i + 1]
         if b > size:
             raise FetchError(f"tensor {t.name} starts past the end of the file")
-        if EXPERT_RE.match(t.name) or (only_re is not None and not only_re.search(t.name)) \
+        if (EXPERT_RE.match(t.name) and not experts) or (only_re is not None and not only_re.search(t.name)) \
                 or (skip_re is not None and skip_re.search(t.name)):
             skipped += 1
             skipped_bytes += b - a
@@ -363,6 +365,8 @@ def main(argv=None) -> int:
     ap.add_argument("--section", default="engram", help="fill: the section (default engram)")
     ap.add_argument("--tensor", default="per_layer_token_embd.weight", help="fill: the tensor it holds")
     ap.add_argument("--skip", help="gguf: also leave the non-expert tensors whose name matches this regex out")
+    ap.add_argument("--experts", action="store_true",
+                    help="gguf: fetch the routed experts too (a pack that keeps the GGUF's own experts)")
     ap.add_argument("--sections", default="", help="basalt: comma-separated section name patterns (meta is always fetched)")
     ap.add_argument("--only", help="gguf: fetch only the non-expert tensors whose name matches this regex (tests)")
     ap.add_argument("--workers", type=int, default=8)
@@ -390,7 +394,7 @@ def main(argv=None) -> int:
             size = remote_size(url)
             if a.kind == "gguf":
                 g, head = gguf_header(url, size)
-                plan, info = gguf_plan(g, size, a.only, a.skip)
+                plan, info = gguf_plan(g, size, a.only, a.skip, a.experts)
             else:
                 head = fetch_bytes(url, 0, min(size, HEADER_BYTES))
                 plan, info = basalt_plan(head, size, [p for p in a.sections.split(",") if p])
