@@ -267,7 +267,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (o.node_master()) split_at.assign(1, o.node_cut);
     }
     bool multi_gpu = (split_mode && !split_same) || o.node_master();
-    constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
+    constexpr int kPairMib0 = serve::kPipeReserveMib;
     {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
         // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
         const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
@@ -521,7 +521,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMib0 = &kPairMib0;
-    context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
     context.rope_cfg = &rope_cfg;
     context.err = &err;
