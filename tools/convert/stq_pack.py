@@ -340,6 +340,10 @@ def plan_pack(
         raise ValueError(f"--hybrid {hybrid} requires --stq-hi DIR")
 
     mf = ModelFile(str(base_path))
+    unfilled = [n for n, (_, _, d) in mf.sections.items() if d == b"\0" * 32]
+    if unfilled:
+        raise ValueError(f"{base_path}: section(s) {', '.join(unfilled)} still to fill (convert.py --hole; "
+                         "range_fetch.py fill writes them)")
     meta = json.loads(mf.read("meta"))
     if meta.get("arch") != "deepseek41":
         raise ValueError(f"{base_path}: expected arch 'deepseek41', got {meta.get('arch')!r}")

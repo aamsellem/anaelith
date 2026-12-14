@@ -4,6 +4,7 @@ size, so a base pack is built without the routed experts ever reaching the disk.
 
     python3 tools/convert/range_fetch.py gguf URL/MODEL-00001-of-0000N.gguf [URL/MODEL-0000k-of-0000N.gguf ...] --out DIR
     python3 tools/convert/range_fetch.py basalt URL/PACK.basalt --sections 'dspark/*,vision/*,meta' --out DIR
+    python3 tools/convert/range_fetch.py fill URL/MODEL-0000k-of-0000N.gguf --pack BASE.basalt [--section engram]
 
   gguf     every shard's header and every tensor that is not a routed expert (model_sections.EXPERT_RE), each from its
            offset up to the next tensor's (padding included), plus the first and last 64 MiB convert.py's source
@@ -12,11 +13,15 @@ size, so a base pack is built without the routed experts ever reaching the disk.
   basalt   the 64 KiB header, the named sections (comma-separated fnmatch patterns; `meta` is always fetched) and the
            fingerprint ranges, each fetched section checked against the SHA-256 the header records. Enough for
            `convert.py --sections-from` (it copies vision/*, dspark/* and mtp/* and reads meta).
+  fill     the tensor of a section `convert.py --hole SECTION` left empty (engram: per_layer_token_embd.weight), read
+           from the shard at URL straight into the pack's section, then hashed and its digest written into the pack's
+           header. With `gguf --skip` leaving that tensor out of the shard, the table reaches the disk once.
 
 URL is an https URL of the file (Hugging Face: https://huggingface.co/REPO/resolve/REVISION/PATH). The files land in
 --out under their own names, so a split's shards sit side by side as convert.py expects. A run that stops resumes: the
 pieces already written are kept in `NAME.fetch.json` next to the file, and `"complete": true` marks a finished file.
---only REGEX (gguf) limits the tensors to those it matches, for tests. Needs no numpy.
+--only REGEX (gguf) limits the tensors to those it matches, for tests; --skip REGEX leaves the matching tensors out too.
+Needs no numpy.
 """
 from __future__ import annotations
 
@@ -41,7 +46,7 @@ for _p in (str(HERE.parent), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 from gguf_reader import GGUFFile  # noqa: E402
-from model_file import ENTRY, HEADER, HEADER_BYTES, MAGIC  # noqa: E402
+from model_file import ENTRY, HEADER, HEADER_BYTES, MAGIC, UNFILLED, ModelFile, fill_digest  # noqa: E402
 
 # kept equal to model_sections.EXPERT_RE and convert_job.FINGERPRINT_BYTES (test_range_fetch.py checks both); copied so
 # this tool runs on a host without numpy
@@ -159,17 +164,19 @@ def gguf_header(url: str, size: int) -> tuple[GGUFFile, bytes]:
         n *= 4
 
 
-def gguf_plan(g: GGUFFile, size: int, only: str | None = None) -> tuple[list[tuple[int, int]], dict]:
+def gguf_plan(g: GGUFFile, size: int, only: str | None = None, skip: str | None = None) -> tuple[list[tuple[int, int]], dict]:
     """The [a, b) ranges of one shard to fetch, and what they hold."""
     ts = sorted(g.tensors, key=lambda t: t.offset)
     starts = [g.data_start + t.offset for t in ts] + [size]
     want, kept, skipped, kept_bytes, skipped_bytes = [(0, g.data_start)], 0, 0, 0, 0
     only_re = re.compile(only) if only else None
+    skip_re = re.compile(skip) if skip else None
     for i, t in enumerate(ts):
         a, b = starts[i], starts[i + 1]
         if b > size:
             raise FetchError(f"tensor {t.name} starts past the end of the file")
-        if EXPERT_RE.match(t.name) or (only_re is not None and not only_re.search(t.name)):
+        if EXPERT_RE.match(t.name) or (only_re is not None and not only_re.search(t.name)) \
+                or (skip_re is not None and skip_re.search(t.name)):
             skipped += 1
             skipped_bytes += b - a
             continue
@@ -206,10 +213,13 @@ def basalt_plan(head: bytes, size: int, patterns: list[str]) -> tuple[list[tuple
 class Target:
     """One sparse local file of the remote's size and the record of what is in it."""
 
-    def __init__(self, url: str, out_dir: pathlib.Path, size: int):
-        self.url, self.size = url, size
-        self.path = out_dir / pathlib.PurePosixPath(urllib.request.urlparse(url).path).name
-        self.state_path = self.path.with_name(self.path.name + ".fetch.json")
+    def __init__(self, url: str, out_dir: pathlib.Path, size: int, path: pathlib.Path | None = None,
+                 state: pathlib.Path | None = None, shift: int = 0):
+        """`path`/`state`: write into this existing file (fill) and keep the record there; remote byte x goes to
+        local offset x + shift."""
+        self.url, self.size, self.shift = url, size, shift
+        self.path = path or out_dir / pathlib.PurePosixPath(urllib.request.urlparse(url).path).name
+        self.state_path = state or self.path.with_name(self.path.name + ".fetch.json")
         self.lock = threading.Lock()
         self.state = {"url": url, "size": size, "done": [], "complete": False}
         if self.state_path.exists():
@@ -217,14 +227,15 @@ class Target:
             if old.get("url") != url or old.get("size") != size:
                 raise FetchError(f"{self.state_path}: a fetch of another file ({old.get('url')}, {old.get('size')} bytes)")
             self.state = old
-        elif self.path.exists():
+        elif self.path.exists() and path is None:
             raise FetchError(f"{self.path} exists without {self.state_path.name}: not touching it")
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
-        if os.fstat(self.fd).st_size != size:
+        self.fd = os.open(self.path, os.O_RDWR | (0 if path is not None else os.O_CREAT), 0o644)
+        if path is None and os.fstat(self.fd).st_size != size:
             os.ftruncate(self.fd, size)
 
     def write(self, off: int, data: bytes) -> None:
         mv, done = memoryview(data), 0
+        off += self.shift
         while done < len(data):
             done += os.pwrite(self.fd, mv[done:], off + done)
 
@@ -264,14 +275,16 @@ def allocated(path: pathlib.Path) -> int:
     return os.stat(path).st_blocks * 512
 
 
-def run_fetch(t: Target, plan, workers: int, min_free: int) -> None:
+def run_fetch(t: Target, plan, workers: int, min_free: int, keep_pct: float = 0.0) -> None:
+    """`min_free` bytes and `keep_pct` % of the filesystem stay free afterwards (kubelet evicts pods below 10 %)."""
     todo = pieces(t.todo(plan))
     need = sum(b - a for a, b in todo)
-    free = os.statvfs(t.path.parent)
-    free = free.f_bavail * free.f_frsize
-    if need + min_free > free:
+    st = os.statvfs(t.path.parent)
+    free = st.f_bavail * st.f_frsize
+    keep = max(min_free, int(st.f_blocks * st.f_frsize * keep_pct / 100))
+    if need + keep > free:
         raise FetchError(f"{t.path.name}: {need / 2**30:.2f} GiB still to fetch, {free / 2**30:.2f} GiB free "
-                         f"(keeping {min_free / 2**30:.0f} GiB)")
+                         f"(keeping {keep / 2**30:.1f} GiB)")
     print(f"{t.path.name}: {sum(b - a for a, b in plan) / 2**30:.3f} GiB wanted of {t.size / 2**30:.3f} GiB, "
           f"{need / 2**30:.3f} GiB to fetch in {len(todo)} pieces", flush=True)
     t0, got = time.time(), [0]
@@ -309,17 +322,67 @@ def verify_sections(t: Target, names) -> None:
             print(f"  {t.path.name}: section {n} ({size / 2**20:.1f} MiB) sha256 ok", flush=True)
 
 
+def fill(url: str, pack: pathlib.Path, section: str, tensor: str, workers: int, min_free: int = 0,
+         keep_pct: float = 0.0) -> None:
+    mf = ModelFile(str(pack))
+    if section not in mf.sections:
+        raise FetchError(f"{pack}: no section {section}")
+    off, size, digest = mf.sections[section]
+    meta = json.loads(mf.read("meta"))
+    want = meta.get("tensors", {}).get(tensor, {})
+    if want.get("section") != section or want.get("bytes") != size:
+        raise FetchError(f"{pack}: meta does not place {tensor} ({size} bytes) in section {section}")
+    rsize = remote_size(url)
+    g, _ = gguf_header(url, rsize)
+    t = next((x for x in g.tensors if x.name == tensor), None)
+    if t is None or (t.type_id, [int(d) for d in t.shape]) != (want["type_id"], want["shape"]):
+        raise FetchError(f"{url}: {tensor} missing or not the type and shape {pack.name} records")
+    a = g.data_start + t.offset
+    if a + size > rsize:
+        raise FetchError(f"{url}: {tensor} needs {size} bytes from {a}, the file has {rsize}")
+    state = pack.with_name(pack.name + f".fill-{section.replace('/', '_')}.json")
+    if digest != UNFILLED and not state.exists():
+        raise FetchError(f"{pack}: section {section} is not one convert.py --hole left to fill")
+    tg = Target(url, pack.parent, rsize, path=pack, state=state, shift=off - a)
+    if not tg.state.get("complete"):
+        run_fetch(tg, [(a, a + size)], workers, min_free, keep_pct)
+        os.fsync(tg.fd)
+        tg.state["complete"] = True
+        tg._save()
+    os.close(tg.fd)
+    print(f"{pack.name}: hashing section {section} ...", flush=True)
+    print(f"{pack.name}: section {section} sha256 {fill_digest(str(pack), section).hex()}", flush=True)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("kind", choices=("gguf", "basalt"))
+    ap.add_argument("kind", choices=("gguf", "basalt", "fill"))
     ap.add_argument("urls", nargs="+")
-    ap.add_argument("--out", required=True, type=pathlib.Path, help="a directory (created if missing)")
+    ap.add_argument("--out", type=pathlib.Path, help="gguf, basalt: a directory (created if missing)")
+    ap.add_argument("--pack", type=pathlib.Path, help="fill: the pack whose section to fill")
+    ap.add_argument("--section", default="engram", help="fill: the section (default engram)")
+    ap.add_argument("--tensor", default="per_layer_token_embd.weight", help="fill: the tensor it holds")
+    ap.add_argument("--skip", help="gguf: also leave the non-expert tensors whose name matches this regex out")
     ap.add_argument("--sections", default="", help="basalt: comma-separated section name patterns (meta is always fetched)")
     ap.add_argument("--only", help="gguf: fetch only the non-expert tensors whose name matches this regex (tests)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--min-free-gib", type=float, default=8.0, help="refuse to start when less would stay free")
+    ap.add_argument("--keep-free-pct", type=float, default=11.0,
+                    help="refuse to start when less than this share of the filesystem would stay free (kubelet's "
+                         "nodefs eviction line is 10 %%)")
     ap.add_argument("--plan", action="store_true", help="print what would be fetched (headers only) and stop")
     a = ap.parse_args(argv)
+    if a.kind == "fill":
+        if a.pack is None or len(a.urls) != 1:
+            ap.error("fill takes one URL and --pack")
+        try:
+            fill(a.urls[0], a.pack, a.section, a.tensor, a.workers, int(a.min_free_gib * 2**30), a.keep_free_pct)
+        except FetchError as e:
+            print(f"range_fetch: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if a.out is None:
+        ap.error("--out is required")
     a.out.mkdir(parents=True, exist_ok=True)
     total_want = total_size = 0
     try:
@@ -327,7 +390,7 @@ def main(argv=None) -> int:
             size = remote_size(url)
             if a.kind == "gguf":
                 g, head = gguf_header(url, size)
-                plan, info = gguf_plan(g, size, a.only)
+                plan, info = gguf_plan(g, size, a.only, a.skip)
             else:
                 head = fetch_bytes(url, 0, min(size, HEADER_BYTES))
                 plan, info = basalt_plan(head, size, [p for p in a.sections.split(",") if p])
@@ -345,7 +408,7 @@ def main(argv=None) -> int:
             hdr = head[:g.data_start] if a.kind == "gguf" else head    # the header bytes are already here
             t.write(0, hdr)
             t.mark(0, len(hdr))
-            run_fetch(t, plan, a.workers, int(a.min_free_gib * 2**30))
+            run_fetch(t, plan, a.workers, int(a.min_free_gib * 2**30), a.keep_free_pct)
             if a.kind == "basalt":
                 verify_sections(t, info["sections"])
             t.finish()

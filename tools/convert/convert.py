@@ -30,6 +30,9 @@ Inputs
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
                      tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
+  --hole SECTION     leave that section of its own (deepseek41: engram) as a hole whose header digest is all zeros, to
+                     fill in place from the source with `range_fetch.py fill` (which writes the digest): the table is
+                     then fetched once, into the pack, instead of into a shard and then copied
   --no-experts       a pack without the `experts` and `experts.layout` sections, every other section as the full build
                      writes it (meta says `experts_omitted`): the base tools/convert/stq_pack.py adds its experts to.
                      The routed experts' bytes are never read, so the shards may be the sparse files
@@ -305,6 +308,9 @@ def convert(a) -> None:
         die("--mtp-dense needs --mtp-source")
 
     no_experts = getattr(a, "no_experts", False)
+    holes = set(getattr(a, "hole", None) or ())
+    if holes - set(arch.own_sections.values()):
+        die(f"--hole takes a section of its own ({', '.join(sorted(arch.own_sections.values())) or 'none here'})")
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
@@ -407,7 +413,15 @@ def convert(a) -> None:
                         avail = Path(src).stat().st_size - off
                         if size > avail:
                             die(f"{name}: its shard holds {avail} bytes from its offset, the section needs {size}")
-                    job.file(section, src, off, size)
+                    if section in holes:
+                        # left to fill in place (range_fetch.py fill), so the table is never on the disk twice
+                        if dry:
+                            w.add_size(section, size)
+                        else:
+                            w.add_hole(section, size)
+                        job._report(f"{section} (hole, to fill)", size, 1.0)
+                    else:
+                        job.file(section, src, off, size)
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
             mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
@@ -576,6 +590,8 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+    ap.add_argument("--hole", action="append", metavar="SECTION",
+                    help="with --gguf: leave this section of its own (engram) empty, to fill with range_fetch.py fill")
     ap.add_argument("--no-experts", action="store_true",
                     help="with --gguf: leave out the routed experts (experts, experts.layout): a base for stq_pack.py")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
@@ -681,8 +697,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
-    if a.no_experts and (not a.gguf or a.checkpoint or a.exl3 or a.verify or a.into or a.splice or a.nvfp4 or a.mtp):
-        ap.error("--no-experts goes with a --gguf conversion")
+    if (a.no_experts or a.hole) and (not a.gguf or a.checkpoint or a.exl3 or a.verify or a.into or a.splice or a.nvfp4
+                                     or a.mtp):
+        ap.error("--no-experts and --hole go with a --gguf conversion")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k

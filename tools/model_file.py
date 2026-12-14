@@ -28,6 +28,7 @@ HEADER = struct.Struct("<8sIIQ40s")           # 64 bytes
 ENTRY = struct.Struct("<64sQQ32s16s")         # 128 bytes
 MAX_SECTIONS = (HEADER_BYTES - HEADER.size) // ENTRY.size
 COPY_CHUNK = 64 << 20
+UNFILLED = b"\0" * 32                         # the digest of a section ModelWriter.add_hole left to fill
 
 
 def _align(n: int) -> int:
@@ -141,13 +142,48 @@ class ModelWriter:
         self.entries.append((name, off, pos, h.digest()))
         return offsets
 
+    def add_hole(self, name: str, size: int) -> None:
+        """A section of `size` bytes left unwritten (a hole that reads as zeros) whose digest is all zeros, the mark
+        of a section still to fill: write its bytes in place later, then fill_digest()."""
+        off = self._start(name)
+        self.f.seek(off + size)
+        self.entries.append((name, off, size, UNFILLED))
+
     def close(self) -> None:
         end = self.f.tell()
+        if self.entries and self.entries[-1][3] == UNFILLED:
+            self.f.truncate(end)              # a hole at the end still counts in the file's size
         self.f.seek(0)
         self.f.write(HEADER.pack(MAGIC, VERSION, len(self.entries), end, b"\0" * 40))
         for name, off, n, digest in self.entries:
             self.f.write(ENTRY.pack(name.encode(), off, n, digest, b"\0" * 16))
         self.f.close()
+
+
+def fill_digest(path: str, name: str) -> bytes:
+    """Hash section `name` as it now is on disk and write that digest into its header entry (a section add_hole left
+    empty and that was filled in place). Returns the digest."""
+    mf = ModelFile(path)
+    off, size = mf.section(name)
+    h = hashlib.sha256()
+    with open(path, "r+b") as f:
+        f.seek(off)
+        left = size
+        while left:
+            b = f.read(min(COPY_CHUNK, left))
+            if not b:
+                raise IOError(f"{path}: section {name} short")
+            h.update(b)
+            left -= len(b)
+        index = list(mf.sections).index(name)
+        f.seek(HEADER.size + index * ENTRY.size)
+        raw_name, e_off, e_size, _, pad = ENTRY.unpack(f.read(ENTRY.size))
+        if raw_name.rstrip(b"\0").decode() != name or (e_off, e_size) != (off, size):
+            raise IOError(f"{path}: header entry {index} is not section {name}")
+        f.seek(HEADER.size + index * ENTRY.size)
+        f.write(ENTRY.pack(raw_name, e_off, e_size, h.digest(), pad))
+        _sync(f)
+    return h.digest()
 
 
 def _sync(f) -> None:

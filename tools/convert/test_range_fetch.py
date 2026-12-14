@@ -15,6 +15,7 @@ import convert  # noqa: E402
 import convert_job  # noqa: E402
 import model_sections as S  # noqa: E402
 import range_fetch as R  # noqa: E402
+import stq_pack  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 import test_convert_deepseek41 as T  # noqa: E402  (a module import: its TestCase is not collected here)
@@ -75,7 +76,7 @@ class RangeFetchTest(unittest.TestCase):
 
     def test_gguf_without_experts(self):
         out = self.t / "fetched"
-        self.assertEqual(R.main(["gguf", f"{self.url}/{self.gguf.name}", "--out", str(out), "--min-free-gib", "0"]), 0)
+        self.assertEqual(R.main(["gguf", f"{self.url}/{self.gguf.name}", "--out", str(out), "--min-free-gib", "0", "--keep-free-pct", "0"]), 0)
         got, want = (out / self.gguf.name).read_bytes(), self.gguf.read_bytes()
         g = GGUFFile(self.gguf)
         self.assertEqual(len(got), len(want))
@@ -95,7 +96,7 @@ class RangeFetchTest(unittest.TestCase):
                 self.assertEqual(a.sections[n][2], b.sections[n][2], n)
         # a second run has nothing left to fetch
         RangeHandler.requests = []
-        self.assertEqual(R.main(["gguf", f"{self.url}/{self.gguf.name}", "--out", str(out), "--min-free-gib", "0"]), 0)
+        self.assertEqual(R.main(["gguf", f"{self.url}/{self.gguf.name}", "--out", str(out), "--min-free-gib", "0", "--keep-free-pct", "0"]), 0)
         self.assertTrue(all(a == 0 and b <= 4 << 20 for _, a, b in RangeHandler.requests), RangeHandler.requests)
 
     def test_a_stopped_fetch_resumes(self):
@@ -112,11 +113,39 @@ class RangeFetchTest(unittest.TestCase):
             t.mark(a, b)
         os.close(t.fd)
         RangeHandler.requests = []
-        self.assertEqual(R.main(["gguf", t.url, "--out", str(out), "--min-free-gib", "0"]), 0)
+        self.assertEqual(R.main(["gguf", t.url, "--out", str(out), "--min-free-gib", "0", "--keep-free-pct", "0"]), 0)
         later = [(a, b + 1) for _, a, b in RangeHandler.requests if a != 0]     # not the size probe or the header
         self.assertTrue(later)
         self.assertFalse([r for r in later for f in first if r[0] < f[1] and f[0] < r[1]])
         self.assertEqual((out / self.gguf.name).read_bytes(), self.fetched_reference(g))
+
+    def test_engram_hole_filled_in_place(self):
+        """--hole engram, then fill: the pack the whole shard gives, the table fetched once, into the pack."""
+        out = self.t / "fetched"
+        self.assertEqual(R.main(["gguf", f"{self.url}/{self.gguf.name}", "--out", str(out), "--skip",
+                                 r"^per_layer_token_embd\.weight$", "--min-free-gib", "0", "--keep-free-pct", "0"]), 0)
+        g = GGUFFile(self.gguf)
+        t = next(x for x in g.tensors if x.name == "per_layer_token_embd.weight")
+        a = g.data_start + t.offset
+        self.assertEqual((out / self.gguf.name).read_bytes()[a + 64:a + 128], bytes(64))     # not fetched
+        whole, holed = self.t / "whole.basalt", self.t / "holed.basalt"
+        convert.convert(self.args(gguf=[str(self.gguf)], out=str(whole), no_experts=True))
+        convert.convert(self.args(gguf=[str(out / self.gguf.name)], out=str(holed), no_experts=True, hole=["engram"]))
+        h = ModelFile(str(holed))
+        self.assertEqual(h.sections["engram"][2], bytes(32))
+        self.assertFalse(h.verify("engram"))
+        with self.assertRaises(ValueError):
+            stq_pack.plan_pack(holed, self.t, None, "none")
+        args = ["fill", f"{self.url}/{self.gguf.name}", "--pack", str(holed), "--min-free-gib", "0", "--keep-free-pct", "0"]
+        self.assertEqual(R.main(args), 0)
+        w, h = ModelFile(str(whole)), ModelFile(str(holed))
+        for n in w.names():
+            if n != "meta":
+                self.assertEqual(h.sections[n], w.sections[n], n)
+        self.assertTrue(h.verify("engram"))
+        self.assertEqual(R.main(args), 0)                        # done already: only hashed again
+        self.assertEqual(R.main(["fill", f"{self.url}/{self.gguf.name}", "--pack", str(whole), "--min-free-gib", "0",
+                                 "--keep-free-pct", "0"]), 1)    # not a hole
 
     def fetched_reference(self, g):
         """The source with every routed expert zeroed, except where the fingerprint's first and last bytes lie."""
@@ -135,13 +164,13 @@ class RangeFetchTest(unittest.TestCase):
         convert.convert(self.args(gguf=[str(self.gguf)], out=str(pack)))
         out = self.t / "fetched"
         self.assertEqual(R.main(["basalt", f"{self.url}/full.basalt", "--sections", "dense*,engram", "--out", str(out),
-                                 "--min-free-gib", "0"]), 0)
+                                 "--min-free-gib", "0", "--keep-free-pct", "0"]), 0)
         m, src = ModelFile(str(out / "full.basalt")), ModelFile(str(pack))
         for n in ("dense", "dense.index", "engram", "meta"):
             self.assertTrue(m.verify(n), n)
         self.assertNotEqual(m.read("experts"), src.read("experts"))    # left as a hole
         self.assertEqual(R.main(["basalt", f"{self.url}/full.basalt", "--sections", "nothing*", "--out",
-                                 str(self.t / "x"), "--min-free-gib", "0"]), 1)
+                                 str(self.t / "x"), "--min-free-gib", "0", "--keep-free-pct", "0"]), 1)
 
 
 if __name__ == "__main__":
