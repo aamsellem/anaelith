@@ -262,10 +262,12 @@ int Runtime::init_protocol() {
 
     text_tokenizer_note = "this pack has no tokenizer tables this engine can read";
     {
-        std::vector<uint8_t> vj, mj, tj, cj;
+        std::vector<uint8_t> vj, mj, tj, cj, sj;
         std::string terr;
         if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, terr) &&
-            basalt::core::read_range(model_file.range("tokenizer/merges.txt"), mj, terr) &&
+            // a SentencePiece vocabulary by scores has no merges: its merges.txt section is empty, which reads as absent
+            (basalt::core::read_range(model_file.range("tokenizer/merges.txt"), mj, terr) ||
+             model_file.find("tokenizer/merges.txt") != nullptr) &&
             basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr) &&
             [&] {   // the pre-tokenizer the pack's tokenizer.json names (the adapter's first one when it lists none)
@@ -280,9 +282,13 @@ int Runtime::init_protocol() {
             text_tokenizer.set_pretokenize(pre_.split);
             text_tokenizer.set_ignore_merges(pre_.ignore_merges);
             text_tokenizer.set_sentencepiece(pre_.sentencepiece);
-            if (text_tokenizer.load(std::string_view((const char*) vj.data(), vj.size()),
-                                    std::string_view((const char*) mj.data(), mj.size()),
-                                    std::string_view((const char*) tj.data(), tj.size()), terr))
+            text_tokenizer.set_scored(pre_.scored);
+            if (pre_.scored && !basalt::core::read_range(model_file.range("tokenizer/scores.json"), sj, terr))
+                text_tokenizer_note = "a SentencePiece vocabulary by scores without tokenizer/scores.json: " + terr;
+            else if (text_tokenizer.load(std::string_view((const char*) vj.data(), vj.size()),
+                                         std::string_view((const char*) mj.data(), mj.size()),
+                                         std::string_view((const char*) tj.data(), tj.size()), terr,
+                                         std::string_view((const char*) sj.data(), sj.size())))
                 text_tokenizer_note.clear();
             else
                 text_tokenizer_note = terr;

@@ -15,6 +15,7 @@ using program::ModelShape;
 // registry:begin
 // One entry per supported model: the shape is the release's, as its adapter and loader check it. GLM-5.3-Flash's block count
 // includes its next-n drafter, and a pack converted from the release's GGUF keeps that file's architecture name (glm5-next).
+// Ergo's layers were pruned to different expert counts (an array): its expert count is not part of its shape.
 const ModelShape kShapes[] = {
     {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, "", nullptr},
     {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, "", nullptr},
@@ -28,6 +29,7 @@ const ModelShape kShapes[] = {
     {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, "", nullptr},
     {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8", nullptr},
     {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, "", "glm5-next"},
+    {"Ergo-1.0", "ergo", "ergo", 64, 8192, program::kAnyShape, "", nullptr},
 };
 // registry:end
 

@@ -311,6 +311,21 @@ if(NOT _iq_python STREQUAL "")
   set_tests_properties(iq_parity_fixtures PROPERTIES FIXTURES_SETUP iq_fixture_data SKIP_RETURN_CODE 3)
   basalt_gpu_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
   set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
+  if(BASALT_MODEL_ERGO)
+    # the tiny Ergo model, as a GGUF and as its pack, for the forward pass's parity on the card
+    basalt_cpu_test(NAME ergo_tiny_gguf COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/ergo_tiny_gguf.py
+             ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.gguf)
+    basalt_cpu_test(NAME ergo_tiny_pack COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/convert.py
+             --gguf ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.gguf --out ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.basalt --force)
+    set_tests_properties(ergo_tiny_gguf PROPERTIES FIXTURES_SETUP ergo_tiny_gguf_file)
+    set_tests_properties(ergo_tiny_pack PROPERTIES FIXTURES_REQUIRED ergo_tiny_gguf_file FIXTURES_SETUP ergo_tiny_files)
+    basalt_gpu_test(NAME ergo_forward_parity COMMAND ergo_forward_parity ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.gguf
+             ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.basalt)
+    set_tests_properties(ergo_forward_parity PROPERTIES FIXTURES_REQUIRED ergo_tiny_files)
+    basalt_gpu_test(NAME ergo_node_loopback COMMAND ergo_node --loopback ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.gguf
+             ${CMAKE_CURRENT_BINARY_DIR}/ergo_tiny.basalt)
+    set_tests_properties(ergo_node_loopback PROPERTIES FIXTURES_REQUIRED ergo_tiny_files)
+  endif()
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

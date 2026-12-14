@@ -1,6 +1,7 @@
 // include/basalt/program/tokenizer.hpp - the byte-level BPE tokenizer the engine runs on request text.
 //
-// Tables load from the pack's tokenizer files (vocab.json, merges.txt, token_type.json). encode() splits the text at
+// Tables load from the pack's tokenizer files (vocab.json, merges.txt, token_type.json, and scores.json for a
+// SentencePiece vocabulary by scores). encode() splits the text at
 // special-token literals, pre-tokenizes the plain spans with the qwen35 rules, and merges each piece by lowest rank
 // first. The ids equal tools/tokenizer.py's. Nothing here knows a GPU or an OS. One thread encodes at a time.
 #pragma once
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::program {
@@ -38,8 +40,16 @@ public:
     /// characters, a character that is no vocabulary entry as its bytes' byte-fallback tokens (type 6), and U+2581 in the
     /// text is a space. The tables then spell the space mark as a space. Set before load().
     void set_sentencepiece(bool on) { spm_ = on; }
+    /// SentencePiece by scores (llama.cpp's llm_tokenizer_spm, a GGUF tokenizer.ggml.model "llama"): no merges, a score a
+    /// token (`scores_json`, given to load()). A piece is written with U+2581 for its spaces and starts as its
+    /// characters; the adjacent pair that spells the highest-scored entry merges first (the leftmost on a tie); a final
+    /// symbol that is no entry becomes its bytes' fallback tokens (type 6, <0xNN>). The tables spell an ordinary entry's
+    /// U+2581 as a space in the byte alphabet; a special keeps its text, which is also what it decodes to with U+2581 a
+    /// space. An unknown token (type 2) is a literal only with parse_special, as a control one. Set before load().
+    void set_scored(bool on) { scored_ = on; }
 
-    bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
+    bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err,
+              std::string_view scores_json = {});
     bool loaded() const { return !raw_.empty(); }
     size_t vocab_size() const { return raw_.size(); }
 
@@ -109,6 +119,7 @@ private:
     int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
     void merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const;
     bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
+    void spm_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out);
     bool encode_plain(std::string_view text, std::vector<int32_t>& out, std::string& err);
     void memo_grow();
     static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
@@ -130,6 +141,23 @@ private:
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;
     bool spm_ = false;
+    bool scored_ = false;
+    // scored SentencePiece: an entry's text as the model writes it (U+2581 for a space, in spm_arena_) -> id, its score
+    std::string spm_arena_;
+    std::unordered_map<std::string_view, int32_t> spm_ids_;
+    std::vector<float> scores_;
+    struct SpmSymbol {
+        uint32_t start = 0, n = 0;
+        int32_t prev = -1, next = -1;
+    };
+    struct SpmBigram {
+        float score = 0;
+        int32_t left = 0, right = 0;
+        uint32_t size = 0;
+    };
+    std::string spm_text_;
+    std::vector<SpmSymbol> spm_sym_;
+    std::vector<SpmBigram> spm_heap_;
     StringIdMap chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
     StringIdMap whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
     // scratch for the pre-tokenizer and the merger, kept between calls

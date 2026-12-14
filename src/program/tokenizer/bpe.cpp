@@ -266,8 +266,11 @@ void Tokenizer::StringIdMap::erase_slot(size_t s, const std::vector<std::string>
 }
 
 bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json,
-                     std::string& err) {
+                     std::string& err, std::string_view scores_json) {
     raw_.clear();
+    spm_ids_.clear();
+    spm_arena_.clear();
+    scores_.clear();
     special_.clear();
     whole_.clear();
     chars_.clear();
@@ -305,6 +308,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     }
     std::vector<Literal> literals_all;
     size_t have_count = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> spm_at;   // scored: each entry's text in spm_arena_ (start, bytes)
     int64_t max_id = -1;
     {
         json::Scan sc{vocab_json};
@@ -336,13 +340,29 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                 }
                 const int ty = uid < types.size() ? types[uid] : -1;
                 bool pure = false;
-                if (ty == 3 || ty == 4) {
+                const bool literal = ty == 3 || ty == 4 || (scored_ && ty == 2);
+                if (literal) {
                     pure = is_pure_byte_alphabet(key_sv, alpha);
                     raw_[uid].assign(key_sv.data(), key_sv.size());   // an added token keeps its literal text
-                    literals_all.push_back({raw_[uid], (int32_t) id, ty == 3});
+                    literals_all.push_back({raw_[uid], (int32_t) id, ty != 4});
                     special_[uid] = 1;
+                    if (scored_)   // and decodes with U+2581 a space
+                        for (size_t at; (at = raw_[uid].find("\xE2\x96\x81")) != std::string::npos;) raw_[uid].replace(at, 3, " ");
                 } else {
                     pure = unspell(key_sv, raw_[uid], alpha);
+                }
+                if (scored_) {   // the entry as the model writes it, for spm_ids_ (below)
+                    if (spm_at.size() < raw_.size()) spm_at.resize(raw_.size(), {0, 0});
+                    const size_t start = spm_arena_.size();
+                    if (literal || ty == 6) {
+                        spm_arena_.append(key_sv.data(), key_sv.size());
+                    } else {
+                        for (char c : raw_[uid]) {
+                            if (c == ' ') spm_arena_ += "\xE2\x96\x81";
+                            else spm_arena_ += c;
+                        }
+                    }
+                    spm_at[uid] = {(uint32_t) start, (uint32_t) (spm_arena_.size() - start)};
                 }
                 if (!have[uid]) ++have_count;
                 have[uid] = pure ? 2 : 1;
@@ -368,7 +388,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     auto type_of = [&](size_t id) { return id < types.size() ? (int) types[id] : -1; };
     for (size_t id = 0; id < raw_.size(); ++id) {
         if (!have[id]) continue;
-        if (spm_ && type_of(id) == 6) {   // <0xNN>: that byte
+        if ((spm_ || scored_) && type_of(id) == 6) {   // <0xNN>: that byte
             const std::string& t = raw_[id];
             const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
             if (t.size() != 6 || t.compare(0, 3, "<0x") != 0 || t[5] != '>' || hex(t[3]) < 0 || hex(t[4]) < 0) {
@@ -383,9 +403,29 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         int32_t* slot_id = by_bytes.try_emplace((int32_t) id, raw_, fresh);
         if (!fresh && have[id] == 2 && have[(size_t) *slot_id] != 2) *slot_id = (int32_t) id;
     }
-    if (spm_) {
+    if (spm_ || scored_)
         for (int b = 0; b < 256; ++b)
             if (byte_id_[b] < 0) { err = "sentencepiece vocabulary without a byte-fallback token for every byte"; return false; }
+    if (scored_) {
+        // the entries as the model writes them (a byte-fallback or special entry's text, an ordinary one's bytes with
+        // U+2581 for a space) were written to the arena as vocab.json was read: their views go into spm_ids_ now that
+        // it stopped growing
+        spm_at.resize(raw_.size(), {0, 0});
+        spm_ids_.reserve(have_count * 2);
+        for (size_t id = 0; id < raw_.size(); ++id)
+            if (have[id]) spm_ids_.emplace(std::string_view(spm_arena_).substr(spm_at[id].first, spm_at[id].second), (int32_t) id);
+        json::Scan sc{scores_json};
+        if (!sc.eat('[')) { err = "scores.json: not an array"; return false; }
+        if (!sc.eat(']')) {
+            do {
+                double v = 0;
+                if (!sc.number(v)) { err = "scores.json: bad entry"; return false; }
+                scores_.push_back((float) v);
+            } while (sc.eat(','));
+        }
+        if (scores_.size() != raw_.size()) { err = "scores.json: not one score a token"; return false; }
+    }
+    if (spm_) {
         std::vector<int32_t> char_ids;
         for (const StringIdMap::Slot& slot : by_bytes.slots) {   // the one-character entries a piece starts from
             if (slot.id < 0) continue;
@@ -405,7 +445,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         spm_space_id_ = spm_ascii_[' '];
         for (int b = 0; b < 128; ++b)
             if (spm_ascii_[b] < 0) spm_ascii_[b] = byte_id_[b];
-    } else {
+    } else if (!scored_) {
         for (int b = 0; b < 256; ++b) {
             const char c = (char) b;
             const int32_t id = by_bytes.find(std::string_view(&c, 1), raw_);
@@ -567,7 +607,73 @@ void Tokenizer::merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out
     out.insert(out.end(), sym, sym + count);
 }
 
+// llama.cpp's llm_tokenizer_spm_session::tokenize over one piece
+void Tokenizer::spm_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out) {
+    spm_text_.clear();
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] == ' ') spm_text_ += "\xE2\x96\x81";
+        else spm_text_ += (char) p[i];
+    }
+    const std::string_view text(spm_text_);
+    spm_sym_.clear();
+    for (size_t offs = 0; offs < text.size();) {   // the characters (llama.cpp's unicode_len_utf8)
+        static constexpr uint8_t kLen[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4};
+        SpmSymbol sym;
+        const int32_t index = (int32_t) spm_sym_.size();
+        sym.start = (uint32_t) offs;
+        sym.n = (uint32_t) std::min<size_t>(kLen[(uint8_t) text[offs] >> 4], text.size() - offs);
+        offs += sym.n;
+        sym.prev = index - 1;
+        sym.next = offs == text.size() ? -1 : index + 1;
+        spm_sym_.push_back(sym);
+    }
+    if (spm_sym_.empty()) return;
+    // the highest score first, the leftmost on a tie (llm_bigram_spm::comparator)
+    const auto lower = [](const SpmBigram& l, const SpmBigram& r) {
+        return l.score < r.score || (l.score == r.score && l.left > r.left);
+    };
+    spm_heap_.clear();
+    const auto add = [&](int32_t left, int32_t right) {
+        if (left < 0 || right < 0) return;
+        const uint32_t size = spm_sym_[(size_t) left].n + spm_sym_[(size_t) right].n;
+        const auto it = spm_ids_.find(text.substr(spm_sym_[(size_t) left].start, size));
+        if (it == spm_ids_.end()) return;
+        spm_heap_.push_back({scores_[(size_t) it->second], left, right, size});
+        std::push_heap(spm_heap_.begin(), spm_heap_.end(), lower);
+    };
+    for (int32_t i = 1; i < (int32_t) spm_sym_.size(); ++i) add(i - 1, i);
+    while (!spm_heap_.empty()) {
+        std::pop_heap(spm_heap_.begin(), spm_heap_.end(), lower);
+        const SpmBigram b = spm_heap_.back();
+        spm_heap_.pop_back();
+        SpmSymbol& l = spm_sym_[(size_t) b.left];
+        SpmSymbol& r = spm_sym_[(size_t) b.right];
+        if (l.n == 0 || r.n == 0 || l.n + r.n != b.size) continue;   // a symbol merged since
+        l.n += r.n;
+        r.n = 0;
+        l.next = r.next;
+        if (r.next >= 0) spm_sym_[(size_t) r.next].prev = b.left;
+        const int32_t prev = l.prev, next = l.next;
+        add(prev, b.left);
+        add(b.left, next);
+    }
+    // a symbol that is an entry is its token (each merge made one), else its bytes' fallback tokens
+    for (int32_t i = 0; i != -1; i = spm_sym_[(size_t) i].next) {
+        const SpmSymbol& sym = spm_sym_[(size_t) i];
+        const auto it = spm_ids_.find(text.substr(sym.start, sym.n));
+        if (it != spm_ids_.end()) {
+            out.push_back(it->second);
+            continue;
+        }
+        for (uint32_t j = 0; j < sym.n; ++j) out.push_back(byte_id_[(uint8_t) text[sym.start + j]]);
+    }
+}
+
 bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err) {
+    if (scored_) {
+        spm_piece(p, n, out);
+        return true;
+    }
     if (!whole_.empty()) {   // ignore_merges: a piece that is an entry is that token
         const int32_t id = whole_.find(std::string_view((const char*) p, n), raw_);
         if (id >= 0) { out.push_back(id); return true; }
@@ -724,7 +830,7 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
         const size_t n = end - begin;
         begin = end;
         if (n == 0) continue;
-        if (n == 1) {
+        if (n == 1 && !scored_) {   // (scored: a one-byte piece may be an entry of its own, spm_piece looks it up)
             if (!spm_) {
                 const int32_t id = byte_id_[(uint8_t) p[0]];
                 if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }

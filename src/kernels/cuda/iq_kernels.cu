@@ -309,6 +309,15 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     return L;
 }
 
+NativeExpertLayout native_expert_layout_relu2(int up_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    NativeExpertLayout L = native_expert_layout(up_type, d_type, n_embd, n_ff);
+    L.relu2 = true;
+    L.up_off = 0;
+    L.down_off = (size_t) n_ff * L.up_row;
+    L.bytes = L.down_off + (size_t) n_embd * L.d_row;
+    return L;
+}
+
 uint64_t native_expert_stride(int type, uint64_t blob) {
     const uint64_t block = type == 8 ? 34 : type == 40 ? 36 : type == 46 ? 132 : 1;   // Q8_0, NVFP4, MXFP8
     uint64_t a = block, b = 16;
@@ -416,7 +425,57 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
     }
 }
 
-enum class Act { Plain, Clamp, Softcap, Gelu };
+// Gate-less ReLU^2 experts: h = relu(u)^2 can pass the fp16 range of a q8_1 block's scale and sum, so each entry's row
+// is scaled by a power of two first (relu2_scale_kernel: the least 2^-k with 32 max h <= 2^15) and its down output by
+// the inverse after (relu2_unscale_kernel). A power of two moves no mantissa bit of h or of the output.
+__global__ void __launch_bounds__(256) relu2_scale_kernel(const float* __restrict__ up, const int32_t* __restrict__ grp_start,
+                                                          const int32_t* __restrict__ n_groups, int n_ff,
+                                                          float* __restrict__ scale) {
+    const int e = grp_start[0] + (int) blockIdx.x;
+    if (e >= grp_start[*n_groups]) return;
+    float m = 0.0f;
+    for (int i = threadIdx.x; i < n_ff; i += blockDim.x) {
+        const float u = fmaxf(up[(long long) e * n_ff + i], 0.0f);
+        m = fmaxf(m, u * u);
+    }
+    __shared__ float red[8];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w) m = fmaxf(m, red[w]);
+        int k = 0;
+        while (k < 126 && ldexpf(m, -k) * 32.0f > 32768.0f) ++k;
+        scale[e] = ldexpf(1.0f, -k);
+    }
+}
+
+__global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ up,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups, int n_ff,
+                                                                 const float* __restrict__ scale,
+                                                                 block_q8_1* __restrict__ hq) {
+    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
+    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+         i += (long long) gridDim.x * blockDim.x) {
+        const float u = fmaxf(up[i], 0.0f);
+        q8_1_store(__fmul_rn(__fmul_rn(u, u), scale[i / n_ff]), hq, i);
+    }
+}
+
+__global__ void __launch_bounds__(256) relu2_unscale_kernel(float* __restrict__ out, const int32_t* __restrict__ ent_dst,
+                                                            const int32_t* __restrict__ grp_start,
+                                                            const int32_t* __restrict__ n_groups, int n_embd,
+                                                            const float* __restrict__ scale) {
+    const int e = grp_start[0] + (int) blockIdx.x;
+    if (e >= grp_start[*n_groups]) return;
+    const float inv = 1.0f / scale[e];
+    float* row = out + (long long) ent_dst[e] * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) row[i] *= inv;
+}
+
+enum class Act { Plain, Clamp, Softcap, Gelu, Relu2 };
 
 // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
 // launch sequence.
@@ -440,7 +499,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
-    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels;   // SwiGLU and down as dependents
+    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels && ACT != Act::Relu2;   // SwiGLU and down as dependents
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
@@ -479,7 +538,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
-    if constexpr (ACT == Act::Gelu) {
+    if constexpr (ACT == Act::Relu2) {
+        relu2_scale_kernel<<<(unsigned) cap_entries, 256, 0, s>>>(up, grp_start, n_groups, (int) L.n_ff, h);
+        relu2_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(up, grp_start, n_groups, (int) L.n_ff, h, hq);
+    } else if constexpr (ACT == Act::Gelu) {
         if (chain)
             launch_dependent(gelu_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                              (const float*) up, grp_start, n_groups, (int) L.n_ff, (int) n_ffk, hq);
@@ -527,6 +589,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+    if constexpr (ACT == Act::Relu2) {   // h holds each entry's scale (the gate/up phase ran in this call: g_exp_phase 0)
+        relu2_unscale_kernel<<<(unsigned) cap_entries, 256, 0, s>>>(out, ent_dst, grp_start, n_groups, (int) L.n_embd, h);
+        check("native_expert_grouped/relu2");
+    }
 }
 
 }  // namespace
@@ -544,7 +610,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                             (const float*) x_q8_1, scratch, out, stream, grid_groups, L.swiglu_limit);
         return;
     }
-    if (L.gelu)
+    if (L.relu2)
+        grouped_impl<Act::Relu2>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
+                                 scratch, out, stream, grid_groups, 0.0f);
+    else if (L.gelu)
         grouped_impl<Act::Gelu>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
                                 scratch, out, stream, grid_groups, 0.0f);
     else if (L.gate_softcap > 0.0f || L.up_softcap > 0.0f)

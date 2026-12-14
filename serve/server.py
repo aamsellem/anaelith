@@ -323,7 +323,8 @@ def tokenizer_of(files: dict):
     merges = merge_lines(files["merges.txt"])
     types = json.loads(files["token_type.json"])
     pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
-    return ST.Tokenizer(tokens, merges, types, pre=pre)
+    scores = json.loads(files["scores.json"]) if "scores.json" in files else None   # SentencePiece by scores
+    return ST.Tokenizer(tokens, merges, types, pre=pre, scores=scores)
 
 
 def drop_sidecar_vision(cfg: dict) -> None:

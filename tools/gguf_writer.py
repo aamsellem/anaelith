@@ -20,7 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 
 # writable ggml_type ids, matching GGML_TYPES in gguf_reader.py
-TYPE_IDS = {"F32": 0, "F16": 1, "Q2_K": 10, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
+TYPE_IDS = {"F32": 0, "F16": 1, "Q2_K": 10, "Q3_K": 11, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
             "MXFP4": 39, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43, "MXFP8": 46,
             "IQ2_XS": 17, "IQ3_XXS": 18, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29}
 DEFAULT_ALIGNMENT = 32
@@ -67,14 +67,25 @@ def dequantize_q2_0(raw: bytes) -> np.ndarray:
 
 # ------------------------------------------------------------------ writer
 @dataclasses.dataclass
+class FileSlice:
+    """Tensor bytes left in a file until they are written: `nbytes` at `offset` of `path`."""
+    path: str
+    offset: int
+    nbytes: int
+
+    def __len__(self) -> int:
+        return self.nbytes
+
+
+@dataclasses.dataclass
 class _Tensor:
     name: str
     shape: list[int]          # GGUF order: dim 0 varies fastest
     type_name: str
-    data: bytes | pathlib.Path    # the stored blocks, or a file holding them (read when the GGUF is written)
+    data: bytes | pathlib.Path | FileSlice   # the stored blocks, a file holding them or a slice of one (read when the GGUF is written)
 
     def nbytes(self) -> int:
-        return len(self.data) if isinstance(self.data, (bytes, bytearray)) else self.data.stat().st_size
+        return self.data.stat().st_size if isinstance(self.data, pathlib.Path) else len(self.data)
 
 
 class GGUFWriter:
@@ -109,6 +120,10 @@ class GGUFWriter:
     def add_file(self, name: str, shape: list[int], type_name: str, path) -> None:
         """A tensor whose stored blocks are the file at `path`, streamed into the GGUF when it is written."""
         self.tensors.append(_Tensor(name, list(shape), type_name, pathlib.Path(path)))
+
+    def add_slice(self, name: str, shape: list[int], type_name: str, path, offset: int, nbytes: int) -> None:
+        """A tensor stored as it is in another file, copied while the GGUF is written (never held in memory whole)."""
+        self.tensors.append(_Tensor(name, list(shape), type_name, FileSlice(str(path), offset, nbytes)))
 
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major; `shape` is the full GGUF shape, passed explicitly because a
@@ -175,6 +190,16 @@ class GGUFWriter:
         for t in self.tensors:
             if isinstance(t.data, (bytes, bytearray)):
                 yield bytes(t.data)
+            elif isinstance(t.data, FileSlice):   # a tensor left in another file: copied in pieces, never held whole
+                with open(t.data.path, "rb") as src:
+                    src.seek(t.data.offset)
+                    left = t.data.nbytes
+                    while left:
+                        b = src.read(min(left, 64 << 20))
+                        if not b:
+                            raise OSError(f"{t.data.path}: short read for {t.name}")
+                        yield b
+                        left -= len(b)
             else:
                 with t.data.open("rb") as f:
                     while b := f.read(block):

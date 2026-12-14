@@ -648,6 +648,8 @@ public:
         bool ignore_merges = false;
         /// SentencePiece's BPE with byte fallback (program::Tokenizer::set_sentencepiece).
         bool sentencepiece = false;
+        /// SentencePiece by scores, from the pack's tokenizer/scores.json (program::Tokenizer::set_scored).
+        bool scored = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
     /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.

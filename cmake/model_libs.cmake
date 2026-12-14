@@ -16,7 +16,8 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model PUBLIC artifact warnings)
+# start.cpp places a start through core::Loader: a build of one model that links nothing else of core still links it
+target_link_libraries(model PUBLIC artifact warnings core)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -606,6 +607,41 @@ if(BASALT_MODEL_QWEN35MOE)
 # qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
 add_library(model_qwen35moe INTERFACE)
 target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
+endif()
+
+if(BASALT_MODEL_ERGO)
+# Ergo (ergo): the adapter validates and describes the file and gives the server its chat forms; the pack reader is
+# shared with the tests. ErgoModel serves it on one card or over two nodes (src/models/ergo/model.hpp).
+add_library(ergo_kernels STATIC src/models/ergo/kernels/glue.cu)
+target_include_directories(ergo_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ergo_kernels PUBLIC ${_gpu_runtime_target})
+add_library(model_ergo STATIC src/models/ergo/adapter.cpp src/models/ergo/pack.cpp src/models/ergo/forward.cpp src/models/ergo/forward_prefill.cpp
+  src/models/ergo/host_experts.cpp src/models/ergo/node.cpp src/models/ergo/model.cpp)
+target_include_directories(model_ergo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_ergo PUBLIC model core ergo_kernels kernels kernels_cpu platform ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(ergo_pack_test tests/models/ergo/ergo_pack_test.cpp)
+  target_link_libraries(ergo_pack_test PRIVATE model_ergo)
+  basalt_cpu_test(NAME ergo_pack_test COMMAND ergo_pack_test)
+  # the CPU reference forward pass, the parity anchor (a GGUF in, each position's logits out)
+  add_executable(ergo_reference tests/models/ergo/ergo_reference.cpp tests/models/ergo/ergo_reference_main.cpp)
+  target_link_libraries(ergo_reference PRIVATE model_ergo kernels_cpu artifact)
+  # the card's forward pass on a real pack's first blocks against the reference (run by hand: it needs the pack)
+  add_executable(ergo_pack_check tests/models/ergo/ergo_pack_check.cpp tests/models/ergo/ergo_reference.cpp)
+  target_include_directories(ergo_pack_check PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ergo_pack_check PRIVATE model_ergo kernels_cpu artifact ${_gpu_runtime_target})
+  # the CPU's routed experts under a decode token's load, on a pack's real blobs (run by hand)
+  add_executable(ergo_cpu_bench tests/models/ergo/ergo_cpu_bench.cpp)
+  target_link_libraries(ergo_cpu_bench PRIVATE model_ergo)
+  # two nodes: the loopback check (a ctest, below) and the two machines' runs by hand
+  add_executable(ergo_node tests/models/ergo/ergo_node.cpp tests/models/ergo/ergo_reference.cpp)
+  target_include_directories(ergo_node PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ergo_node PRIVATE model_ergo kernels_cpu artifact ${_gpu_runtime_target})
+  # the card's forward pass against the reference on the tiny model (tests_runs_kernels.cmake makes its files)
+  add_executable(ergo_forward_parity tests/models/ergo/ergo_forward_parity.cpp tests/models/ergo/ergo_reference.cpp)
+  target_include_directories(ergo_forward_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ergo_forward_parity PRIVATE model_ergo kernels_cpu artifact ${_gpu_runtime_target})
+endif()
 endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.

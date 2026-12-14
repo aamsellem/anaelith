@@ -15,11 +15,11 @@
 
 namespace basalt::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (5120 values as Q8_K: 20 x 292).  An EXL3 layer's
+/// Bytes of the largest quantized activation any native layer uses (8192 values as Q8_K: 32 x 292).  An EXL3 layer's
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
-inline constexpr size_t kNativeActBytes = 6144;
+inline constexpr size_t kNativeActBytes = 9344;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
-inline constexpr int kNativeMaxFF = 2304;
+inline constexpr int kNativeMaxFF = 4096;
 /// Bytes of the largest down activation (2304 values as float for STQ/EXL3, or Q8_K / Q8_0).
 inline constexpr size_t kNativeHBytes = 9216;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
@@ -45,12 +45,17 @@ struct NativeFmt {
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
+    /// Gate-less experts: the blob is [up rows | down rows] (up_off 0, gu_row the up row) and h = relu(up . x)^2.
+    bool relu2 = false;
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
 /// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit = 0.f, int up_type = -1);
+
+/// native_fmt for a gate-less ReLU^2 layer: `up_type` up rows, then `d_type` down rows (no scale tail, no EXL3).
+bool native_fmt_relu2(int up_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// The bytes between two tokens' activations where the loaded expert layout (expert_layout.hpp) decides them: kNativeActBytes,
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.
@@ -65,7 +70,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 inline constexpr size_t kNvfp4Tail = 16;
 
 /// ff[t][r] = swiglu(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens, the layer's SwiGLU (swiglu.hpp;
-/// NVFP4: gate and up times s_gate and s_up first).  EXL3: the 128-row blocks that start in [r0, r1), here and in
+/// NVFP4: gate and up times s_gate and s_up first); a ReLU^2 layer's relu(up_r . a[t])^2.  EXL3: the 128-row blocks that start in [r0, r1), here and in
 /// native_down_rows.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
