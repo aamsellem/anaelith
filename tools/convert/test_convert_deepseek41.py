@@ -113,6 +113,36 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(e["ple.layer_multipliers"], [7, 11])
         self.assertEqual(e["ple.head_vocab_sizes"], [2, 3])
 
+    def test_no_experts_is_the_full_pack_minus_the_experts(self):
+        """--no-experts: every other section byte for byte as the full build writes it, and the experts never read."""
+        convert.convert(self.args())
+        full = ModelFile(str(self.t / "out.basalt"))
+        # the same shard with every routed expert's bytes zeroed: what a sparse range_fetch.py file holds
+        from gguf_reader import GGUFFile
+        g = GGUFFile(self.gguf)
+        holes = bytearray(self.gguf.read_bytes())
+        for t in g.tensors:
+            if t.name.endswith("_exps.weight"):
+                a = g.data_start + t.offset
+                holes[a:a + t.expected_bytes()] = bytes(t.expected_bytes())
+        sparse = self.t / "holes-00001-of-00001.gguf"
+        sparse.write_bytes(bytes(holes))
+        for src in (self.gguf, sparse):
+            with self.subTest(source=src.name):
+                out = self.t / f"base-{src.stem}.basalt"
+                convert.convert(self.args(gguf=[str(src)], out=str(out), no_experts=True))
+                base = ModelFile(str(out))
+                self.assertEqual(set(base.names()), set(full.names()) - {"experts", "experts.layout"})
+                for n in base.names():
+                    self.assertTrue(base.verify(n), n)
+                    if n != "meta":
+                        self.assertEqual(base.sections[n][2], full.sections[n][2], n)
+                bm, fm = json.loads(base.read("meta")), json.loads(full.read("meta"))
+                self.assertIn("stq_pack", bm.pop("experts_omitted"))
+                for m in (bm, fm):
+                    m.pop("sources")
+                self.assertEqual(bm, fm)
+
     def test_engram_section_is_the_table(self):
         convert.convert(self.args())
         m = ModelFile(str(self.t / "out.basalt"))

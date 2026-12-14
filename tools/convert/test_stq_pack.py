@@ -57,6 +57,7 @@ def _make_synthetic_pack_inputs(
     include_engram: bool = True,
     engram_bytes: bytes = b"\xab" * 512,
     seed: int = 123,
+    include_experts: bool = True,
 ) -> dict:
     rng = np.random.default_rng(seed)
     n_layers, n_expert, n_embd, n_ff = 2, 4, 256, 256
@@ -104,14 +105,17 @@ def _make_synthetic_pack_inputs(
     }
     if include_engram:
         meta["engram"] = {"section": "engram", "bytes": len(engram_bytes)}
+    if not include_experts:
+        meta["experts_omitted"] = "convert.py --no-experts: a base for tools/convert/stq_pack.py"
 
     w = ModelWriter(str(base_path))
     w.add_bytes("tokenizer/vocab.json", b'{"a":0}')
     if include_engram:
         w.add_bytes("engram", engram_bytes)
     w.add_bytes("gguf", bytes(gguf_buf))
-    w.add_bytes("experts.layout", b"# experts v5\n")
-    w.add_bytes("experts", b"\x00" * 64)
+    if include_experts:
+        w.add_bytes("experts.layout", b"# experts v5\n")
+        w.add_bytes("experts", b"\x00" * 64)
     w.add_bytes("meta", json.dumps(meta).encode("utf-8"))
     w.close()
 
@@ -247,6 +251,20 @@ class TestStqPack(unittest.TestCase):
                 any(ln.startswith("e 1 ") and "196 193 196" in ln for ln in lay),
                 "mixed n32/d26 expert line missing",
             )
+
+    def test_base_without_experts_gives_the_same_pack(self) -> None:
+        """A `convert.py --no-experts` base: the pack is the one a base with experts gives, meta included."""
+        with tempfile.TemporaryDirectory() as td:
+            outs = []
+            for with_experts in (True, False):
+                root = Path(td) / str(with_experts)
+                root.mkdir()
+                fx = _make_synthetic_pack_inputs(root, include_experts=with_experts)
+                out = root / "out.basalt"
+                sp.build_pack(fx["base_path"], fx["stq_lo"], out, hybrid="none", verify=True)
+                outs.append(ModelFile(str(out)))
+            self.assertEqual(outs[0].sections, outs[1].sections)
+            self.assertNotIn("experts_omitted", json.loads(outs[1].read("meta")))
 
     def test_engram_from_added_when_base_has_no_engram(self) -> None:
         with tempfile.TemporaryDirectory() as td:

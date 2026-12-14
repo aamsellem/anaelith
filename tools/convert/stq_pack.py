@@ -3,7 +3,8 @@
 
 Copies all non-expert sections (tokenizer/*, dense, dense.index, vision/mmproj, dspark/gguf,
 engram, gguf) 1:1 bit-identically from `--base`, replaces `experts`, `experts.layout` (v8),
-and updates `meta` provenance.
+and updates `meta` provenance. `--base` may be a pack built without routed experts
+(`convert.py --no-experts`), which needs no room for the GGUF's own experts.
 
 Every layer's STQ experts are reordered into `--base`'s canonical BF16 router order (e = 0..N-1)
 via an asserted cosine-1.0 bijection on `ffn_gate_inp.weight` plus bit-exact bias verification on
@@ -521,6 +522,7 @@ def build_pack(
     n_ff = int(geo["expert_feed_forward_length"])
 
     new_meta = dict(base_meta)
+    new_meta.pop("experts_omitted", None)   # a `convert.py --no-experts` base: the experts are added here
     if name:
         new_meta["name"] = name
     new_meta["stq"] = {
