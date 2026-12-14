@@ -29,6 +29,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <stdexcept>
 
 namespace basalt::models::deepseek41 {
@@ -150,6 +156,33 @@ struct DsparkDrafter::Impl {
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
     float* h_trace_col = nullptr;   // (BASALT_DUO_TRACE) [kT][n_vocab]: each step's logits after the Markov bias
+    // Experts that follow the text (a drafter that keeps fewer than all of them): every expert's router row stays on the card
+    // and routes each block a second time over all of them; what that asks for and the card does not hold takes the place
+    // of the kept expert asked for least, read from the pack between two blocks. A stage's slot r then holds expert
+    // slot_expert[r]: its three matrices, its router row and its bias.
+    bool adapt = false;
+    float *router_full[kStages] = {}, *router_bias_full[kStages] = {};
+    float *rlogits_f = nullptr, *rw_f = nullptr;
+    int32_t *ids_f = nullptr, *h_want = nullptr;        // the full router's picks: device scratch, host [kStages][want_stride]
+    int want_stride = 0;                                  // a stage's ints in h_want: the largest batch's rows x kUsed
+    std::vector<int> slot_expert[kStages], expert_slot[kStages];
+    std::vector<float> want[kStages];                     // per expert: its picks, older blocks fading
+    std::vector<uint64_t> picked[kStages];                // per expert: its picks in all (BASALT_DSPARK_PROF)
+    uint64_t exp_off[kStages][3] = {};                    // file offsets of a stage's gate, up and down expert tensors
+    size_t exp_one = 0;                                   // bytes of one expert's matrix
+    int pack_fd = -1;
+    // An expert on its way in: a thread reads its three matrices from the pack into one of two page-locked buffers (the
+    // other may still be the source of the copies of the move before), and the next block's end queues the copies.
+    uint8_t* move_buf[2] = {};
+    std::thread mover;
+    std::mutex move_mu;
+    std::condition_variable move_cv;
+    bool move_quit = false;
+    int read_l = -1, read_e = -1, read_b = 0;     // asked of the thread (read_l < 0: none)
+    int ready_l = -1, ready_e = -1, ready_b = 0;  // read, waiting for a block's end (ready_l < 0: none)
+    int copying_b = -1;                           // the buffer the queued copies read
+    uint64_t swaps = 0, want_total = 0, want_held = 0;
+    std::string prof_path;
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
@@ -197,6 +230,18 @@ struct DsparkDrafter::Impl {
         if (h_out) cudaFreeHost(h_out);
         if (h_conf) cudaFreeHost(h_conf);
         if (h_trace_col) cudaFreeHost(h_trace_col);
+        if (mover.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(move_mu);
+                move_quit = true;
+            }
+            move_cv.notify_all();
+            mover.join();
+        }
+        if (h_want) cudaFreeHost(h_want);
+        for (uint8_t* b : move_buf)
+            if (b) cudaFreeHost(b);
+        if (pack_fd >= 0) platform::close_fd(pack_fd);
         if (h_draw_meta) cudaFreeHost(h_draw_meta);
         if (h_q_ids) cudaFreeHost(h_q_ids);
         if (h_q_p) cudaFreeHost(h_q_p);
@@ -335,6 +380,7 @@ struct DsparkDrafter::Impl {
         };
         // a stage's kept experts, and their router rows and biases, in ascending order
         const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+        uint64_t last_exp_off = 0;
         auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
             const TensorInfo* t = find(n);
             if (!t) return false;
@@ -342,8 +388,14 @@ struct DsparkDrafter::Impl {
             const size_t one = bytes_of(*t) / kExperts;
             if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
             for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
+            exp_one = one;
+            last_exp_off = section.offset + g->data_start() + t->offset;
             return true;
         };
+        std::vector<int> every((size_t) kExperts);
+        for (int e = 0; e < kExperts; ++e) every[(size_t) e] = e;
+        const char* adapt_env = std::getenv("BASALT_DSPARK_ADAPT");
+        const bool adapt_asked = adapt_env == nullptr || std::atoi(adapt_env) != 0;
         auto rows_of = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>& k) {
             const TensorInfo* t = find(n);
             if (!t) return false;
@@ -365,8 +417,14 @@ struct DsparkDrafter::Impl {
                       wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
                       wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
                       wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                      experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                      experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                      experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && (exp_off[l][0] = last_exp_off, true) &&
+                      experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) && (exp_off[l][1] = last_exp_off, true) &&
+                      experts_of(b + "ffn_down_exps.weight", s.down_exps, kp) && (exp_off[l][2] = last_exp_off, true);
+            slot_expert[l] = kp;
+            expert_slot[l].assign((size_t) kExperts, -1);
+            for (size_t i = 0; i < kp.size(); ++i) expert_slot[l][(size_t) kp[i]] = (int) i;
+            want[l].assign((size_t) kExperts, 0.0f);
+            picked[l].assign((size_t) kExperts, 0);
             ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
                  ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
                  ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
@@ -374,6 +432,9 @@ struct DsparkDrafter::Impl {
                  ft(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 20480 * 24) && ft(b + "hc_ffn_scale.weight", s.hc_ffn_scale, 3) &&
                  ft(b + "hc_ffn_base.weight", s.hc_ffn_base, 24) && rows_of(b + "ffn_gate_inp.weight", s.router, (size_t) kN, kp) &&
                  rows_of(b + "exp_probs_b.bias", s.router_bias, 1, kp);
+            if (ok && adapt_asked && s.n_exp < kExperts)
+                ok = rows_of(b + "ffn_gate_inp.weight", router_full[l], (size_t) kN, every) &&
+                     rows_of(b + "exp_probs_b.bias", router_bias_full[l], 1, every);
             if (!ok) {
                 if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
                 return false;
@@ -527,6 +588,21 @@ struct DsparkDrafter::Impl {
             err = "dspark: cannot allocate the trace rows";
             return false;
         }
+        if (router_full[0] != nullptr) {
+            if (!buf(rlogits_f, (size_t) cap_rows * kExperts) || !buf(rw_f, (size_t) cap_rows * kUsed) || !buf(ids_f, (size_t) cap_rows * kUsed) ||
+                cudaHostAlloc((void**) &h_want, (size_t) kStages * cap_rows * kUsed * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+                err = "dspark: cannot allocate the full routers' scratch";
+                return false;
+            }
+            want_stride = cap_rows * kUsed;
+            std::fill(h_want, h_want + (size_t) kStages * want_stride, -1);
+            pack_fd = platform::open_fd_utf8(section.path);
+            adapt = pack_fd >= 0 && exp_one > 0 &&
+                    cudaHostAlloc((void**) &move_buf[0], 3 * exp_one, cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostAlloc((void**) &move_buf[1], 3 * exp_one, cudaHostAllocPortable) == cudaSuccess;
+            if (adapt) mover = std::thread([this] { move_reads(); });
+            if (const char* pp = std::getenv("BASALT_DSPARK_PROF"); pp != nullptr && *pp) prof_path = pp;
+        }
         if (batch_cap > 1) {
             if (cudaHostAlloc((void**) &h_emb_b, (size_t) batch_cap * kN * sizeof(float),
                               cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
@@ -666,6 +742,11 @@ struct DsparkDrafter::Impl {
             after(st, br_st, ev_br[0]);
             hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
             hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, cur, normed, st);
+            if (adapt) {   // what every expert's router asks for, for the host to follow
+                ra.n_expert = kExperts;
+                router(normed, router_full[l], router_bias_full[l], kT, ra, rlogits_f, ids_f, rw_f, st);
+                cudaMemcpyAsync(h_want + (size_t) l * want_stride, ids_f, (size_t) kT * kUsed * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            }
             ra.n_expert = s.n_exp;
             router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
             kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
@@ -686,6 +767,122 @@ struct DsparkDrafter::Impl {
         // collapse with the last FFN's pre-mix (no head mix), norm
         hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, kT, kN, hcout, st);
         rms_norm_rows(hcout, out_norm, kT, kN, kEps, normed, st);
+    }
+
+    // After a block (its stream idle): counts what the full routers asked for, queues the copies of an expert the thread
+    // has read, and asks the thread for the expert most asked for that the card does not hold. One expert a block at most.
+    void follow(int rows) {
+        constexpr float kFade = 0.97f, kOver = 2.0f, kFloor = 3.0f;
+        for (int l = 0; l < kStages; ++l) {
+            std::vector<float>& w = want[l];
+            for (float& v : w) v *= kFade;
+            const int32_t* ask = h_want + (size_t) l * want_stride;
+            for (int i = 0; i < rows * kUsed; ++i) {
+                const int e = ask[i];
+                if (e < 0 || e >= kExperts) continue;
+                w[(size_t) e] += 1.0f;
+                ++picked[l][(size_t) e];
+                ++want_total;
+                if (expert_slot[l][(size_t) e] >= 0) ++want_held;
+            }
+        }
+        const auto least_kept = [&](int l) {
+            int r = 0;
+            for (size_t i = 1; i < slot_expert[l].size(); ++i)
+                if (want[l][(size_t) slot_expert[l][i]] < want[l][(size_t) slot_expert[l][(size_t) r]]) r = (int) i;
+            return r;
+        };
+        copying_b = -1;   // the stream is idle: the copies queued at the last block's end are done
+        int rl = -1, re = -1, rb = 0;
+        bool reading = false;
+        {
+            std::lock_guard<std::mutex> lk(move_mu);
+            rl = ready_l;
+            re = ready_e;
+            rb = ready_b;
+            ready_l = -1;
+            reading = read_l >= 0;
+        }
+        if (rl >= 0 && expert_slot[rl][(size_t) re] < 0) {
+            const int r = least_kept(rl);
+            if (want[rl][(size_t) re] > want[rl][(size_t) slot_expert[rl][(size_t) r]]) {
+                Stage& sg = stage[rl];
+                void* dst[3] = {sg.gate_exps.p, sg.up_exps.p, sg.down_exps.p};
+                for (int k = 0; k < 3; ++k)
+                    cudaMemcpyAsync((uint8_t*) dst[k] + (size_t) r * exp_one, move_buf[rb] + (size_t) k * exp_one, exp_one, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(sg.router + (size_t) r * kN, router_full[rl] + (size_t) re * kN, (size_t) kN * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                cudaMemcpyAsync(sg.router_bias + r, router_bias_full[rl] + re, sizeof(float), cudaMemcpyDeviceToDevice, st);
+                expert_slot[rl][(size_t) slot_expert[rl][(size_t) r]] = -1;
+                slot_expert[rl][(size_t) r] = re;
+                expert_slot[rl][(size_t) re] = r;
+                copying_b = rb;
+                ++swaps;
+            }
+        }
+        if (!reading) {
+            int best_l = -1, best_e = -1;
+            float best_gain = 0.0f;
+            for (int l = 0; l < kStages; ++l) {
+                int out_e = -1;
+                for (int e = 0; e < kExperts; ++e)
+                    if (expert_slot[l][(size_t) e] < 0 && (out_e < 0 || want[l][(size_t) e] > want[l][(size_t) out_e])) out_e = e;
+                if (out_e < 0) continue;
+                const float asked = want[l][(size_t) out_e], held = want[l][(size_t) slot_expert[l][(size_t) least_kept(l)]];
+                if (asked > kOver * held + kFloor && asked - held > best_gain) {
+                    best_gain = asked - held;
+                    best_l = l;
+                    best_e = out_e;
+                }
+            }
+            if (best_l >= 0) {
+                {
+                    std::lock_guard<std::mutex> lk(move_mu);
+                    read_l = best_l;
+                    read_e = best_e;
+                    read_b = copying_b == 0 ? 1 : 0;
+                }
+                move_cv.notify_one();
+            }
+        }
+        if (!prof_path.empty() && blocks % 200 == 0) write_prof();
+    }
+    // The thread: an asked expert's gate, up and down matrices from the pack into the asked buffer.
+    void move_reads() {
+        for (;;) {
+            int l, e, b;
+            {
+                std::unique_lock<std::mutex> lk(move_mu);
+                move_cv.wait(lk, [&] { return move_quit || (read_l >= 0 && ready_l < 0); });
+                if (move_quit) return;
+                l = read_l;
+                e = read_e;
+                b = read_b;
+            }
+            bool ok = true;
+            for (int k = 0; k < 3 && ok; ++k)
+                ok = platform::pread_all(pack_fd, move_buf[b] + (size_t) k * exp_one, exp_one, exp_off[l][k] + (uint64_t) e * exp_one);
+            std::lock_guard<std::mutex> lk(move_mu);
+            if (ok) {
+                ready_l = l;
+                ready_e = e;
+                ready_b = b;
+            }
+            read_l = -1;
+        }
+    }
+    void write_prof() const {
+        std::FILE* f = std::fopen(prof_path.c_str(), "w");
+        if (f == nullptr) return;
+        std::fprintf(f, "blocks %lld swaps %llu held %.4f\n", (long long) blocks, (unsigned long long) swaps,
+                     want_total ? (double) want_held / (double) want_total : 0.0);
+        for (int l = 0; l < kStages; ++l) {
+            std::fprintf(f, "stage %d kept", l);
+            for (int e : slot_expert[l]) std::fprintf(f, " %d", e);
+            std::fprintf(f, "\nstage %d picks", l);
+            for (uint64_t c : picked[l]) std::fprintf(f, " %llu", (unsigned long long) c);
+            std::fputc('\n', f);
+        }
+        std::fclose(f);
     }
 
     // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
@@ -773,6 +970,12 @@ struct DsparkDrafter::Impl {
         after(st, br_st, ev_br[0]);
         hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
         hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, cur, normed, st);
+        if (adapt) {   // what every expert's router asks for, as a single block's
+            ra.n_expert = kExperts;
+            router(normed, router_full[l], router_bias_full[l], rows, ra, rlogits_f, ids_f, rw_f, st);
+            cudaMemcpyAsync(h_want + (size_t) l * want_stride, ids_f, (size_t) rows * kUsed * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            ra.n_expert = s.n_exp;
+        }
         router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
         kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
         after(st, br_st, ev_br[0]);
@@ -910,6 +1113,9 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.adapt)
+        basalt::log::info("basalt deepseek41", "drafter experts: %.1f %% of what the full routers asked for was on the card, %llu moved in",
+                          d.want_total ? 100.0 * (double) d.want_held / (double) d.want_total : 0.0, (unsigned long long) d.swaps);
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
@@ -1177,6 +1383,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     ++d.blocks;
     d.ms_body += body;
     d.ms_head += all - body;
+    if (d.adapt) d.follow(kT);
     out.n = d.n_out;
     out.drawn = d.block_drawn;
     out.pos = d.block_pos;
@@ -1288,6 +1495,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             d.blocks += S;
             d.ms_body += body;
             d.ms_head += all - body;
+            if (d.adapt) d.follow(S * kT);
             for (int s = 0; s < S; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 DsparkDraft& o = out[base + s];
