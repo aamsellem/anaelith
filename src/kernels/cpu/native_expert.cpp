@@ -191,6 +191,52 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
     }
 }
 
+// One matrix's rows of a tail-free GGUF type: out[t][r] = w_r . a[t], rows [r0, r1), every token the bits of ggml's
+// single-token dot whatever nt is (the down rows' kernels, and a gate-less layer's up rows).
+void plain_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* a, int nt, float* const* out,
+                int r0, int r1) {
+    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx2 = cpu_avx2_ok();
+    static const bool avxvnni = cpu_avxvnni_ok();
+    // IQ4_NL: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token
+    if (avx2 && type == 20 && iq4nl256_fits(n)) {
+        iq4nl256_down_rows(w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
+    if (kq256_use_type(type, nt, avx2, avx512, avxvnni)) {
+        kq256_rows(type, w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    if (!avx512 && avx2 && (nt >= 2 || avxvnni) && iq1_256_supported(type) && iq1_256_fits(n)) {
+        iq1_256_rows(type, w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    if (avx512 && type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
+        iq1s_512_rows(w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
+    // once weight decode is amortized across two or more tokens.
+    if (avx512 && iq_exact_512_supported(type) && (type == GGML_TYPE_IQ1_M || nt >= 2) && iq1s_512_fits(n)) {
+        iq_exact_512_rows(type, w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    if (!avx512 && avx2 && nt >= 2 && iq256_supported(type) && n > 0 && n % 256 == 0) {
+        iq_exact_256_rows(type, w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    const ggml_vec_dot_t dot = traits(type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* wr = w + (size_t) r * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            float s = 0.f;
+            dot(n, &s, 0, wr, 0, a[t], 0, 1);
+            out[t][r] = s;
+        }
+    }
+}
+
 }  // namespace
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
@@ -321,6 +367,21 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
+bool native_fmt_relu2(int up_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    if (up_type == GGML_TYPE_NVFP4 || d_type == GGML_TYPE_NVFP4 || up_type == GGML_TYPE_MXFP4 ||
+        d_type == GGML_TYPE_MXFP4 || up_type == GGML_TYPE_MXFP8 || d_type == GGML_TYPE_MXFP8 ||
+        exl3_supported(up_type) || exl3_supported(d_type) || stq_pair_supported(up_type) || stq_pair_supported(d_type)) {
+        err = "native experts: a gate-less ReLU^2 layer takes GGUF block types without scale tails";
+        return false;
+    }
+    if (!native_fmt(up_type, d_type, n_embd, n_ff, f, err)) return false;
+    f.relu2 = true;
+    f.up_off = 0;
+    f.down_off = f.up_row * (size_t) n_ff;
+    f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+    return true;
+}
+
 size_t native_act_stride() {
     size_t n = kNativeActBytes;
     for (const NativeFmt& f : expert_layout().fmt) n = std::max(n, f.act_bytes);
@@ -373,6 +434,15 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.relu2) {
+        plain_rows(f.up_type, blob, f.up_row, (int) f.n_embd, act, nt, ff, r0, r1);
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r) {
+                const float u = ff[t][r] > 0.f ? ff[t][r] : 0.f;
+                ff[t][r] = u * u;
+            }
+        return;
+    }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
         if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
@@ -489,30 +559,18 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx2 = cpu_avx2_ok();
-    static const bool avxvnni = cpu_avxvnni_ok();
-    // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
-    // the ggml dot is single-token.
-    if (avx2 && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
-        iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
     if (f.d_type == GGML_TYPE_MXFP8) {
         mx8_down_rows(f, blob, hq, nt, out, r0, r1);
         return;
     }
     const int n = (int) f.n_ff;
-    // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
-        kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+    if (f.tail == 0 && f.d_type != GGML_TYPE_NVFP4 && f.d_type != GGML_TYPE_MXFP4) {
+        plain_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
-    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
-        iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
     if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
@@ -527,21 +585,6 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
-    if (avx512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
-        iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
-    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
-    // once weight decode is amortized across two or more tokens.
-    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
-        iq1s_512_fits(n)) {
-        iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
-    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
-        iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     for (int r = r0; r < r1; ++r) {

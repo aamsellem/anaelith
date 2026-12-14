@@ -158,6 +158,11 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME iq1s_parity COMMAND iq1s_parity)
   set_tests_properties(iq1s_parity PROPERTIES TIMEOUT 300)
   basalt_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity --cpu)
+  # gate-less ReLU^2 experts (Ergo) on the CPU tier: bitwise ggml's dot at every token count, a double reference
+  add_executable(relu2_expert_parity tests/kernels/relu2_expert_parity.cpp)
+  target_link_libraries(relu2_expert_parity PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME relu2_expert_parity COMMAND relu2_expert_parity)
+  set_tests_properties(relu2_expert_parity PROPERTIES TIMEOUT 300)
   # the EXL3 experts' CPU rows (scalar, AVX2) against the format's decoder in double
   add_executable(exl3_cpu_parity tests/kernels/exl3_cpu_parity.cpp)
   target_link_libraries(exl3_cpu_parity PRIVATE kernels_cpu)
