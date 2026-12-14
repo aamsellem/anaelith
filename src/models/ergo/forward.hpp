@@ -27,6 +27,7 @@ struct Placement {
     int64_t card_bytes = -1;
     std::vector<std::vector<int>> order;
     int threads = 0;
+    int spin_us = 1000;   ///< how long the CPU's workers wait for the next block's phase before they sleep
     /// Bytes of the CPU's experts to lock in RAM, the most used first (each block its share of the span's CPU
     /// experts' bytes): they are then never read from the disk again. 0: none, every CPU expert stays pageable.
     int64_t lock_bytes = 0;
@@ -50,6 +51,8 @@ public:
     /// Per routed block of the span, its experts most chosen first, from every step so far (spans with experts off the
     /// card count them): the order a later load's Placement takes.
     std::vector<std::vector<int>> hot_order() const;
+    /// The chosen experts the CPU computed, summed over every step so far (those of blocks with experts off the card).
+    int64_t cpu_picks() const;
     /// Block l's chosen experts at the last step (in slot order), when the span has experts off the card.
     const std::vector<int32_t>& picks(int l) const { return picks_[(size_t) (l - span_.first)]; }
     /// Bytes the span placed on the card.

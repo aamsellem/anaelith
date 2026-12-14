@@ -40,12 +40,13 @@ public:
     bool open(const Pack& p, int cut, int64_t context, const Placement& place, std::string& err);
     /// Waits for a master on `listener` and runs its steps until it hangs up (true) or a step fails (false).
     bool serve(platform::NodeListener& listener, std::string& err);
+    int steps() const { return steps_; }   ///< steps served
     Forward& forward() { return fwd_; }
 
 private:
     Forward fwd_;
     Geometry g_;
-    int cut_ = 0;
+    int cut_ = 0, steps_ = 0;
 };
 
 }  // namespace basalt::models::ergo

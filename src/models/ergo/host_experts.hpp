@@ -23,8 +23,9 @@ namespace basalt::models::ergo {
 class HostExperts {
 public:
     ~HostExperts();
-    /// Maps the experts of blocks [first, end) and starts `threads` workers (0: the machine's cores less two).
-    bool open(const Pack& p, int first, int end, int threads, std::string& err);
+    /// Maps the experts of blocks [first, end) and starts `threads` workers (0: the machine's cores less two), which
+    /// spin up to `spin_us` microseconds for the next phase before they sleep.
+    bool open(const Pack& p, int first, int end, int threads, std::string& err, int spin_us = 1000);
     /// Block l's experts ids[j] for the slots where `host[j]`, on the input row `a` (n_embd floats): row j of `y`
     /// ([k][n_embd]) for each such slot.
     void run(int l, const int32_t* ids, const bool* host, int k, const float* a, float* y);
@@ -53,7 +54,7 @@ private:
     std::vector<uint8_t> act_;
     std::vector<std::vector<float>> ff_;
     std::vector<std::vector<uint8_t>> hq_;
-    int ph_ = 0, parts_ = 1;
+    int ph_ = 0, parts_ = 1, spin_us_ = 1000;
     std::atomic<int> next_{0}, arrived_{0};
     std::atomic<uint64_t> round_{0};   ///< bumped (under mu_) to start a phase
     bool quit_ = false;

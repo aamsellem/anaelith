@@ -181,7 +181,7 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
     }
     if (any_host) {
         host_ = std::make_unique<HostExperts>();
-        if (!host_->open(p, span_.first, span_.end, place.threads, err)) return false;
+        if (!host_->open(p, span_.first, span_.end, place.threads, err, place.spin_us)) return false;
         if (place.lock_bytes > 0) {   // each block's share of the lock, its most used CPU experts first
             uint64_t host_bytes = 0;
             for (size_t i = 0; i < layers_.size(); ++i)
@@ -264,6 +264,14 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
 void Forward::mmvq(int type, const void* w, const float* x, int n_in, int n_out, float* y) {
     kernels::native_quantize_q8_1(x, xq_, n_in, 1, stream_);
     kernels::native_mmvq(type, w, xq_, y, n_in, n_out, 1, stream_);
+}
+
+int64_t Forward::cpu_picks() const {
+    int64_t n = 0;
+    for (size_t i = 0; i < counts_.size(); ++i)
+        for (size_t e = 0; e < counts_[i].size(); ++e)
+            if (!layers_[i].on_card.empty() && !layers_[i].on_card[e]) n += counts_[i][e];
+    return n;
 }
 
 std::vector<std::vector<int>> Forward::hot_order() const {

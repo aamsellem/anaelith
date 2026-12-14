@@ -104,6 +104,21 @@ int loopback(const char* gguf, const char* pack_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // leading flags: --write-order (the ORDER file is rewritten from the run's router counts; read-only otherwise),
+    // --spin-us N (the CPU workers' wait before they sleep)
+    bool write = false;
+    int spin_us = 1000;
+    while (argc > 1 && (std::string(argv[1]) == "--write-order" || std::string(argv[1]) == "--spin-us")) {
+        if (std::string(argv[1]) == "--write-order") {
+            write = true;
+            --argc, ++argv;
+        } else if (argc > 2) {
+            spin_us = std::atoi(argv[2]);
+            argc -= 2, argv += 2;
+        } else {
+            break;
+        }
+    }
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "--loopback" && argc == 4) return loopback(argv[2], argv[3]);
     std::string err;
@@ -113,6 +128,7 @@ int main(int argc, char** argv) {
         const int cut = std::atoi(argv[3]);
         ergo::Placement place;
         place.card_bytes = (int64_t) std::atoll(argv[5]) << 20;
+        place.spin_us = spin_us;
         const std::string order = mode == "--worker" ? (argc > 6 ? argv[6] : "") : (argc > 8 ? argv[8] : "");
         if (mode == "--worker" && argc > 7) place.lock_bytes = (int64_t) std::atoll(argv[7]) << 20;
         if (!order.empty()) place.order = read_order(order);
@@ -128,7 +144,8 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             auto l = NodeListener::open("0.0.0.0", std::atoi(argv[4]), err);
             if (!l || !w.serve(*l, err)) return fail(err);
-            if (!order.empty()) write_order(order, w.forward().hot_order());
+            std::printf("worker: %.1f experts a token on the CPU\n", (double) w.forward().cpu_picks() / std::max(1, w.steps()));
+            if (write && !order.empty()) write_order(order, w.forward().hot_order());
             return 0;
         }
         std::string host;
@@ -169,13 +186,14 @@ int main(int argc, char** argv) {
         for (double v : ms) sum += v;
         std::printf("\nprompt %zu tokens in %.2f s (%.2f t/s); decode %d tokens, mean %.1f ms = %.2f t/s\n", toks.size(),
                     prompt_s, toks.size() / prompt_s, steps, steps ? sum / steps : 0.0, steps ? 1000.0 * steps / sum : 0.0);
-        if (!order.empty()) write_order(order, m.forward().hot_order());
+        if (write && !order.empty()) write_order(order, m.forward().hot_order());
         return 0;
     }
     if (mode == "--master-gated" && argc >= 11) {
         if (!ergo::open_pack(argv[2], pack, err)) return fail(err);
         ergo::Placement place;
         place.card_bytes = (int64_t) std::atoll(argv[5]) << 20;
+        place.spin_us = spin_us;
         place.order = read_order(argv[10]);
         if (argc > 11) place.lock_bytes = (int64_t) std::atoll(argv[11]) << 20;
         std::string host;
@@ -199,10 +217,12 @@ int main(int argc, char** argv) {
             std::printf("round %d waiting\n", r);
             std::fflush(stdout);
             while (!std::ifstream(dir + "/go" + std::to_string(r))) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const int64_t picks0 = m.forward().cpu_picks();
             const auto a = std::chrono::steady_clock::now();
             for (int i = 0; i < steps; ++i)
                 if (!m.step(top, pos++, top, nullptr, err)) return fail(err);
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+            std::printf("master: %.1f experts a token on the CPU\n", (double) (m.forward().cpu_picks() - picks0) / steps);
             std::ofstream(dir + "/done" + std::to_string(r)) << s;
             std::printf("round %d: %d tokens in %.2f s = %.2f t/s\n", r, steps, s, steps / s);
             std::fflush(stdout);

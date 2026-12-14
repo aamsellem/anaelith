@@ -98,6 +98,7 @@ bool NodeWorker::serve(platform::NodeListener& listener, std::string& err) {
             if (logits[i] > logits[(size_t) top]) top = (int32_t) i;
         const platform::LinkPart parts[2] = {{&top, 4}, {logits.data(), want ? logits.size() * 4 : 0}};
         if (!link->send_parts(kPick, parts, want ? 2 : 1, err)) return false;
+        ++steps_;
     }
 }
 

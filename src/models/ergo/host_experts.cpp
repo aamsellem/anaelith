@@ -18,7 +18,8 @@ HostExperts::~HostExperts() {
     for (std::thread& t : threads_) t.join();
 }
 
-bool HostExperts::open(const Pack& p, int first, int end, int threads, std::string& err) {
+bool HostExperts::open(const Pack& p, int first, int end, int threads, std::string& err, int spin_us) {
+    spin_us_ = spin_us;
     const Geometry& g = p.geo;
     first_ = first;
     uint64_t lo = UINT64_MAX, hi = 0;
@@ -85,7 +86,7 @@ void HostExperts::work(int) {
         // worker that slept in the kernel meanwhile wakes on a core that left its fast state
         const auto spin0 = std::chrono::steady_clock::now();
         while (round_.load(std::memory_order_acquire) == seen &&
-               std::chrono::steady_clock::now() - spin0 < std::chrono::microseconds(2000))
+               std::chrono::steady_clock::now() - spin0 < std::chrono::microseconds(spin_us_))
             std::this_thread::yield();
         int ph;
         {
