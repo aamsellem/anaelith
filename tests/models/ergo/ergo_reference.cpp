@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -62,8 +63,8 @@ bool geometry_of(const basalt::GgufFile& f, Geometry& g, std::string& err) {
     return basalt::models::ergo::read_geometry(kv, g, err);
 }
 
-Reference::Reference(const basalt::GgufFile& f, const Geometry& g, int layers)
-    : f_(f), g_(g), layers_(layers > 0 ? layers : g.n_layers) {
+Reference::Reference(const basalt::GgufFile& f, const Geometry& g, int layers, const basalt::models::ergo::Pack* pack)
+    : f_(f), pack_(pack), g_(g), layers_(layers > 0 ? layers : g.n_layers) {
     k_.resize((size_t) g.n_layers);
     v_.resize((size_t) g.n_layers);
     picked_.resize((size_t) g.n_layers);
@@ -93,6 +94,14 @@ const std::vector<float>& Reference::w(const std::string& name) {
         tr->to_float(src, out.data(), (int64_t) out.size());
     }
     return cache_.emplace(name, std::move(out)).first->second;
+}
+
+std::vector<float> Reference::rows(const basalt::TensorInfo& t, int64_t row0, int64_t n_rows) {
+    const int64_t n = (int64_t) t.shape[0];
+    const size_t rb = ggml_row_size((ggml_type) t.type, n);
+    std::vector<float> out((size_t) (n * n_rows));
+    ggml_get_type_traits((ggml_type) t.type)->to_float(f_.tensor_data(t) + (size_t) row0 * rb, out.data(), n * n_rows);
+    return out;
 }
 
 std::vector<double> Reference::matvec(const std::string& name, const std::vector<double>& x, int64_t from, int64_t rows) {
@@ -125,6 +134,32 @@ std::vector<double> Reference::ffn_relu2(const std::string& up, const std::strin
 
 std::vector<double> Reference::expert(const std::string& prefix, int e, const std::vector<double>& x) {
     const int64_t ff = g_.n_ff_exp, n = g_.n_embd;
+    if (pack_) {   // the pack's blob [up rows | down rows], dequantized for this call only
+        const int l = std::stoi(prefix.substr(4));
+        const basalt::models::ergo::ExpertLayer& E = pack_->experts[(size_t) l];
+        std::vector<uint8_t> blob(E.blob_bytes);
+        FILE* fp = std::fopen(pack_->file.path().c_str(), "rb");
+        if (!fp || std::fseek(fp, (long) (pack_->experts_range.offset + E.offset + (uint64_t) e * E.blob_bytes), SEEK_SET) ||
+            std::fread(blob.data(), 1, blob.size(), fp) != blob.size())
+            throw std::runtime_error("ergo reference: reading an expert failed");
+        std::fclose(fp);
+        const size_t up_bytes = ggml_row_size((ggml_type) E.up_type, n) * (size_t) ff;
+        std::vector<float> up((size_t) (ff * n)), down((size_t) (n * ff));
+        ggml_get_type_traits((ggml_type) E.up_type)->to_float(blob.data(), up.data(), ff * n);
+        ggml_get_type_traits((ggml_type) E.d_type)->to_float(blob.data() + up_bytes, down.data(), n * ff);
+        std::vector<double> h((size_t) ff), y((size_t) n);
+        for (int64_t r = 0; r < ff; ++r) {
+            double u = 0;
+            for (int64_t c = 0; c < n; ++c) u += (double) up[(size_t) (r * n + c)] * x[(size_t) c];
+            h[(size_t) r] = u > 0 ? u * u : 0;
+        }
+        for (int64_t r = 0; r < n; ++r) {
+            double v = 0;
+            for (int64_t c = 0; c < ff; ++c) v += (double) down[(size_t) (r * ff + c)] * h[(size_t) c];
+            y[(size_t) r] = v;
+        }
+        return y;
+    }
     std::vector<double> h = matvec(prefix + "ffn_up_exps.weight", x, (int64_t) e * ff, ff);
     for (double& v : h) v = v > 0 ? v * v : 0;
     return matvec(prefix + "ffn_down_exps.weight", h, (int64_t) e * n, n);
@@ -132,9 +167,9 @@ std::vector<double> Reference::expert(const std::string& prefix, int e, const st
 
 std::vector<double> Reference::step(int32_t token, std::vector<double>* logits) {
     const int n = g_.n_embd, hd = g_.head_dim, nh = g_.n_head, nkv = g_.n_kv;
-    const std::vector<float>& emb = w("token_embd.weight");
+    const std::vector<float> emb = rows(*f_.find("token_embd.weight"), token, 1);
     std::vector<double> x((size_t) n);
-    for (int i = 0; i < n; ++i) x[(size_t) i] = emb[(size_t) token * n + i];
+    for (int i = 0; i < n; ++i) x[(size_t) i] = emb[(size_t) i];
     const int64_t pos = pos_++;
     for (int l = 0; l < layers_; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";

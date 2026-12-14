@@ -21,7 +21,10 @@ using basalt::models::ergo::Geometry;
 class Reference {
 public:
     /// `kv`: the geometry (read from the same GGUF's metadata by geometry_of). `layers`: how many to run (0: all).
-    Reference(const basalt::GgufFile& f, const Geometry& g, int layers = 0);
+    /// `pack` (optional): the routed experts are read from its experts section (the GGUF then needs none), one
+    /// expert at a time, and the embedding a row at a time: the release's size fits in RAM that way.
+    Reference(const basalt::GgufFile& f, const Geometry& g, int layers = 0,
+              const basalt::models::ergo::Pack* pack = nullptr);
 
     /// Runs one token at position `pos` (positions in order from 0) and returns the hidden state after the last layer
     /// run (and fills `logits` when every layer ran and `logits` is not null).
@@ -39,7 +42,9 @@ private:
     std::vector<double> norm(const std::vector<double>& x, const std::string& weight, int64_t row = 0);
     std::vector<double> ffn_relu2(const std::string& up, const std::string& down, const std::vector<double>& x);
 
+    std::vector<float> rows(const basalt::TensorInfo& t, int64_t row0, int64_t n_rows);
     const basalt::GgufFile& f_;
+    const basalt::models::ergo::Pack* pack_ = nullptr;
     Geometry g_;
     int layers_;
     int64_t pos_ = 0;
