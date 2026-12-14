@@ -25,7 +25,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
-    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "crash-resume", "answer-room", "temperature", "top-p", "top-k", "min-p",
+    "grammar", "reasoning-effort", "tools-min-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "crash-resume", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
@@ -556,6 +556,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     return out
 
 
+# --tools-min-effort: a level, or a number 1-100 where the model takes one
+TOOLS_MIN_EFFORTS = ("low", "medium", "high", "max") + tuple(str(i) for i in range(1, 101))
+
+
 def sampling_option(key: str):
     """argparse type for the launch option of one sampling key: the model file's check on the typed value."""
     convert, ok, expected = SAMPLING_KEYS[key]
@@ -788,6 +792,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
                     help="load an unloaded model only when this much VRAM is free, else answer 503")
+    ap.add_argument("--tools-min-effort", type=str.lower, choices=TOOLS_MIN_EFFORTS, default=None, metavar="LEVEL",
+                    help="a request that offers tools and turns thinking off (effort none, enable_thinking false) "
+                         "runs with this effort instead: low, medium, high, max, or a number 1-100 where the model "
+                         "takes one. For a model whose tool calls need some thinking to be well formed; a forced "
+                         "call (tool_choice required or a named tool) is left as asked. Off when not set")
     ap.add_argument("--reasoning-effort", type=str.lower, choices=("none", "low", "medium", "high", "xhigh", "max"),
                     default=None, help="default reasoning effort for requests that name none (no effort, thinking "
                                        "switch or budget); unset, the model's template decides")
