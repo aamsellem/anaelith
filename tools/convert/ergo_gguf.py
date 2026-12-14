@@ -164,7 +164,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 gw.add(k, v, src_types.get(k))
             gw.add("general.name", name, "string")
             for path, ti, foff in dense:
-                gw.add_raw(ti.name, list(ti.shape), ti.type_name, bytes(H.pread(path, foff, ti.expected_bytes())))
+                gw.add_slice(ti.name, list(ti.shape), ti.type_name, path, foff, ti.expected_bytes())
             gguf_tmp = tmp_dir / "model.gguf"
             gw.write(gguf_tmp)
             g_out = GGUFFile(gguf_tmp)

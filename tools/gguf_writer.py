@@ -67,11 +67,22 @@ def dequantize_q2_0(raw: bytes) -> np.ndarray:
 
 # ------------------------------------------------------------------ writer
 @dataclasses.dataclass
+class FileSlice:
+    """Tensor bytes left in a file until they are written: `nbytes` at `offset` of `path`."""
+    path: str
+    offset: int
+    nbytes: int
+
+    def __len__(self) -> int:
+        return self.nbytes
+
+
+@dataclasses.dataclass
 class _Tensor:
     name: str
     shape: list[int]          # GGUF order: dim 0 varies fastest
     type_name: str
-    data: bytes
+    data: bytes | FileSlice
 
 
 class GGUFWriter:
@@ -102,6 +113,10 @@ class GGUFWriter:
     def add_raw(self, name: str, shape: list[int], type_name: str, data: bytes) -> None:
         """A tensor whose blocks are given as they are stored (shape in GGUF order)."""
         self.tensors.append(_Tensor(name, list(shape), type_name, bytes(data)))
+
+    def add_slice(self, name: str, shape: list[int], type_name: str, path, offset: int, nbytes: int) -> None:
+        """A tensor stored as it is in another file, copied while the GGUF is written (never held in memory whole)."""
+        self.tensors.append(_Tensor(name, list(shape), type_name, FileSlice(str(path), offset, nbytes)))
 
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major; `shape` is the full GGUF shape, passed explicitly because a
@@ -168,12 +183,22 @@ class GGUFWriter:
 
         pad = (-len(body)) % self.alignment
         body += b"\0" * pad
-        for t in self.tensors:
-            body += t.data
-            pad = (-len(t.data)) % self.alignment
-            body += b"\0" * pad
-
-        path.write_bytes(bytes(body))
+        with open(path, "wb") as out:
+            out.write(body)
+            for t in self.tensors:
+                if isinstance(t.data, FileSlice):
+                    with open(t.data.path, "rb") as src:
+                        src.seek(t.data.offset)
+                        left = t.data.nbytes
+                        while left:
+                            chunk = src.read(min(left, 64 << 20))
+                            if not chunk:
+                                raise OSError(f"{t.data.path}: short read for {t.name}")
+                            out.write(chunk)
+                            left -= len(chunk)
+                else:
+                    out.write(t.data)
+                out.write(b"\0" * ((-len(t.data)) % self.alignment))
         return path
 
 
