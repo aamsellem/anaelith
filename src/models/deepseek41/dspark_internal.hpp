@@ -8,6 +8,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/duo_trace.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
@@ -130,6 +131,7 @@ struct DsparkDrafter::Impl {
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
+    float* h_trace_col = nullptr;   // (BASALT_DUO_TRACE) [kT][n_vocab]: each step's logits after the Markov bias
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]

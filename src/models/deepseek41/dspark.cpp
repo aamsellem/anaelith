@@ -187,8 +187,10 @@ void DsparkDrafter::after_staging(void* stream) {
     if (p_->staging_used) cudaStreamWaitEvent((cudaStream_t) stream, p_->ev_staged, 0);
 }
 
+const float* DsparkDrafter::trace_cols() const { return p_->h_trace_col; }
+
 bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err,
-                                const DsparkDrawMeta* draw) {
+                                const DsparkDrawMeta* draw, int gap) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
     if (w < 0 || (size_t) w >= d.ring_pos.size()) {
@@ -196,7 +198,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         return false;
     }
     const std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
-    n_out = std::clamp(n_out, 1, kT);
+    n_out = d.h_trace_col ? kT : std::clamp(n_out, 1, kT);   // a traced block makes every draft
     // An abandoned block may still be reading the mapped host staging on d.st.
     if (d.block_live) {
         const cudaError_t se = cudaStreamSynchronize(d.st);
@@ -211,13 +213,14 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         // then the index arrays (the last block, which read them, has ended; an inject before this block may still run)
         if (!d.main.embedding_row(anchor, d.h_emb, err)) return false;
         // the window is the run of positions before `pos` the rings hold
-        int64_t start = pos;
-        while (start > 0 && pos - start < kDsparkWindow && ring_pos[(size_t) ((start - 1) % kWindowSlots)] == start - 1) --start;
+        const int64_t wend = std::max<int64_t>(pos - std::max(gap, 0), 0);   // (gap > 0: a block ahead of its window's last rows)
+        int64_t start = wend;
+        while (start > 0 && wend - start < kDsparkWindow && ring_pos[(size_t) ((start - 1) % kWindowSlots)] == start - 1) --start;
         int32_t* m = d.h_meta;
         for (int t = 0; t < kT; ++t) {
             m[t] = (int32_t) (pos + t);
             m[kT + t] = (int32_t) start;
-            m[2 * kT + t] = (int32_t) (pos - start);
+            m[2 * kT + t] = (int32_t) (wend - start);
             m[3 * kT + t] = kT;
             for (int j = 0; j < kT; ++j) m[4 * kT + t * kT + j] = j;
         }

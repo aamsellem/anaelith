@@ -26,6 +26,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/duo_trace.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -137,6 +138,7 @@ public:
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
+    void duo_block(char tag, const DsparkDraft& d, int gap, std::FILE* df);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
 
     // The lossy routing flags apply to decode windows only, solo and batched alike: prompts route as the model does (each

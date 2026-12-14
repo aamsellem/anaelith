@@ -21,6 +21,13 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         dm.min_p = sampling_.min_p;
     }
     std::string err;
+    if (std::FILE* df = duo_trace_file()) {   // the block the drafter makes without the window before's rows
+        const int gap = feat_n_ > 0 ? (int) std::clamp<int64_t>(pos - feat_pos0_, 0, feat_n_) : 0;
+        DsparkDraft sd;
+        if (gap > 0 && drafter_->draft_begin(dwin_, anchor, pos, cap, err, nullptr, gap) && drafter_->draft_end(sd, err))
+            duo_block('S', sd, gap, df);
+        err.clear();
+    }
     if (!flush_features(pos, err) ||
         !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
         return {model::Status::Error, err};
@@ -107,6 +114,29 @@ model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* an
     return {};
 }
 
+// (BASALT_DUO_TRACE) a block's record: its drafts, stated chances and each step's best logits
+void Session::duo_block(char tag, const DsparkDraft& d, int gap, std::FILE* df) {
+    DuoBlockRec br{};
+    br.pos = d.pos;
+    br.anchor = d.anchor;
+    br.n = d.n;
+    br.drawn = d.drawn ? 1 : 0;
+    br.gap = gap;
+    for (int i = 0; i < d.n && i < 8; ++i) {
+        br.token[i] = d.token[i];
+        br.conf[i] = d.conf[i];
+    }
+    std::fputc(tag, df);
+    std::fwrite(&br, sizeof br, 1, df);
+    const float* cols = drafter_->trace_cols();
+    for (int i = 0; i < d.n; ++i) {
+        DuoTop top{};
+        if (cols != nullptr) duo_top(cols + (size_t) i * (size_t) g_.n_vocab, g_.n_vocab, top);
+        std::fwrite(&top, sizeof top, 1, df);
+    }
+    std::fflush(df);
+}
+
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     std::string err;
@@ -118,6 +148,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {model::Status::Error, err};
     }
     last_drawn_ = d;
+    if (std::FILE* df = duo_trace_file()) duo_block('D', d, 0, df);
     n = std::min(max_n, d.n);
     std::copy(d.token, d.token + n, ids);
     std::copy(d.conf, d.conf + n, conf);

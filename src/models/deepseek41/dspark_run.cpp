@@ -102,6 +102,7 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
         after(st, br_st, ev_br[0]);
         dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
         dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
+        if (h_trace_col) cudaMemcpyAsync(h_trace_col + (size_t) i * V, col, V * sizeof(float), cudaMemcpyDeviceToHost, st);
         if (draw_stochastic) {
             dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
                               d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);

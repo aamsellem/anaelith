@@ -44,6 +44,7 @@ DsparkDrafter::Impl::~Impl() {
     if (h_meta) cudaFreeHost(h_meta);
     if (h_out) cudaFreeHost(h_out);
     if (h_conf) cudaFreeHost(h_conf);
+    if (h_trace_col) cudaFreeHost(h_trace_col);
     if (h_draw_meta) cudaFreeHost(h_draw_meta);
     if (h_q_ids) cudaFreeHost(h_q_ids);
     if (h_q_p) cudaFreeHost(h_q_p);
@@ -363,6 +364,11 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         cudaHostAlloc((void**) &h_q_ids, (size_t) kT * kDsparkQMax * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
         err = "dspark: cannot allocate pinned staging";
+        return false;
+    }
+    if (duo_trace_file() != nullptr &&
+        cudaHostAlloc((void**) &h_trace_col, (size_t) kT * (size_t) main.geo().n_vocab * 4, cudaHostAllocPortable) != cudaSuccess) {
+        err = "dspark: cannot allocate the trace rows";
         return false;
     }
     if (batch_cap > 1) {
