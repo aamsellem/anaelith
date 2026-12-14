@@ -266,6 +266,33 @@ class TestStqPack(unittest.TestCase):
             self.assertEqual(outs[0].sections, outs[1].sections)
             self.assertNotIn("experts_omitted", json.loads(outs[1].read("meta")))
 
+    def test_into_appends_to_the_base_in_place(self) -> None:
+        """--into: the base becomes the pack (no copy of its sections), the same sections as a copied build."""
+        with tempfile.TemporaryDirectory() as td:
+            outs = {}
+            for into in (False, True):
+                root = Path(td) / str(into)
+                root.mkdir()
+                fx = _make_synthetic_pack_inputs(root, include_experts=False)
+                out = root / "out.basalt"
+                base_ino = fx["base_path"].stat().st_ino
+                sp.build_pack(fx["base_path"], fx["stq_lo"], out, hybrid="none", verify=True, into=into,
+                              undo_dir=root / "undo" if into else None)
+                outs[into] = ModelFile(str(out))
+                if into:
+                    self.assertFalse(fx["base_path"].exists())
+                    self.assertEqual(out.stat().st_ino, base_ino)
+                    self.assertTrue((root / "undo" / "header.bin").exists())
+            a, b = outs[False], outs[True]
+            self.assertEqual(a.names(), b.names())
+            for n in a.names():
+                self.assertEqual(a.sections[n][1:], b.sections[n][1:], n)     # size and digest
+            with self.assertRaises(ValueError):                              # a base with experts is refused
+                root = Path(td) / "x"
+                root.mkdir()
+                fx = _make_synthetic_pack_inputs(root)
+                sp.build_pack(fx["base_path"], fx["stq_lo"], root / "o.basalt", into=True, undo_dir=root / "u")
+
     def test_engram_from_added_when_base_has_no_engram(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
