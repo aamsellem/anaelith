@@ -8,6 +8,7 @@
 #include "models/ergo/pack.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,11 +20,26 @@ struct Span {
     bool embed = true, head = true;
 };
 
+/// Where a span's routed experts live: the card holds `card_bytes` of them (-1: all), each block's most used first
+/// (`order[l]`, empty: index order), the budget shared evenly between the span's routed blocks; the others are computed
+/// by the CPU from the pack's file-backed mapping (host_experts.hpp) on `threads` workers (0: the cores less two).
+struct Placement {
+    int64_t card_bytes = -1;
+    std::vector<std::vector<int>> order;
+    int threads = 0;
+};
+
+class HostExperts;
+
 class Forward {
 public:
+    Forward();
     ~Forward();
     /// Places the span's weights on the current card with caches for `context` positions.
-    bool load(const Pack& p, const Span& span, int64_t context, std::string& err);
+    bool load(const Pack& p, const Span& span, int64_t context, std::string& err, const Placement& place = {});
+    /// The routed experts the card holds and those the CPU computes.
+    int64_t card_experts() const { return card_experts_; }
+    int64_t host_experts() const { return host_experts_; }
     /// One token at `pos` (positions in order from 0): from `token` when the span embeds, else from the hidden row `x`
     /// (host, n_embd floats); leaves the hidden row in `x` and, when the span ends in the head, the logits in `logits`.
     bool step(int32_t token, int64_t pos, std::vector<float>& x, std::vector<float>* logits, std::string& err);
@@ -41,6 +57,7 @@ private:
         int n_pad = 0;
         kernels::NativeExpertLayout L;
         unsigned long long* blobs = nullptr;
+        std::vector<bool> on_card;   ///< per expert
         uint16_t *kc = nullptr, *vc = nullptr;
         int64_t cap = 0;
     };
@@ -49,6 +66,10 @@ private:
     bool read(const Pack& p, uint64_t offset, uint64_t bytes, void* dst, std::string& err);
     void mmvq(int type, const void* w, const float* x, int n_in, int n_out, float* y);
 
+    std::unique_ptr<HostExperts> host_;
+    std::vector<float> host_y_, host_a_;
+    std::vector<int32_t> host_ids_;
+    int64_t card_experts_ = 0, host_experts_ = 0;
     Geometry g_;
     Span span_;
     std::vector<Layer> layers_;

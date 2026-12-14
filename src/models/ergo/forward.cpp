@@ -7,6 +7,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/models/ergo/kernels.hpp"
+#include "models/ergo/host_experts.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +27,8 @@ bool cuda_ok(const char* what, std::string& err) {
 }
 
 }  // namespace
+
+Forward::Forward() = default;
 
 Forward::~Forward() {
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
@@ -70,7 +73,7 @@ const void* Forward::tensor(const Pack& p, const std::string& name, int* type, s
     return read(p, t->offset, t->bytes, d, err) ? d : nullptr;
 }
 
-bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string& err) {
+bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string& err, const Placement& place) {
     g_ = p.geo;
     span_ = span;
     if (span_.end < 0) span_.end = g_.n_layers;
@@ -87,6 +90,10 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
     if (span_.head && (!(out_norm_ = f32("output_norm.weight")) || !(head_ = tensor(p, "output.weight", &head_t_, err))))
         return false;
     int max_ff = std::max(g_.n_ff_shexp, g_.n_ff_exp);
+    int routed = 0;
+    for (int l = span_.first; l < span_.end; ++l) routed += !g_.dense(l);
+    const int64_t per_block = place.card_bytes < 0 || routed == 0 ? -1 : place.card_bytes / routed;
+    bool any_host = false;
     for (int l = span_.first; l < span_.end; ++l) {
         Layer L;
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -138,22 +145,40 @@ bool Forward::load(const Pack& p, const Span& span, int64_t context, std::string
                 return false;
             }
             const uint64_t stride = kernels::native_expert_stride(E.up_type, E.blob_bytes);
-            auto* blobs = (uint8_t*) dev(stride * ne);
+            const int on = per_block < 0 ? ne : (int) std::min<int64_t>(ne, per_block / (int64_t) stride);
+            std::vector<int> order;
+            if ((size_t) l < place.order.size()) order = place.order[(size_t) l];
+            for (int e = 0; e < ne; ++e)
+                if (std::find(order.begin(), order.end(), e) == order.end()) order.push_back(e);
+            auto* blobs = on ? (uint8_t*) dev(stride * on) : nullptr;
             L.blobs = (unsigned long long*) dev((uint64_t) L.n_pad * 8);
-            if (!blobs || !L.blobs) {
+            if ((on && !blobs) || !L.blobs) {
                 err = "ergo: no room on the card for layer " + std::to_string(l) + "'s experts";
                 return false;
             }
             std::vector<unsigned long long> tab((size_t) L.n_pad, 0);
-            for (int e = 0; e < ne; ++e) {
-                if (!read(p, p.experts_range.offset + E.offset + (uint64_t) e * E.blob_bytes, E.blob_bytes, blobs + stride * e, err))
+            L.on_card.assign((size_t) ne, false);
+            for (int i = 0; i < on; ++i) {
+                const int e = order[(size_t) i];
+                if (!read(p, p.experts_range.offset + E.offset + (uint64_t) e * E.blob_bytes, E.blob_bytes, blobs + stride * i, err))
                     return false;
-                tab[(size_t) e] = (unsigned long long) (blobs + stride * e);
+                tab[(size_t) e] = (unsigned long long) (blobs + stride * i);
+                L.on_card[(size_t) e] = true;
             }
+            card_experts_ += on;
+            host_experts_ += ne - on;
+            any_host |= on < ne;
             cudaMemcpy(L.blobs, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice);
         }
         layers_.push_back(L);
     }
+    if (any_host) {
+        host_ = std::make_unique<HostExperts>();
+        if (!host_->open(p, span_.first, span_.end, place.threads, err)) return false;
+    }
+    host_y_.resize((size_t) g_.n_used * n);
+    host_a_.resize((size_t) n);
+    host_ids_.resize((size_t) g_.n_used);
     const int k = g_.n_used, qkv_rows = (nh + 2 * nkv) * hd;
     const int widest = std::max({n, qkv_rows, nh * hd, max_ff});
     x_ = (float*) dev((uint64_t) n * 4);
@@ -236,6 +261,21 @@ bool Forward::step(int32_t token, int64_t pos, std::vector<float>& x, std::vecto
             kernels::moe_plan(ids_, 1, k, L.n_pad, L.blobs, gptr_, start_, ngroups_, dst_, etok_, s);
             kernels::native_quantize_q8_1(a_, xq_, n, 1, s);
             kernels::native_expert_grouped(L.L, gptr_, start_, ngroups_, dst_, etok_, k, k, xq_, exp_scratch_, y_, s);
+            if (host_) {   // the chosen experts the card does not hold: the CPU's rows into their slots
+                cudaMemcpyAsync(host_ids_.data(), ids_, (size_t) k * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(host_a_.data(), a_, (size_t) n * 4, cudaMemcpyDeviceToHost, s);
+                cudaStreamSynchronize(s);
+                bool host[64];
+                bool any = false;
+                for (int j = 0; j < k; ++j) any |= (host[j] = !L.on_card[(size_t) host_ids_[(size_t) j]]);
+                if (any) {
+                    host_->run(l, host_ids_.data(), host, k, host_a_.data(), host_y_.data());
+                    for (int j = 0; j < k; ++j)
+                        if (host[j])
+                            cudaMemcpyAsync(y_ + (size_t) j * n, host_y_.data() + (size_t) j * n, (size_t) n * 4,
+                                            cudaMemcpyHostToDevice, s);
+                }
+            }
             mmvq(L.sh_up_t, L.sh_up, a_, n, g_.n_ff_shexp, u_);
             relu2_scaled(u_, 1, g_.n_ff_shexp, h_, s);
             mmvq(L.sh_down_t, L.sh_down, h_, g_.n_ff_shexp, n, sh_);
