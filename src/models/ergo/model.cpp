@@ -236,8 +236,9 @@ private:
 
 Placement placement_from_env(int role) {
     Placement place;
-    // the settings measured on two Olares Ones (cut 25): 14 GiB of experts on the master's card, 11 on the worker's
-    const int64_t card = env_i64("BASALT_ERGO_CARD_MIB", role == 1 ? 14336 : role == 2 ? 11264 : -1);
+    // the settings measured on two Olares Ones (cut 25): 13 GiB of experts on the master's card (14 leaves no room for a
+    // prompt chunk at context 12288), 11 on the worker's
+    const int64_t card = env_i64("BASALT_ERGO_CARD_MIB", role == 1 ? 13312 : role == 2 ? 11264 : -1);
     place.card_bytes = card < 0 ? -1 : card << 20;
     place.lock_bytes = std::max<int64_t>(0, env_i64("BASALT_ERGO_LOCK_MIB", 0)) << 20;
     place.spin_us = (int) env_i64("BASALT_ERGO_SPIN_US", 1000);
