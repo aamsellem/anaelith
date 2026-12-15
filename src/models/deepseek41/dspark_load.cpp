@@ -157,12 +157,33 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         return false;
     }
     const int file = reads->file(section.path);
+    // BASALT_DSPARK_OVERLAY=FILE (tools/convert/dspark_overlay.py): a GGUF whose tensors stand for the pack's of the same
+    // name, type and size (a fine-tuned drafter's), read from that file; the pack is not rewritten.
+    std::unique_ptr<GgufFile> og;
+    int ofile = -1;
+    int overlaid = 0;
+    if (const char* ov = std::getenv("BASALT_DSPARK_OVERLAY"); ov != nullptr && *ov) {
+        uint64_t ob = 0;
+        if (!platform::file_size(ov, ob) || ob == 0) {
+            err = std::string("dspark: no overlay at ") + ov;
+            return false;
+        }
+        try {
+            og = std::make_unique<GgufFile>(ov, 0, ob);
+        } catch (const std::exception& e) {
+            err = std::string("dspark overlay: ") + e.what();
+            return false;
+        }
+        ofile = reads->file(ov);
+    }
+    const TensorInfo* queue_t = nullptr;   // the tensor the next queued reads belong to (an overlay's is read from its file)
     int dev = 0;
     cudaGetDevice(&dev);
     const auto queue = [&](uint64_t at, size_t bytes, void* dst) {   // file bytes `at` of the section's data to `dst`
         core::LoadItem it;
-        it.file = file;
-        it.off = section.offset + g->data_start() + at;
+        const bool over = og && queue_t != nullptr && og->find(queue_t->name) == queue_t;
+        it.file = over ? ofile : file;
+        it.off = (over ? og->data_start() : section.offset + g->data_start()) + at;
         it.bytes = bytes;
         it.dev = dst;
         it.device = dev;
@@ -170,7 +191,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     };
     const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst, size_t pad = 0) {
         if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
+        queue_t = &t;
         queue(t.offset, bytes, *dst);
+        queue_t = nullptr;
         return true;
     };
     for (const MetaValue& v : g->get("dflash.target_layers")->items) target_layers.push_back((int) v.u);
@@ -179,6 +202,16 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     auto find = [&](const std::string& n) -> const TensorInfo* {
         const TensorInfo* t = g->find(n);
         if (!t) err = "dspark: missing tensor " + n;
+        if (t && og) {
+            if (const TensorInfo* o = og->find(n)) {
+                if (o->type != t->type || o->elements() != t->elements()) {
+                    err = "dspark overlay: " + n + " has another type or size than the pack's";
+                    return nullptr;
+                }
+                ++overlaid;
+                return o;
+            }
+        }
         return t;
     };
     // the shared reader has no MXFP4 geometry: 32 elements in 17 bytes
@@ -209,7 +242,13 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         w.type = (int) t->type;
         const size_t one = bytes_of(*t) / kExperts;
         if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
+        queue_t = t;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
+        queue_t = nullptr;
+        if (og && og->find(n) == t) {
+            err = "dspark overlay: routed experts are read from the pack only";
+            return false;
+        }
         exp_one = one;
         last_exp_off = section.offset + g->data_start() + t->offset;
         return true;
@@ -227,7 +266,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         }
         const size_t row = row_floats * 4;
         if (k.empty() || !alloc((void**) &p, row * k.size())) return false;
+        queue_t = t;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * row, row, (uint8_t*) p + i * row);
+        queue_t = nullptr;
         return true;
     };
     for (int l = 0; l < kStages; ++l) {
@@ -311,6 +352,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         it.count = 0;
         reads->add(it);
     }
+    if (og) basalt::log::info("basalt deepseek41", "drafter overlay: %d tensor reads come from %s", overlaid, std::getenv("BASALT_DSPARK_OVERLAY"));
     mask_emb.resize(kN);
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
 
