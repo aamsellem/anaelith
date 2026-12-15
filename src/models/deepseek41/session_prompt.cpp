@@ -7,6 +7,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     // a two-node master reads a short prompt through its windows (opening the chunks' path on both nodes takes about
     // as long as six windows), and any prompt with BASALT_NODE_PROMPT=windows; the others take the chunks' path below
     // on both nodes (node_prompt_open)
+    rp_track_.read_from(r.pos);
     if (node_ == 1 && (node_prompt_windows_ || std::max(r.total_tokens, r.n_tokens) <= kNodeWindowPrompt)) {
         in_prompt_ = r.more;
         std::string err;
@@ -36,6 +37,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int prev_plan = reopen_plan_;
         const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
         reopen_plan_ = 0;
+        // two nodes, a read between other conversations' windows: the tier stays (borrow_for_between)
+        static const bool keep_between = [] {
+            const char* e = std::getenv("BASALT_BETWEEN_TIER");
+            return !(e != nullptr && std::string(e) == "lend");
+        }();
+        bool keep = node_ != 0 && keep_between && r.between && plan_tokens >= kLendTierTokens;
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
         const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
@@ -54,9 +61,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                                   r.total_tokens, plan_tokens, r.more ? 1 : 0, plan_tokens <= prefillp::kShortPrompt ? 1 : 0, prefill_ ? 1 : 0);
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (plan_tokens >= kLendTierTokens && !keep) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+            if (keep && !prefill_ && !borrow_for_between(std::min(std::max(r.n_tokens, prefillp::kMinChunk), prefillp::kGridChunk))) {
+                if (lend_log) basalt::log::info("basalt stq", "a read between windows could not borrow its room: the tier is lent");
+                prefill_.reset();
+                keep = false;
+                between_kept_ = false;
+                if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+                lend_tiers(prefill_lend_bytes(plan_tokens));
+            }
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -127,6 +142,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
+            } else if (r.between && between_kept_) {   // the windows run beside the kept workspaces (borrow_for_between)
+                reopen_plan_ = plan_tokens;
             } else if (r.between) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;
                 close_prompt_path(/*reset_prompt=*/false);
@@ -349,7 +366,7 @@ model::Result Session::kv_back(int64_t positions) {
 bool Session::make_prefill_fit(int tokens, std::string& err) {
     // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
     void*& holder = m_.short_prompt_holder();
-    if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
+    if (holder && holder != this) static_cast<Session*>(holder)->release_prompt_for_other();
     const prefillp::Dims d = m_.prompt_dims();
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
@@ -458,6 +475,77 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
 
+// --route-prior-tools / --route-prior-answer (adapter.cpp): the marks a reply's phases start at, from the pack's vocabulary
+void Session::route_phases_init() {
+    const char* ea = std::getenv("BASALT_ROUTE_PRIOR_ANSWER");
+    const char* et = std::getenv("BASALT_ROUTE_PRIOR_TOOLS");
+    if (!(ea && *ea) && !(et && *et)) return;
+    std::vector<uint8_t> vj;
+    std::string e;
+    if (!m_.pack().file.read("tokenizer/vocab.json", vj, e)) {
+        basalt::log::warn("basalt deepseek41", "--route-prior-tools/-answer off: the pack's vocabulary cannot be read (%s)", e.c_str());
+        return;
+    }
+    rph_ = routeph::read_config(std::string_view((const char*) vj.data(), vj.size()), g_.n_vocab, ea, et);
+    static bool told = false;
+    if (!rph_.on()) {
+        if (!told) basalt::log::warn("basalt deepseek41", "--route-prior-tools/-answer off: the vocabulary has no </think> or DSML marker");
+        told = true;
+        return;
+    }
+    if (!told)
+        basalt::log::info("basalt deepseek41", "route-prior by phase: answer %g, tool calls %g (marks %d %d %d; < 0: --route-prior's)",
+                          (double) rph_.answer, (double) rph_.tools, rph_.think_open, rph_.think_close, rph_.dsml);
+    told = true;
+}
+
+// The window at `pos` (its first token `anchor`): where this conversation's reply stands, and the prior its rows take
+void Session::route_phase_at(int64_t pos, int32_t anchor) {
+    if (!rph_.on()) return;
+    rp_track_.at_window(rph_, hist_.data(), (int64_t) hist_.size(), pos, anchor);
+    rp_win_ = rp_track_.prior(rph_);
+}
+
+// A read between other conversations' windows keeps the VRAM tier (BASALT_BETWEEN_TIER=lend: lent as a lone read's,
+// as before): it borrows the room a chunk of `chunk` tokens needs from the tier's copies (ExpertTier::lend), and its
+// workspaces stay until its last chunk, so the windows between its chunks find the tier as they left it. Lending the
+// whole tier for each chunk made those windows run on an empty tier (2.8 tokens/s beside a 108K-token read on two
+// Olares Ones).
+bool Session::borrow_for_between(int chunk) {
+    const prefillp::Dims d = m_.prompt_dims();
+    const uint64_t need = prefillp::chunk_bytes(d, chunk, chunk) + prefillp::kMargin;
+    std::string te;
+    for (int c = clo_; c < chi_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te);
+        if (!tc || !tc->partial_lend() || !tc->lend(need)) return false;
+    }
+    std::string e2;
+    if (!make_prefill_fit(chunk, e2)) return false;
+    between_kept_ = true;
+    m_.short_prompt_holder() = this;   // another session's read takes them back first (release_prompt_for_other)
+    static bool told = false;
+    if (!told)
+        basalt::log::info("basalt deepseek41", "a read between other conversations' windows keeps the VRAM tier: %llu MiB of its copies lent, chunks of %d",
+                          (unsigned long long) (need >> 20), chunk);
+    told = true;
+    return true;
+}
+
+// Another session needs the prompt workspaces: this one's go, a short read's or a read's kept between windows.
+void Session::release_prompt_for_other() {
+    if (between_kept_) {
+        close_prompt_path(/*reset_prompt=*/false);
+        return;
+    }
+    release_short_prompt();
+}
+
+// This conversation decodes again: a read kept open between windows ended without its last chunk (it gave way).
+void Session::end_kept_read() {
+    if (between_kept_) close_prompt_path(/*reset_prompt=*/false);
+}
+
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
 // When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
 // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
@@ -487,6 +575,8 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
     for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
     short_prompt_ = false;
+    if (between_kept_ && m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+    between_kept_ = false;
     std::string e;
     for (int c = clo_; c < chi_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -559,7 +649,7 @@ void Session::forget_tier_use() {
 }
 
 void Session::release_short_prompt() {
-    if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+    if (m_.short_prompt_holder() == this && !between_kept_) m_.short_prompt_holder() = nullptr;
     if (!short_prompt_) return;
     for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
@@ -569,6 +659,10 @@ void Session::release_short_prompt() {
 // A short read's workspaces stay for the next one: the tier planned for them.
 void Session::close_prompt_path(bool reset_prompt) {
     if (reset_prompt) in_prompt_ = false;
+    if (between_kept_) {
+        between_kept_ = false;
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+    }
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;

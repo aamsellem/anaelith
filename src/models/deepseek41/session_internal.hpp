@@ -32,6 +32,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
+#include "models/deepseek41/route_phases.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/tier_reports.hpp"
@@ -43,11 +44,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
@@ -352,6 +355,13 @@ private:
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
+    // anaelith (session_prompt.cpp): a decode window's route prior by the reply's phase, and a read between other
+    // conversations' windows that keeps the VRAM tier
+    void route_phases_init();
+    void route_phase_at(int64_t pos, int32_t anchor);
+    bool borrow_for_between(int chunk);
+    void release_prompt_for_other();
+    void end_kept_read();
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
@@ -513,6 +523,11 @@ private:
     float *d_typ_p_ = nullptr, *h_typ_p_ = nullptr;     // each row's chance of its draft
     int typ_n_ = 0;                                     // rows probed in the window being drawn
     uint64_t typ_forced_ = 0, typ_rows_ = 0, typ_windows_ = 0;
+    routeph::Config rph_;            // --route-prior-tools / -answer and the vocabulary's marks (route_phases_init)
+    routeph::Tracker rp_track_;      // where this conversation's reply stands
+    float rp_win_ = -1.0f;           // the prior this conversation's rows route with in the window (< 0: the tier's)
+    std::vector<float> rp_rows_;     // a window's rows' priors, host (ExpertTier::publish_priors)
+    bool between_kept_ = false;      // a read between other conversations' windows holds its workspaces (borrow_for_between)
     double typ_nll_ = 0.0;        // the kept-by-chance drafts' -log p, summed: what the reply's distribution moved by
     float typ_p_ = 0.0f;          // the chance asked of the window being drawn
     bool typ_closed_ = false;     // the request's closing tag has been among a window's tokens: the answer is drawn exactly

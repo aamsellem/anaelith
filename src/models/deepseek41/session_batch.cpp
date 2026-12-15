@@ -17,6 +17,7 @@ bool Session::batch_ready() const {
 // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
 // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    end_kept_read();
     const int T = r.n_tokens;
     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -34,6 +35,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
     if (node_ == 1 && !pipe_chain_) m_.node_enter(this);
     if (chain_.pending) node_chain_drop();   // (a window run ahead that the server did not ask for)
+    end_kept_read();
     const int T = r.n_tokens;
     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -273,6 +275,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = (int64_t) hist_.size();
+    route_phase_at(pos, tokens[0]);
     if (!m_.pack().engram.layers.empty() && from < T) {
         engram_issue(tokens + from, T - from, pos + from, from, 1, true);
         engram_issue(tokens + from, T - from, pos + from, from, 1, false);
@@ -303,6 +306,18 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     ra.weight_scale = g_.weight_scale;
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
+    // each conversation's rows route with its own prior when one names it (--route-prior-tools / -answer, or the
+    // master's frame on a worker); else every row takes the tier's, as before
+    bool rows_prior = false;
+    if (lossy_) {
+        for (int i = 0; i < v.n; ++i) rows_prior |= seg(i)->rp_win_ >= 0.0f;
+        if (rows_prior) {
+            rp_rows_.resize((size_t) R);
+            for (int i = 0; i < v.n; ++i)
+                std::fill_n(rp_rows_.begin() + (long) row0(i), rows(i), seg(i)->rp_win_ >= 0.0f ? seg(i)->rp_win_ : lossy_->route_prior());
+            rows_prior = lossy_->publish_priors(rp_rows_.data(), R, stream_) != nullptr;
+        }
+    }
     const int32_t* wpos[2] = {nullptr, nullptr};
     const bool lp = lprof_ && node_ != 0 && v.n == 1;
     if (lp) {
@@ -320,6 +335,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             set_card(head_);
             st = stream_;
             if (lossy_) lossy_->publish_held(stream_);
+            if (lossy_ && rows_prior) rows_prior = lossy_->publish_priors(rp_rows_.data(), R, stream_) != nullptr;
             if (drafter_ && drafter_card_ == head_)
                 for (int i = 0; i < v.n; ++i)
                     if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
@@ -412,6 +428,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
             ra.held = lossy_->held_tabs(il - m_.tier_lo((int) m_.card_of(il)));   // the card's tier knows its layers from 0
             ra.prior = lossy_->route_prior();
+            ra.prior_rows = rows_prior ? lossy_->prior_rows() : nullptr;
         }
         router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)

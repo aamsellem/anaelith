@@ -280,6 +280,8 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
     }
     node_tok_.resize(T);
     node_hist_.resize(T * (size_t) h.hist_len);
+    rp_win_ = std::isfinite(h.rprior) && h.rprior <= 16.0f ? h.rprior : -1.0f;   // the master's prior for the window
+    end_kept_read();
     kernels::SamplerParams sp{};
     std::string le;
     if (!link.recv_body(node_tok_.data(), T * sizeof(int32_t), le) || (h.has_sampling && !link.recv_body(&sp, sizeof sp, le)) ||
@@ -534,6 +536,8 @@ bool Session::node_read_parts(platform::NodeLink& link, const NodeWin& h, std::s
 // (worker) This conversation's side of a window's start, as node_stage1's for one: its request, the history, the Engram
 // reads, the head card's staging. False with `err` when the window is refused.
 bool Session::node_begin(const NodeWin& h, model::DecodeRequest& r, int32_t* next, std::string& err) {
+    rp_win_ = std::isfinite(h.rprior) && h.rprior <= 16.0f ? h.rprior : -1.0f;   // the master's prior for the window
+    end_kept_read();
     r = model::DecodeRequest{};
     r.tokens = node_tok_.data();
     r.n_tokens = h.T;

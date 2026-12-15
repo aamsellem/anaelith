@@ -129,6 +129,7 @@ bool Session::init(std::string& err) {
         pred_budget_ = b != nullptr ? std::max(0, std::atoi(b)) : 0;
         pred_k_ = k != nullptr ? std::atoi(k) : 0;   // (the pack's own count once the geometry is read, below)
     }
+    if (node_ != 2) route_phases_init();   // a worker routes with the prior each window's frame names
     cs_[(size_t) 0].dev = m_.card_device(0);
     if (split_) {
         cs_[(size_t) 1].dev = m_.card_device(1);

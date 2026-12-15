@@ -8,6 +8,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -291,12 +292,15 @@ bool ExpertTier::open_route(std::string& err) {
     if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
         cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
-        cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaMalloc((void**) &prior_dev_, (size_t) kPriorRows * 4) != cudaSuccess ||
+        cudaHostAlloc((void**) &prior_pin_, (size_t) kPriorRows * 4, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         err = s_.name + ": cannot allocate the lossy routing flags' tables";
         return false;
     }
     held_pub_.assign(n, -1);
+    prior_pub_.assign((size_t) kPriorRows, std::numeric_limits<float>::quiet_NaN());
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
     return true;
@@ -329,6 +333,19 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
     }
     cudaEventRecord(held_ev_, stream);
+}
+
+const float* ExpertTier::publish_priors(const float* priors, int n, cudaStream_t stream) {
+    if (prior_dev_ == nullptr || n < 1 || n > kPriorRows) return nullptr;
+    bool same = true;
+    for (int i = 0; same && i < n; ++i) same = priors[i] == prior_pub_[(size_t) i];
+    if (same) return prior_dev_;
+    cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging (publish_held records it too)
+    std::copy(priors, priors + n, prior_pin_);
+    std::copy(priors, priors + n, prior_pub_.begin());
+    cudaMemcpyAsync(prior_dev_, prior_pin_, (size_t) n * 4, cudaMemcpyHostToDevice, stream);
+    cudaEventRecord(held_ev_, stream);
+    return prior_dev_;
 }
 
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {

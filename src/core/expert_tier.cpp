@@ -72,6 +72,8 @@ ExpertTier::~ExpertTier() {
     }
     cudaFree(held_dev_);
     cudaFreeHost(held_pin_);
+    cudaFree(prior_dev_);
+    cudaFreeHost(prior_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
 }

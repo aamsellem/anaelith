@@ -103,6 +103,7 @@ bool Session::node_send(const model::BatchView& v, std::string& err) {
     h.has_sampling = r.sampling ? 1 : 0;
     h.pos = r.pos;
     h.chain = pipe_chain_ ? 1 : 0;
+    h.rprior = rp_win_;   // < 0: the worker's own --route-prior
     std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
     if (drafter_)
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
@@ -153,6 +154,7 @@ bool Session::node_head(const model::DecodeRequest& r, int head, NodeWin& h, Dra
     h.hist_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
     h.has_sampling = r.sampling ? 1 : 0;
     h.pos = r.pos;
+    h.rprior = rp_win_;   // < 0: the worker's own --route-prior
     std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
     if (drafter_)
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl)

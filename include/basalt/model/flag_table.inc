@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 f4cc2fb04cc29768147d20654ad563195afdcf4d03962cbc9f73e41ffdc797e5
+// table sha256 3ab633789dc9af9f6aa7d71faaf76d3b6b77ef26f9bb64ffbb692990ba4a7e6b
 // models sha256 b5f62f5c641b1975a401feb55af03c74e882632c582e5c3a81cea24f7ff442b1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -134,6 +134,8 @@ BASALT_FLAG(rope_freq_scale, "--rope-freq-scale", F64, false, false, 0xd, 0x0, 0
 BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_prior_answer, "--route-prior-answer", String, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_prior_tools, "--route-prior-tools", String, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")

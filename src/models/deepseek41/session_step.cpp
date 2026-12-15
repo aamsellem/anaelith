@@ -123,6 +123,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
         ra.held = lossy_->held_tabs(il - m_.tier_lo((int) m_.card_of(il)));   // the card's tier knows its layers from 0
         ra.prior = lossy_->route_prior();
+        // with the phases on, always the device row (the head graphs keep what they were captured with)
+        ra.prior_rows = rph_.on() ? lossy_->prior_rows() : nullptr;
     }
 
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
@@ -273,6 +275,12 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
+    if (rph_.on() && lossy_) {   // the window's prior, every row (--route-prior-tools / -answer)
+        if (pos <= (int64_t) hist_.size()) route_phase_at(pos, tokens[0]);
+        rp_rows_.assign((size_t) T, rp_win_ >= 0.0f ? rp_win_ : lossy_->route_prior());
+        lossy_->publish_priors(rp_rows_.data(), T, stream_);
+        if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_priors(rp_rows_.data(), T, cs_[(size_t) head_].stream);
+    }
     const bool graphs =
         dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;

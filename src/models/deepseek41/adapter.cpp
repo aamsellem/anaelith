@@ -95,6 +95,18 @@ public:
         // anaelith: a two-node run (docs/architecture/two-node.md). The model and its sessions read the run from the
         // environment (BASALT_NODE_ROLE, _CUT, _PEER, _LISTEN, _CHAIN, _PIPE), which a flag sets over.
         case Flag::node_role: ::setenv("BASALT_NODE_ROLE", v.c_str(), 1); break;
+        // anaelith: a decode window's prior by where the reply stands, read by the sessions (Session::route_phases)
+        case Flag::route_prior_tools:
+        case Flag::route_prior_answer: {
+            char* end = nullptr;
+            const double x = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !(x >= 0.0 && x <= 16.0)) {
+                basalt::log::error("basalt deepseek41", "%s %s: a number in [0, 16]", row.name, v.c_str());
+                code = 2;
+            }
+            ::setenv(row.id == Flag::route_prior_tools ? "BASALT_ROUTE_PRIOR_TOOLS" : "BASALT_ROUTE_PRIOR_ANSWER", v.c_str(), 1);
+            break;
+        }
         case Flag::node_peer:
         case Flag::node_listen: {
             const bool peer = row.id == Flag::node_peer;
