@@ -154,7 +154,7 @@
 "                       (docs/precision/quality.md#lossy-routing-flags).\n"
 "                       LAMBDA in (0, 16], higher routes harder toward held experts; the flag alone = the\n"
 "                       model's own value (docs/configuration).  Default off (exact)\n"
-"  --route-prior-tools X  DeepSeek-V4.1, with --route-prior: the prior while a reply writes its tool\n"
+"  --route-prior-tools X  models that take it, with --route-prior: the prior while a reply writes its tool\n"
 "                       calls (from the first DSML marker to the turn's end), X in [0, 16]; 0 routes as\n"
 "                       the model.  Default: --route-prior's.  Two nodes: the master's decides (anaelith)\n"
 "  --route-prior-answer X  ... and after the thinking block (the answer), X in [0, 16].  Default:\n"

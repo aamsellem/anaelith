@@ -26,7 +26,7 @@ struct RouterArgs {
     float prior = 0.0f;
     ResidentTabs held;
     /// Optional, device, one per token: the prior of each token's row in place of `prior` (a window of conversations in
-    /// different phases, deepseek41's --route-prior-tools / --route-prior-answer). Read with `held` like `prior`; a row's
+    /// different phases: --route-prior-tools / --route-prior-answer). Read with `held` like `prior`; a row's
     /// prior of 0 chooses as the plain router does.
     const float* prior_rows = nullptr;
 };
