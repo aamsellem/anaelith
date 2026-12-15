@@ -47,16 +47,18 @@ int weights(Context& context) {
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
     const int64_t i8_lo = o.node_worker() ? o.node_cut : 0;   // a two-node run's worker: the layers from the cut, as a later stage's card
     const bool i8_out = i8_lo == 0;                            // the tensors outside a layer go with the first stage
-    uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
+    uint64_t dense_bytes = 0, mtp_bytes = 0;
+    basalt::core::NativeHead::Form head_form;
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
     const bool planned =
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
-        basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err) &&
+        basalt::core::NativeHead::plan_form(o.native_shards, *context.model_file, head_form, err) &&
         (o.mtp.empty() || o.spec < 2 ||
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
+    const uint64_t head_bytes = head_form.bytes();
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;

@@ -220,6 +220,8 @@ bool Session::init_card(int card, std::string& err) {
     constexpr int W = kMaxWindow;
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
     // the drafter's feature rows on every card whose target layers tap them
+    // (and the fork's: the head's quantized inputs beside the logits, for the proxy head's exact recompute and a
+    // two-node worker's stash); DsModel::session_rows_bytes counts the same three for the KV floor and --gpu-plan
     const uint64_t logits_b = card == head_ ? ((uint64_t) g_.n_vocab * W * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
     const uint64_t head_q8_b = card == head_ ? ((uint64_t) kernels::native_q8_1_bytes((int) n, W) + 255) & ~(uint64_t) 255 : 0;
     const uint64_t dfeat_b = drafter_ ? (uint64_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float) : 0;
@@ -522,6 +524,14 @@ std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::stri
     auto s = std::make_unique<Session>(model);
     if (!s->init(err)) return nullptr;
     return s;
+}
+
+uint64_t DsModel::session_rows_bytes(int card, bool logits_only) const {
+    const bool head = card == head_card();
+    const uint64_t logits = head ? ((uint64_t) geo().n_vocab * kMaxWindow * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
+    // the fork's head_q8_ rows (Session::init_card) beside the logits
+    const uint64_t head_q8 = head ? ((uint64_t) kernels::native_q8_1_bytes((int) geo().n_embd, kMaxWindow) + 255) & ~(uint64_t) 255 : 0;
+    return logits + head_q8 + (logits_only || !tiers().draft ? 0 : dspark_feature_bytes(pack()));
 }
 
 }  // namespace basalt::models::deepseek41

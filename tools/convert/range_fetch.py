@@ -191,12 +191,14 @@ def gguf_plan(g: GGUFFile, size: int, only: str | None = None, skip: str | None 
 
 
 def basalt_sections(head: bytes) -> dict[str, tuple[int, int, bytes]]:
-    magic, _version, n, _file_bytes, _ = HEADER.unpack_from(head, 0)
+    magic, _version, n, _file_bytes, *rest = HEADER.unpack_from(head, 0)
     if magic != MAGIC:
         raise FetchError("not a .basalt model file")
+    if rest[0] or rest[1]:    # part, extra parts (.basalt v3): the offsets below are inside one file only
+        raise FetchError("a .basalt pack in parts: fetch its parts as plain files")
     out = {}
     for i in range(n):
-        name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        name, off, size, digest, *_ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
         out[name.rstrip(b"\0").decode()] = (off, size, digest)
     return out
 
