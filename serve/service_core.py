@@ -375,6 +375,7 @@ class ServiceCore:
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
+        self.tools_min_effort: str | int | None = None   # effort of a request with tools that turns thinking off (None: as asked)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.crash_resume = 0                            # an engine that dies mid-request is restarted and the answer
                                                          # resumed after its written tokens, up to N times (0: off)

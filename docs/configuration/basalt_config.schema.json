@@ -101,6 +101,7 @@
     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
+    "tools-min-effort": {"type": ["string", "number"], "description": "a request that offers tools and turns thinking off (effort none, enable_thinking false) runs with this effort instead: low, medium, high, max, or a number 1-100 where the model takes one. For a model whose tool calls need some thinking to be well formed; a forced call (tool_choice required or a named tool) is left as asked. Off when not set (anaelith)"},
     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
     "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row; `0` turns it off."},
     "crash-resume": {"type": ["string", "number"], "description": "when the engine dies during a request, restart it and resume the answer after the tokens already written, up to N times per request (0 = off: the request ends with an error)"},

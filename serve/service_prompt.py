@@ -120,11 +120,18 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
+    def tools_effort(self, tools, kwargs: dict, force=None) -> dict:
+        """--tools-min-effort: a request that offers tools with thinking off thinks at that effort instead. A forced
+        call keeps its kwargs: the server writes the call's opening itself."""
+        if self.tools_min_effort is None or not tools or force or kwargs.get("enable_thinking", True) is not False:
+            return kwargs
+        return {**{k: v for k, v in kwargs.items() if k != "enable_thinking"}, **effort_kwargs(self.tools_min_effort)}
+
     def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
         text around them as the reference processor's are."""
-        kwargs = self.thinking_kwargs(kwargs)
+        kwargs = self.tools_effort(tools, self.thinking_kwargs(kwargs))
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
@@ -193,7 +200,7 @@ class ServicePrompt:
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
-        kwargs = self.thinking_kwargs(kwargs)
+        kwargs = self.tools_effort(tools, self.thinking_kwargs(kwargs), force)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
         except BaseException:

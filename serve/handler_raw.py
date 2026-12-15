@@ -290,8 +290,8 @@ class RawRoutes:
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
         messages, tools, kw = openai_to_messages(req)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
-        prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        prompt = self.svc.render_text(messages, tools, self.svc.tools_effort(tools, self.svc.thinking_kwargs(kw), force))[0]
         self._json(200, {"prompt": prompt})
 
     def _count_tokens(self, req):
