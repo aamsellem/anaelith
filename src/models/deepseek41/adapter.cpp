@@ -85,6 +85,17 @@ public:
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (model::parse_route_flag(a, args, o.route, code)) {}
+        else if (a == "--route-prior-tools" || a == "--route-prior-answer") {
+            // read by the sessions (Session::route_phases): a decode window's prior by where the reply stands
+            const std::string v = args.next(a.c_str());
+            char* end = nullptr;
+            const double x = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !(x >= 0.0 && x <= 16.0)) {
+                basalt::log::error("basalt deepseek41", "%s %s: a number in [0, 16]", a.c_str(), v.c_str());
+                code = 2;
+            }
+            ::setenv(a == "--route-prior-tools" ? "BASALT_ROUTE_PRIOR_TOOLS" : "BASALT_ROUTE_PRIOR_ANSWER", v.c_str(), 1);
+        }
         else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
         else if (a == "--prompt-cache-every") o.prompt_cache_stride = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }

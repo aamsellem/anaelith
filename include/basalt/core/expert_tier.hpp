@@ -382,6 +382,14 @@ public:
     void publish_held(cudaStream_t stream);
     /// `layer`'s held table as the routing kernels read it (empty without route_lossy()).
     kernels::ResidentTabs held_tabs(int layer) const;
+    /// The most rows a window's priors (publish_priors) hold.
+    static constexpr int kPriorRows = 1024;
+    /// A decode window whose rows route with priors of their own (kernels::RouterArgs::prior_rows): `n` of them go out on
+    /// `stream` when they differ from the last ones published, and the device row comes back (null without route_lossy(),
+    /// or past kPriorRows). The routers read it in the window's stream order, like the held table.
+    const float* publish_priors(const float* priors, int n, cudaStream_t stream);
+    /// The device row publish_priors writes (null without route_lossy()).
+    const float* prior_rows() const { return prior_dev_; }
     /// The tail skip's counters (basalt/kernels/route_lossy.hpp), device; null without route_lossy().
     unsigned long long* route_counts() const { return route_counts_; }
     /// n_embd zeros on the main card: the output row of a dropped entry.
@@ -629,6 +637,9 @@ private:
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    float* prior_dev_ = nullptr;             ///< [kPriorRows] a window's rows' priors (device), publish_priors
+    float* prior_pin_ = nullptr;             ///< its staging (pinned host)
+    std::vector<float> prior_pub_;           ///< what was published last (NaN: never)
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

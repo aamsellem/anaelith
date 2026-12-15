@@ -284,13 +284,13 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
 template <bool kPrior>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                     ResidentTabs held, float prior) {
+                                     ResidentTabs held, float prior, const float* __restrict__ prior_rows) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ SelectScratch sh;
     const int t = blockIdx.x;
     router_select_token<kPrior>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, ids + (size_t) t * k,
-                                weights + (size_t) t * k, sh, held, prior);
+                                weights + (size_t) t * k, sh, held, kPrior && prior_rows ? prior_rows[t] : prior);
 }
 
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
@@ -518,9 +518,9 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
-    if (a.prior > 0.0f && a.held.n > 0)
+    if ((a.prior > 0.0f || a.prior_rows != nullptr) && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, a.prior);
+                   (int) a.gate, ids, weights, a.held, a.prior, a.prior_rows);
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
@@ -529,7 +529,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
                    (int) a.gate, ids, weights);
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f);
+                   (int) a.gate, ids, weights, a.held, 0.0f, (const float*) nullptr);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

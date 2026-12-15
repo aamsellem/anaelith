@@ -29,6 +29,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
+#include "models/deepseek41/route_phases.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/window_clock.hpp"
@@ -39,11 +40,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
@@ -229,6 +232,7 @@ public:
             pred_budget_ = b != nullptr ? std::max(0, std::atoi(b)) : 0;
             pred_k_ = k != nullptr ? std::atoi(k) : 0;   // (the pack's own count once the geometry is read, below)
         }
+        if (node_ != 2) route_phases_init();   // a worker routes with the prior each window's frame names
         cs_[(size_t) 0].dev = m_.card_device(0);
         if (split_) {
             cs_[(size_t) 1].dev = m_.card_device(1);
@@ -689,6 +693,7 @@ public:
         // a two-node master reads a short prompt through its windows (opening the chunks' path on both nodes takes about
         // as long as six windows), and any prompt with BASALT_NODE_PROMPT=windows; the others take the chunks' path below
         // on both nodes (node_prompt_open)
+        rp_track_.read_from(r.pos);
         if (node_ == 1 && (node_prompt_windows_ || std::max(r.total_tokens, r.n_tokens) <= kNodeWindowPrompt)) {
             in_prompt_ = r.more;
             std::string err;
@@ -718,6 +723,12 @@ public:
             const int prev_plan = reopen_plan_;
             const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
             reopen_plan_ = 0;
+            // two nodes, a read between other conversations' windows: the tier stays (borrow_for_between)
+            static const bool keep_between = [] {
+                const char* e = std::getenv("BASALT_BETWEEN_TIER");
+                return !(e != nullptr && std::string(e) == "lend");
+            }();
+            bool keep = node_ != 0 && keep_between && r.between && plan_tokens >= kLendTierTokens;
             // a final short tail after a yield boundary runs decode windows on the whole tier
             // instead of reopening a prompt workspace just for a handful of tokens
             const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
@@ -736,9 +747,17 @@ public:
                                       r.total_tokens, plan_tokens, r.more ? 1 : 0, plan_tokens <= prefillp::kShortPrompt ? 1 : 0, prefill_ ? 1 : 0);
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) lend_tiers();
+                if (plan_tokens >= kLendTierTokens && !keep) lend_tiers();
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+                if (keep && !prefill_ && !borrow_for_between(std::min(std::max(r.n_tokens, prefillp::kMinChunk), prefillp::kGridChunk))) {
+                    if (lend_log) basalt::log::info("basalt stq", "a read between windows could not borrow its room: the tier is lent");
+                    prefill_.reset();
+                    keep = false;
+                    between_kept_ = false;
+                    if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+                    lend_tiers();
+                }
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                     // a long context's caches left no room: a short prompt/tail runs decode windows
                     // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -805,6 +824,8 @@ public:
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
                 if (!r.more) {
                     close_prompt_path();
+                } else if (r.between && between_kept_) {   // the windows run beside the kept workspaces (borrow_for_between)
+                    reopen_plan_ = plan_tokens;
                 } else if (r.between) {   // the windows run on the whole tier between the chunks
                     reopen_plan_ = plan_tokens;
                     close_prompt_path(/*reset_prompt=*/false);
@@ -1431,6 +1452,7 @@ protected:
     // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
     // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
+        end_kept_read();
         const int T = r.n_tokens;
         if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
             err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -1447,6 +1469,7 @@ protected:
     bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override {
         if (node_ == 1 && !pipe_chain_) m_.node_enter(this);
         if (chain_.pending) node_chain_drop();   // (a window run ahead that the server did not ask for)
+        end_kept_read();
         const int T = r.n_tokens;
         if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
             err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -2432,6 +2455,7 @@ private:
         h.has_sampling = r.sampling ? 1 : 0;
         h.pos = r.pos;
         h.chain = pipe_chain_ ? 1 : 0;
+        h.rprior = rp_win_;   // < 0: the worker's own --route-prior
         std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
         if (drafter_)
             for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
@@ -2482,6 +2506,7 @@ private:
         h.hist_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
         h.has_sampling = r.sampling ? 1 : 0;
         h.pos = r.pos;
+        h.rprior = rp_win_;   // < 0: the worker's own --route-prior
         std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
         if (drafter_)
             for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
@@ -2677,6 +2702,8 @@ public:
         }
         node_tok_.resize(T);
         node_hist_.resize(T * (size_t) h.hist_len);
+        rp_win_ = std::isfinite(h.rprior) && h.rprior <= 16.0f ? h.rprior : -1.0f;   // the master's prior for the window
+        end_kept_read();
         kernels::SamplerParams sp{};
         std::string le;
         if (!link.recv_body(node_tok_.data(), T * sizeof(int32_t), le) || (h.has_sampling && !link.recv_body(&sp, sizeof sp, le)) ||
@@ -2929,6 +2956,8 @@ public:
     // (worker) This conversation's side of a window's start, as node_stage1's for one: its request, the history, the Engram
     // reads, the head card's staging. False with `err` when the window is refused.
     bool node_begin(const NodeWin& h, model::DecodeRequest& r, int32_t* next, std::string& err) {
+        rp_win_ = std::isfinite(h.rprior) && h.rprior <= 16.0f ? h.rprior : -1.0f;   // the master's prior for the window
+        end_kept_read();
         r = model::DecodeRequest{};
         r.tokens = node_tok_.data();
         r.n_tokens = h.T;
@@ -3096,7 +3125,7 @@ private:
     bool make_prefill_fit(int tokens, std::string& err) {
         // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
         void*& holder = m_.short_prompt_holder();
-        if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
+        if (holder && holder != this) static_cast<Session*>(holder)->release_prompt_for_other();
         const prefillp::Dims d = m_.prompt_dims();
         // what every card holds is what the chunk gets: a split sizes to the tighter card
         uint64_t free_b = ~0ull, total_b = 0;
@@ -3198,6 +3227,72 @@ private:
         return false;
     }
 
+    // --route-prior-tools / --route-prior-answer (adapter.cpp): the marks a reply's phases start at, from the pack's vocabulary
+    void route_phases_init() {
+        const char* ea = std::getenv("BASALT_ROUTE_PRIOR_ANSWER");
+        const char* et = std::getenv("BASALT_ROUTE_PRIOR_TOOLS");
+        if (!(ea && *ea) && !(et && *et)) return;
+        std::vector<uint8_t> vj;
+        std::string e;
+        if (!m_.pack().file.read("tokenizer/vocab.json", vj, e)) {
+            basalt::log::warn("basalt deepseek41", "--route-prior-tools/-answer off: the pack's vocabulary cannot be read (%s)", e.c_str());
+            return;
+        }
+        rph_ = routeph::read_config(std::string_view((const char*) vj.data(), vj.size()), g_.n_vocab, ea, et);
+        static bool told = false;
+        if (!rph_.on()) {
+            if (!told) basalt::log::warn("basalt deepseek41", "--route-prior-tools/-answer off: the vocabulary has no </think> or DSML marker");
+            told = true;
+            return;
+        }
+        if (!told)
+            basalt::log::info("basalt deepseek41", "route-prior by phase: answer %g, tool calls %g (marks %d %d %d; < 0: --route-prior's)",
+                              (double) rph_.answer, (double) rph_.tools, rph_.think_open, rph_.think_close, rph_.dsml);
+        told = true;
+    }
+    // The window at `pos` (its first token `anchor`): where this conversation's reply stands, and the prior its rows take
+    void route_phase_at(int64_t pos, int32_t anchor) {
+        if (!rph_.on()) return;
+        rp_track_.at_window(rph_, hist_.data(), (int64_t) hist_.size(), pos, anchor);
+        rp_win_ = rp_track_.prior(rph_);
+    }
+    // A read between other conversations' windows keeps the VRAM tier (BASALT_BETWEEN_TIER=lend: lent whole, as before):
+    // it borrows the room a chunk of `chunk` tokens needs from the tier's copies (ExpertTier::lend), and its workspaces
+    // stay until its last chunk, so the windows between its chunks find the tier as they left it. Lending the whole tier
+    // for each chunk made those windows run on an empty tier (2.8 tokens/s beside a 108K-token read on two Olares Ones).
+    bool borrow_for_between(int chunk) {
+        const prefillp::Dims d = m_.prompt_dims();
+        const uint64_t need = prefillp::chunk_bytes(d, chunk, chunk) + prefillp::kMargin;
+        std::string te;
+        for (int c = clo_; c < chi_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te);
+            if (!tc || !tc->partial_lend() || !tc->lend(need)) return false;
+        }
+        std::string e2;
+        if (!make_prefill_fit(chunk, e2)) return false;
+        between_kept_ = true;
+        m_.short_prompt_holder() = this;   // another session's read takes them back first (release_prompt_for_other)
+        static bool told = false;
+        if (!told)
+            basalt::log::info("basalt deepseek41", "a read between other conversations' windows keeps the VRAM tier: %llu MiB of its copies lent, chunks of %d",
+                              (unsigned long long) (need >> 20), chunk);
+        told = true;
+        return true;
+    }
+    // Another session needs the prompt workspaces: this one's go, a short read's or a read's kept between windows.
+    void release_prompt_for_other() {
+        if (between_kept_) {
+            close_prompt_path(/*reset_prompt=*/false);
+            return;
+        }
+        release_short_prompt();
+    }
+    // This conversation decodes again: a read kept open between windows ended without its last chunk (it gave way).
+    void end_kept_read() {
+        if (between_kept_) close_prompt_path(/*reset_prompt=*/false);
+    }
+
     // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
     void lend_tiers() {
         std::string te;
@@ -3221,6 +3316,8 @@ private:
         for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
+        if (between_kept_ && m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        between_kept_ = false;
         std::string e;
         for (int c = clo_; c < chi_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -3291,7 +3388,7 @@ private:
         }
     }
     void release_short_prompt() {
-        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        if (m_.short_prompt_holder() == this && !between_kept_) m_.short_prompt_holder() = nullptr;
         if (!short_prompt_) return;
         for (int c = clo_; c < chi_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
@@ -3300,6 +3397,10 @@ private:
     // A short read's workspaces stay for the next one: the tier planned for them.
     void close_prompt_path(bool reset_prompt = true) {
         if (reset_prompt) in_prompt_ = false;
+        if (between_kept_) {
+            between_kept_ = false;
+            if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        }
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
@@ -3705,6 +3806,8 @@ private:
         if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
             ra.held = lossy_->held_tabs(il - m_.tier_lo((int) m_.card_of(il)));   // the card's tier knows its layers from 0
             ra.prior = lossy_->route_prior();
+            // with the phases on, always the device row (the head graphs keep what they were captured with)
+            ra.prior_rows = rph_.on() ? lossy_->prior_rows() : nullptr;
         }
 
         // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
@@ -3892,6 +3995,7 @@ private:
         hist_.resize((size_t) pos);
         hist_.insert(hist_.end(), tokens, tokens + T);
         kv_valid_ = (int64_t) hist_.size();
+        route_phase_at(pos, tokens[0]);
         if (!m_.pack().engram.layers.empty() && from < T) {
             engram_issue(tokens + from, T - from, pos + from, from, 1, true);
             engram_issue(tokens + from, T - from, pos + from, from, 1, false);
@@ -3922,6 +4026,18 @@ private:
         ra.weight_scale = g_.weight_scale;
         std::string err;
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
+        // each conversation's rows route with its own prior when one names it (--route-prior-tools / -answer, or the
+        // master's frame on a worker); else every row takes the tier's, as before
+        bool rows_prior = false;
+        if (lossy_) {
+            for (int i = 0; i < v.n; ++i) rows_prior |= seg(i)->rp_win_ >= 0.0f;
+            if (rows_prior) {
+                rp_rows_.resize((size_t) R);
+                for (int i = 0; i < v.n; ++i)
+                    std::fill_n(rp_rows_.begin() + (long) row0(i), rows(i), seg(i)->rp_win_ >= 0.0f ? seg(i)->rp_win_ : lossy_->route_prior());
+                rows_prior = lossy_->publish_priors(rp_rows_.data(), R, stream_) != nullptr;
+            }
+        }
         const int32_t* wpos[2] = {nullptr, nullptr};
         const bool lp = lprof_ && node_ != 0 && v.n == 1;
         if (lp) {
@@ -3939,6 +4055,7 @@ private:
                 set_card(head_);
                 st = stream_;
                 if (lossy_) lossy_->publish_held(stream_);
+                if (lossy_ && rows_prior) rows_prior = lossy_->publish_priors(rp_rows_.data(), R, stream_) != nullptr;
                 if (drafter_ && drafter_card_ == head_)
                     for (int i = 0; i < v.n; ++i)
                         if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
@@ -4031,6 +4148,7 @@ private:
             if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
                 ra.held = lossy_->held_tabs(il - m_.tier_lo((int) m_.card_of(il)));   // the card's tier knows its layers from 0
                 ra.prior = lossy_->route_prior();
+                ra.prior_rows = rows_prior ? lossy_->prior_rows() : nullptr;
             }
             router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
             if (lossy_ && lossy_->route_tail_skip() > 0)
@@ -4284,6 +4402,12 @@ private:
         }
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
         if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
+        if (rph_.on() && lossy_) {   // the window's prior, every row (--route-prior-tools / -answer)
+            if (pos <= (int64_t) hist_.size()) route_phase_at(pos, tokens[0]);
+            rp_rows_.assign((size_t) T, rp_win_ >= 0.0f ? rp_win_ : lossy_->route_prior());
+            lossy_->publish_priors(rp_rows_.data(), T, stream_);
+            if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_priors(rp_rows_.data(), T, cs_[(size_t) head_].stream);
+        }
         const bool graphs =
             dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
         fused_ = graphs;
@@ -4682,6 +4806,11 @@ private:
     float *d_typ_p_ = nullptr, *h_typ_p_ = nullptr;     // each row's chance of its draft
     int typ_n_ = 0;                                     // rows probed in the window being drawn
     uint64_t typ_forced_ = 0, typ_rows_ = 0, typ_windows_ = 0;
+    routeph::Config rph_;            // --route-prior-tools / -answer and the vocabulary's marks (route_phases_init)
+    routeph::Tracker rp_track_;      // where this conversation's reply stands
+    float rp_win_ = -1.0f;           // the prior this conversation's rows route with in the window (< 0: the tier's)
+    std::vector<float> rp_rows_;     // a window's rows' priors, host (ExpertTier::publish_priors)
+    bool between_kept_ = false;      // a read between other conversations' windows holds its workspaces (borrow_for_between)
     double typ_nll_ = 0.0;        // the kept-by-chance drafts' -log p, summed: what the reply's distribution moved by
     float typ_p_ = 0.0f;          // the chance asked of the window being drawn
     bool typ_closed_ = false;     // the request's closing tag has been among a window's tokens: the answer is drawn exactly

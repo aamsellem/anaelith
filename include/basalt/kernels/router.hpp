@@ -25,6 +25,10 @@ struct RouterArgs {
     /// weights stay the unbiased s of the chosen, normalised as above.  0 = the plain router, bit for bit.
     float prior = 0.0f;
     ResidentTabs held;
+    /// Optional, device, one per token: the prior of each token's row in place of `prior` (a window of conversations in
+    /// different phases, deepseek41's --route-prior-tools / --route-prior-answer). Read with `held` like `prior`; a row's
+    /// prior of 0 chooses as the plain router does.
+    const float* prior_rows = nullptr;
 };
 
 /// logits = gate . x (fp32, gate row-major [n_expert][n_embd]); s = the gate function of the logit; the top-k of s + bias

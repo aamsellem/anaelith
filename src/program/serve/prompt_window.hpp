@@ -72,11 +72,23 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
     return false;
 }
 
-/// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
+/// The decoding conversations' time between two prompt chunks, as a share of the chunk's: BASALT_READ_DECODE_SHARE
+/// (0.05 .. 8, default 0.5).
+inline double read_decode_share() {
+    static const double share = [] {
+        const char* e = std::getenv("BASALT_READ_DECODE_SHARE");
+        const double v = e != nullptr && *e ? std::atof(e) : 0.5;
+        return v >= 0.05 && v <= 8.0 ? v : 0.5;
+    }();
+    return share;
+}
+
+/// Between two prompt chunks, run at least one ready window. Start another while less than the share of the chunk time
+/// (read_decode_share, half by default) has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
     const auto start = Clock::now();
-    const auto budget = (start - chunk_start) / 2;
+    const auto budget = std::chrono::duration_cast<typename Clock::duration>((start - chunk_start) * read_decode_share());
     do {
         if (!ready()) break;
         if (!next()) return false;

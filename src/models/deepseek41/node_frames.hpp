@@ -47,7 +47,10 @@ struct NodeWin {
     int32_t chain;
     /// The drafts the master's drafter drew for rows 0 .. n_drawn-1 (speculative sampling): their ids and proposals follow
     /// the frame's other parts, and the worker's sampler keeps each by min(1, p/q) instead of comparing it with its own draw.
-    int32_t n_drawn, pad;
+    int32_t n_drawn;
+    /// The prior the window's routers take on the worker (the master's --route-prior-tools / -answer by the reply's phase);
+    /// below 0 the worker's own --route-prior.
+    float rprior;
 };
 /// A window of several conversations, as the split pipeline's stage 0 ran them side by side: `n` NodeWin follow, then each
 /// conversation's own parts in a window frame's order (tokens, sampling, histories, drawn drafts), then the hand-off of all
