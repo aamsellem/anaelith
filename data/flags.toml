@@ -279,8 +279,8 @@ more-samplers.help = "--serve: a request may set tfs, typ, top_a, xtc, dyna and 
 kv-pool.flag = {value = "on|full|N", type = "custom", default = "on"}
 kv-pool.help = "a model with a KV pool backs every slot's cells from it, each slot reaching the whole\n--max-context. on (default): the pool grows as conversations grow and shrinks as they\nend. N: the KV of N tokens is allocated at start and held, a floor: above it the\npool grows and shrinks as with on, back down to N and no lower (N: a count, 300000, 300k\nor 1M; k is x1000, M is x1000000). full: the floor is --max-running x --max-context, all\nallocated at start and never trimmed. A start whose floor does not fit is refused with\nthe largest N that does. --max-context still caps each conversation."
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
-mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
-mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+mtp-max-t.help = "cap the drafter's own windows at M tokens (0 = --spec, at most 8; longer windows\ncome from prompt lookup, up to --spec)"
+mtp-max-t.doc = {type = "integer", default = "0 (`spec`, at most 8)", text = "Flash-Next only. Caps the drafter's own windows; prompt-lookup windows reach `spec`."}
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}

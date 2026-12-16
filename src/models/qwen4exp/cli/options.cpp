@@ -159,8 +159,12 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
+    // A drafter's own windows stay at 8 rows or fewer (a build with -DBASALT_VERIFY_MAX_T past 8 and a wide --spec):
+    // past 8 its guesses rarely hold and the wider windows cost more than they keep, while a long prompt-lookup copy
+    // still fills every row (Qwen4 on a RTX 5090 Laptop, --spec 16: Space Invaders 486 -> 518 t/s, 1-2K-token copies
+    // ~1,000 t/s kept).  --mtp-max-t sets it.
     if (const auto width = lookup_window(o)) {
-        o.mtp_max_t = o.spec;
+        o.mtp_max_t = std::min(o.spec, 8);
         o.spec = *width;
     }
     return no_spec;

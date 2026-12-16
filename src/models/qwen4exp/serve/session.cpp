@@ -474,7 +474,7 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int Session::own_window(const float* chance, int n) const {
-    const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
+    const int cap = e_.S_mtp;   // --mtp-max-t: every drafter's own windows; prompt lookup reaches S
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
