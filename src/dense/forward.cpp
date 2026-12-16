@@ -7,24 +7,30 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     const Geometry& g = m.g;
     const int C = g.conv_channels();
     if (m.n_gdn == 0 || n <= 0) return;
-    cudaMemcpyAsync(st.n_keep, &n, sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    kernels::GdnCommitLayers a;
-    a.state = st.gdn;
-    const WindowScratch& b = m.ws;
-    a.h = b.rec_h + (size_t) st.rec_row * C;
-    a.qkv = b.rec_qkv + (size_t) st.rec_row * C;
-    a.gate = b.rec_gate + (size_t) st.rec_row * g.gdn_v_heads;
-    a.beta = b.rec_beta + (size_t) st.rec_row * g.gdn_v_heads;
-    a.state_stride = st.gdn_floats;
-    a.h_stride = (size_t) m.rows * C;
-    a.gb_stride = (size_t) m.rows * g.gdn_v_heads;
-    a.C = C;
-    a.h_k = g.gdn_k_heads;
-    a.h_v = g.gdn_v_heads;
-    a.n_layers = m.n_gdn;
-    a.n_keep = st.n_keep;
-    a.conv_only = conv_only ? 1 : 0;
-    kernels::gdn_commit_layers(a, s, 64, n);
+    // the commit kernel replays at most kDecMaxT rows: a longer run of kept rows (a window past 16 rows) goes in turns, each
+    // from the state the one before left (the same rows in the same order, so the same bits as one replay)
+    for (int k0 = 0; k0 < n; k0 += kernels::kDecMaxT) {
+        const int k = std::min(n - k0, kernels::kDecMaxT);
+        const size_t row = (size_t) st.rec_row + (size_t) k0;
+        cudaMemcpyAsync(st.n_keep, &k, sizeof(int32_t), cudaMemcpyHostToDevice, s);   // (pageable: staged at the call)
+        kernels::GdnCommitLayers a;
+        a.state = st.gdn;
+        const WindowScratch& b = m.ws;
+        a.h = b.rec_h + row * C;
+        a.qkv = b.rec_qkv + row * C;
+        a.gate = b.rec_gate + row * g.gdn_v_heads;
+        a.beta = b.rec_beta + row * g.gdn_v_heads;
+        a.state_stride = st.gdn_floats;
+        a.h_stride = (size_t) m.rows * C;
+        a.gb_stride = (size_t) m.rows * g.gdn_v_heads;
+        a.C = C;
+        a.h_k = g.gdn_k_heads;
+        a.h_v = g.gdn_v_heads;
+        a.n_layers = m.n_gdn;
+        a.n_keep = st.n_keep;
+        a.conv_only = conv_only ? 1 : 0;
+        kernels::gdn_commit_layers(a, s, 64, k);
+    }
     if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
     else cudaStreamSynchronize(s);   // (more commits than events between two windows: this one lands before the next)
 }
