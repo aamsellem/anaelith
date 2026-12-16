@@ -52,7 +52,7 @@ bool Engine::zero_slot(int b, std::string& e) {
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (&u == &ss || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
+        if (&u == (k == 0 ? &ss : &stages[k - 1]->ss) || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
@@ -673,7 +673,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
-    read_no_split_ = own_table || sp.embd_rows != nullptr || (r.between && peer.valid());
+    read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     // a layer split's later stages read into the slot's own state on their cards too, not their solo session
