@@ -11,6 +11,18 @@ basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 project(basalt VERSION 0.8.0 LANGUAGES C CXX CUDA)
+
+# The widest solo verify window (basalt::kernels::kVerifySegMaxT, qwen4exp): the rows one sequence's window verifies at
+# once. Default 8, the width every measurement and precision claim in docs/ was made at. Compile-time on purpose: the
+# constant sizes CUDA graphs, register tiles and device buffers. The default build does not define it.
+set(BASALT_VERIFY_MAX_T "" CACHE STRING "Widest solo verify window, 8..16 (default 8, the measured width)")
+if(BASALT_VERIFY_MAX_T)
+  if(BASALT_VERIFY_MAX_T LESS 8 OR BASALT_VERIFY_MAX_T GREATER 16)
+    message(FATAL_ERROR "BASALT_VERIFY_MAX_T must be 8..16 (the GDN window kernels take at most 16 rows)")
+  endif()
+  add_compile_definitions(BASALT_VERIFY_MAX_T=${BASALT_VERIFY_MAX_T})
+  message(STATUS "solo verify window widened to ${BASALT_VERIFY_MAX_T} rows (8 is the only measured width)")
+endif()
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)

@@ -26,8 +26,19 @@ inline constexpr int kVerifyMaxT = 256;
 /// The routed entries (rows x top-k) one window's device plan takes (resident_plan).
 inline constexpr int kResidentPlanEntries = 2048;
 /// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
-/// kernels with per-row registers and the GDN window kernels take this many.
-inline constexpr int kVerifySegMaxT = 8;
+/// kernels with per-row registers and the GDN window kernels take this many.  8 unless the build sets
+/// -DBASALT_VERIFY_MAX_T (8..16, CMake's BASALT_VERIFY_MAX_T): a wider solo window lets a drafter's longer proposal be
+/// verified in one window.  Only 8 is measured; the kernels that hold a register row a token for at most
+/// kVerifyTileT rows decline a wider window (it takes their tiled or plain forms).
+#ifndef BASALT_VERIFY_MAX_T
+#define BASALT_VERIFY_MAX_T 8
+#endif
+inline constexpr int kVerifySegMaxT = BASALT_VERIFY_MAX_T;
+static_assert(kVerifySegMaxT >= 8 && kVerifySegMaxT <= 16, "BASALT_VERIFY_MAX_T must be 8..16");
+/// Rows of one tile of the fused kernels that keep a register row (or an MMA column) a token: hc_fused's read, the Q8_0
+/// planes' screened head (q80p_vhead), the QSA query projection's halves (qsa_qproj_half).  Their fast forms take a solo
+/// window only up to this; with the default kVerifySegMaxT every solo window fits.
+inline constexpr int kVerifyTileT = 8;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
 inline constexpr int kMaxBatchSlots = 64;
