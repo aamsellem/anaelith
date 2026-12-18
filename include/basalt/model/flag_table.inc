@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 e372a0323babe78c0085b827f2bf7af697cddf6fdb89904e520dc4892a07f11b
+// table sha256 1bf27d7633dc20ed66daab71b56d3267ba5adb18b026dc433bc99188dfc0ec39
 // models sha256 b5f62f5c641b1975a401feb55af03c74e882632c582e5c3a81cea24f7ff442b1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -26,6 +26,7 @@ BASALT_FLAG(conversation_cache_min_free_mib, "--conversation-cache-min-free-mib"
 BASALT_FLAG(conversation_cache_min_tokens, "--conversation-cache-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_default, "--cvec-default", Choice, false, false, 0x1, 0x0, 0, "on|off", "--cvec-default: on or off, got '{value}'", "basalt")
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
@@ -52,7 +53,7 @@ BASALT_FLAG(diag_tree_verify, "--diag-tree-verify", Switch, false, false, 0xc, 0
 BASALT_FLAG(dmtp_weights, "--dmtp-weights", Choice, false, false, 0x1, 0x0, 0, "bf16|nvfp4", "--dmtp-weights: bf16 or nvfp4", "basalt")
 BASALT_FLAG(draft_experts, "--draft-experts", Int, false, false, 0x42, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(draft_log, "--draft-log", String, false, false, 0x1ff, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(draft_vocab, "--draft-vocab", String, false, false, 0x20, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(draft_vocab, "--draft-vocab", String, false, false, 0x21, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(drafter, "--drafter", Choice, false, false, 0x1, 0x0, 0, "mtp|dflash2|dmtp", "--drafter: mtp, dflash2 or dmtp", "basalt")
 BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")

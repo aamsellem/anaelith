@@ -42,6 +42,9 @@ void dev_expert_plan(const int32_t* ids, int n_ent, int K, const unsigned long l
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);
 
+/// Replicates each token row src[t][0..n_embd) into all kHcMult streams dst[t][s][0..n_embd) (n_embd a multiple of 4).
+void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream);
+
 /// One row pointer per routed expert; a pointer may be device memory or mapped host memory.
 struct RowPtrs {
     const float* p[8];

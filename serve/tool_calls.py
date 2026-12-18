@@ -31,6 +31,8 @@ CALL_END = "</tool_call>"
 
 
 PARAM_END = "</parameter>"
+# Match the raw tool grammar when deciding whether a parameter close is literal.
+_PARAM_GAP = " \t\r\n\v\f"
 FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
@@ -59,10 +61,94 @@ class CallShape:
         return name not in self.given and (self.declared is None or name in self.declared)
 
 
+def _full_close_end(text: str, at: int, close: str = CALL_END) -> int:
+    """For the `</parameter>` at `at`: the index just past the `</function>` and `</tool_call>` (`close`) that follow
+    it (whitespace between), or -1 when the three are not all there."""
+    s = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
+    if not s.startswith(FUNC_END):
+        return -1
+    s = s[len(FUNC_END):].lstrip()
+    return len(text) - len(s) + len(close) if s.startswith(close) else -1
+
+
+def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = CALL_START) -> bool | None:
+    """The output after a whole `</parameter></function></tool_call>`: True when it reaches another whole close
+    before any `<tool_call>` opens. The first close was then text inside the value: a string that holds the three
+    tags on their own lines, whose real end comes later. False for a real end (output that ends, prose that never
+    closes, a next call that opens first); None while the output so far cannot tell."""
+    if not rest.strip():
+        return False if final else None
+    opens = rest.find(opener)
+    at = rest.find(PARAM_END)
+    while at >= 0 and (opens < 0 or at < opens):
+        if _full_close_end(rest, at, close) >= 0:
+            return True
+        at = rest.find(PARAM_END, at + 1)
+    return False if final or opens >= 0 else None
+
+
+def _param_close3(text: str, final: bool = False, name: str | None = None, shape: CallShape | None = None,
+                  close: str = CALL_END, opener: str = CALL_START) -> tuple[int, bool, bool]:
+    """param_close's search -> (at, keep, wait_tags); wait_tags: a -2 can only resolve on a future tag (<tool_call>,
+    </tool_call> or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
+    at = text.find(PARAM_END)
+    fallback = -1
+    depth, counted = 0, 0       # quoted parameters open before `at`; how far the marks were counted
+    while at >= 0:
+        after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
+        for m in _PARAM_MARK.finditer(text, counted, at):
+            depth = depth + 1 if m.group().startswith(PARAM_START) else max(0, depth - 1)
+        counted = at
+        kind = ""               # "wait": undecided; "ok": the call's structure; "odd": structure it cannot take
+        wait_tags = False
+        if after.startswith(PARAM_START):
+            gt = after.find(">")
+            if gt < 0:
+                kind = "wait"
+            elif name is None or after[len(PARAM_START):gt].strip() != name:
+                kind = "ok" if shape is None or shape.follows(after[len(PARAM_START):gt].strip()) else "odd"
+        elif after.startswith(FUNC_END):
+            end = _full_close_end(text, at, close)
+            if end >= 0:
+                # a whole close that another whole close follows before a call opens is text inside the value
+                again = _closes_again(text[end:], final, close, opener)
+                if again is None:
+                    kind, wait_tags = "wait", True
+                elif not again:
+                    kind = "ok"
+            else:
+                tail = after[len(FUNC_END):].lstrip()
+                if not final and (not tail or close.startswith(tail)):
+                    kind = "wait"      # the call's end may still be arriving: what follows it decides
+                elif depth > 0 and tail and not close.startswith(tail):
+                    # the function's end after a quoted parameter may be quoted as well: the call's own is the one
+                    # the call's end follows
+                    kind = "odd"
+                else:
+                    kind = "ok"
+        elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
+            kind = "wait"
+        if kind:
+            if len(_QUOTED_OPEN.findall(text, 0, at)) > text.count(FUNC_END, 0, at):
+                fallback = at if fallback < 0 else fallback
+            elif kind == "wait":
+                return (at, False, False) if final else (-2, False, wait_tags)
+            elif kind == "odd" and depth > 0:
+                fallback = at if fallback < 0 else fallback
+            else:
+                return at, depth > 0 and at > 0 and text[at - 1] != "\n", False
+        at = text.find(PARAM_END, at + 1)
+    # An unclosed quoted function must not hide the enclosing call at end of output.
+    if final:
+        return fallback, False, False
+    return (-2, False, True) if fallback >= 0 else (-1, False, False)
+
+
 def param_close(text: str, final: bool = False, name: str | None = None,
-                shape: CallShape | None = None, close: str = CALL_END) -> tuple[int, bool]:
+                shape: CallShape | None = None, close: str = CALL_END, opener: str = CALL_START) -> tuple[int, bool]:
     """Find the closing tag that ends a parameter's value: the first one the call's structure follows (another
-    parameter or the function's end), with quoted calls and a reopened parameter kept inside the value.
+    parameter or the function's end), with quoted calls, a reopened parameter and a quoted whole call close kept
+    inside the value.
     -> (at, keep). at -1: none yet; -2: a candidate awaiting more output. keep: the tag is the value's own last text.
 
     A value may quote a parameter (`<parameter=limit>25</parameter>`); the tag that closes the quoted one is the
@@ -71,42 +157,16 @@ def param_close(text: str, final: bool = False, name: str | None = None,
     quoted parameter's tag is not the call's own structure, the quoted text goes on: a parameter the function does
     not declare or has already (`shape`), a function end the call's end does not follow.
     `final` falls back to the first structural close. `close`: the call's end as the text spells it."""
-    at = text.find(PARAM_END)
-    fallback = -1
-    depth, counted = 0, 0       # quoted parameters open before `at`; how far the marks were counted
-    while at >= 0:
-        after = text[at + len(PARAM_END):].lstrip()
-        for m in _PARAM_MARK.finditer(text, counted, at):
-            depth = depth + 1 if m.group().startswith(PARAM_START) else max(0, depth - 1)
-        counted = at
-        kind = ""               # "wait": undecided; "ok": the call's structure; "odd": structure it cannot take
-        if after.startswith(PARAM_START):
-            gt = after.find(">")
-            if gt < 0:
-                kind = "wait"
-            elif name is None or after[len(PARAM_START):gt].strip() != name:
-                kind = "ok" if shape is None or shape.follows(after[len(PARAM_START):gt].strip()) else "odd"
-        elif after.startswith(FUNC_END):
-            kind = "ok"
-            tail = after[len(FUNC_END):].lstrip()
-            if depth > 0 and not tail.startswith(close):
-                # the function's end after a quoted parameter may be quoted as well: the call's own is the one the
-                # call's end follows
-                kind = "odd" if tail and not close.startswith(tail) else "ok" if final else "wait"
-        elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
-            kind = "wait"
-        if kind:
-            if len(_QUOTED_OPEN.findall(text, 0, at)) > text.count(FUNC_END, 0, at):
-                fallback = at if fallback < 0 else fallback
-            elif kind == "wait":
-                return (at, False) if final else (-2, False)
-            elif kind == "odd" and depth > 0:
-                fallback = at if fallback < 0 else fallback
-            else:
-                return at, depth > 0 and at > 0 and text[at - 1] != "\n"
-        at = text.find(PARAM_END, at + 1)
-    # An unclosed quoted function must not hide the enclosing call at end of output.
-    return (fallback, False) if final else ((-2, False) if fallback >= 0 else (-1, False))
+    at, keep, _ = _param_close3(text, final, name, shape, close, opener)
+    return at, keep
+
+
+def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
+                    opener: str = CALL_START, shape: CallShape | None = None) -> tuple[int, bool]:
+    """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
+    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
+    at, _, wait_tags = _param_close3(text, final, name, shape, close, opener)
+    return at, wait_tags
 
 
 def param_end(text: str, final: bool = False, name: str | None = None, shape: CallShape | None = None,
@@ -297,14 +357,23 @@ def _decode_param(value: str, schema) -> object:
     if text:
         return None if null and value.strip() == "null" else value
     try:
-        return json.loads(value)
+        decoded = json.loads(value)
     except ValueError:
-        pass
-    # A declared boolean written the Python way (True / False) is the boolean, not the text.
-    t = schema.get("type") if isinstance(schema, dict) else None
-    if (t == "boolean" or (isinstance(t, list) and "boolean" in t)) and value.strip() in ("True", "False"):
-        return value.strip() == "True"
-    return value
+        # A declared boolean written the Python way (True / False) is the boolean, not the text.
+        t = schema.get("type") if isinstance(schema, dict) else None
+        if (t == "boolean" or (isinstance(t, list) and "boolean" in t)) and value.strip() in ("True", "False"):
+            return value.strip() == "True"
+        return value
+    if _string_object_union(schema) and not isinstance(decoded, (dict, str)):
+        # Only a JSON object or quoted string has a typed interpretation in this mixed form.
+        return value
+    return decoded
+
+
+def _may_reopen(schema, value: str) -> bool:
+    """Text may contain a repeated parameter tag; a JSON object may not."""
+    return (schema is None or _text_kinds(schema)[0]
+            or _string_object_union(schema) and not value.lstrip(" \t\r\n").startswith("{"))
 
 
 def _deref(root: dict, schema):
@@ -327,6 +396,46 @@ def _deref(root: dict, schema):
     return schema
 
 
+def _object_text_types(root, schema, depth=0):
+    """Resolve refs in a string-or-object union and collect its leaf types; empty for an ambiguous branch."""
+    schema = _deref(root, schema)
+    if not isinstance(schema, dict) or depth > 16:
+        return schema, set()
+    t = schema.get("type")
+    if t == "object":
+        return schema, {"object"}
+    structural = ("enum", "const", "anyOf", "oneOf", "allOf", "properties", "items")
+    if t == "string" and not any(k in schema for k in structural):
+        return schema, {"string"}
+    if (isinstance(t, list) and "string" in t and all(v in ("string", "object") for v in t)
+            and not any(k in schema for k in ("enum", "const", "anyOf", "oneOf", "allOf"))):
+        return schema, set(t)
+    if t is not None or any(k in schema for k in ("enum", "const", "properties", "items")):
+        return schema, set()
+    for k in ("oneOf", "anyOf", "allOf"):
+        branches = schema.get(k)
+        if not isinstance(branches, list) or not branches or (k == "allOf" and len(branches) != 1):
+            continue
+        found = [_object_text_types(root, b, depth + 1) for b in branches]
+        if all(types for _, types in found):
+            return dict(schema, **{k: [b for b, _ in found]}), set().union(*(types for _, types in found))
+        return schema, set()
+    return schema, set()
+
+
+def _string_object_union(schema) -> bool:
+    _, types = _object_text_types({}, schema)
+    return types == {"string", "object"} and not _text_kinds(schema)[0]
+
+
+def _resolve_mixed_parameter(root, schema):
+    """Resolve nested refs for mixed-parameter decoding, retaining the union's structure."""
+    mixed, types = _object_text_types(root, schema)
+    if types == {"string", "object"} and not _text_kinds(mixed)[0]:
+        return mixed
+    return schema
+
+
 def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
     """The object variants of a oneOf/anyOf union, nested unions flattened."""
     schema = _deref(root, schema)
@@ -346,7 +455,7 @@ def _tool_properties(tool: dict | None) -> dict:
     params = (tool or {}).get("parameters") or {}
     props = params.get("properties") if isinstance(params, dict) else None
     if props or not isinstance(params, dict):
-        return props or {}
+        return {k: _resolve_mixed_parameter(params, v) for k, v in (props or {}).items()}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:
@@ -368,7 +477,7 @@ def _tool_properties(tool: dict | None) -> dict:
                 merged[name] = {"anyOf": cur["anyOf"] + ([value] if value not in cur["anyOf"] else [])}
             else:
                 merged[name] = {"anyOf": [cur, value]}
-    return merged
+    return {k: _resolve_mixed_parameter(params, v) for k, v in merged.items()}
 
 
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
@@ -388,7 +497,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         rest = rest[rest.index(">") + 1:]
         shape.given.add(pname.strip())
         prop = props.get(pname)
-        keep_reopen = prop is None or _text_kinds(prop)[0]
+        keep_reopen = _may_reopen(prop, rest)
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)

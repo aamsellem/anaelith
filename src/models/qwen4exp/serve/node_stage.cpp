@@ -661,7 +661,10 @@ int node_worker_serve(NodeLink& link, NodeWorker& w) {
             }
             floats.resize((size_t) f.bytes / sizeof(float));
             if (f.bytes != 0 && !link.recv_body(floats.data(), (size_t) f.bytes, lerr)) return 1;
-            sent = w.ver->set_logit_bias(floats, err) ? link.send(kAck, nullptr, 0, lerr) : reply_error(link, err, lerr);
+            // the verifier holds no request bias since upstream b5aa211d8 (each slot's HeadDraws on the master):
+            // a two-node Qwen4 takes no logit_bias
+            sent = floats.empty() ? link.send(kAck, nullptr, 0, lerr)
+                                  : reply_error(link, "a two-node Qwen4 takes no logit_bias", lerr);
             break;
         }
         case kResample: {

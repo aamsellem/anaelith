@@ -5,7 +5,7 @@ import json
 import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
-                              ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _tail,
+                              ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _tail,
                               CallShape, param_close, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
 
 
@@ -430,7 +430,7 @@ class OutputParser(CodeTracker):
                     self.sval_started = True
                     self.svstart = self.sp
                 end, keep = (param_close(self.buf[self.svstart:], final=final, name=self.spname, shape=self.sshape,
-                                         close=self.call_close)
+                                         close=self.call_close, opener=self.call_open)
                              if PARAM_END in rest else (-1, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
@@ -451,9 +451,10 @@ class OutputParser(CodeTracker):
                 return out
             elif self.ss == "raw":
                 prop = self.sdeclared.get(self.spname)
-                keep_reopen = prop is None or _text_kinds(prop)[0]
-                end, keep = param_close(rest, final=final, name=self.spname if keep_reopen else None,
-                                        shape=self.sshape, close=self.call_close) if PARAM_END in rest else (-1, False)
+                keep_reopen = _may_reopen(prop, rest)
+                end, keep = (param_close(rest, final=final, name=self.spname if keep_reopen else None,
+                                         shape=self.sshape, close=self.call_close, opener=self.call_open)
+                             if PARAM_END in rest else (-1, False))
                 if end < 0:
                     return out
                 value = rest[:end + (len(PARAM_END) if keep else 0)]

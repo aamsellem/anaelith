@@ -291,6 +291,10 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
+        overlap_fn_ = fn;
+        overlap_ctx_ = ctx;
+    }
     void await_ids(cudaStream_t st, int n_ids);
     // anaelith: the device expert plan (BASALT_DEV_PLAN=1), ops_kernels_routed.cpp
     bool dev_plan_layer(int tl, const ExpertLayer& el);
@@ -375,6 +379,8 @@ private:
     int spec_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
+    bool (*overlap_fn_)(void*) = nullptr;
+    void* overlap_ctx_ = nullptr;
 };
 
 }  // namespace basalt::models::deepseek41
