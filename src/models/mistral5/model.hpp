@@ -116,6 +116,7 @@ public:
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
+    int lookup_rows() const { return lookup_rows_; }   ///< the rows of a prompt-lookup window at most (0: --spec below 2)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
@@ -163,6 +164,7 @@ private:
     MtpWeights mtp_w_;
     bool mtp_ = false;
     int drafts_ = 0;
+    int lookup_rows_ = 0;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;

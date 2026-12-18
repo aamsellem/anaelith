@@ -370,6 +370,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        // prompt lookup: a copy of the context verifies in windows of up to --spec rows (the window's kRows at most);
+        // the MTP keeps its own depth, so --spec above it only lengthens the copies
+        lookup_rows_ = std::min(req.spec, kRows);
     }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
@@ -396,6 +399,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
     slots_ = std::max(1, req.sessions);
     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+    // the longer copies are measured on one slot; batch windows keep the MTP window's rows
+    if (slots_ > 1) lookup_rows_ = 0;
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure).
@@ -420,7 +425,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_) + ", copies up to " + std::to_string(lookup_rows_)).c_str() : "");
     return {};
 }
 

@@ -9,6 +9,7 @@
 // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
+#include <algorithm>
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -129,7 +130,8 @@ public:
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
-    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    // the MTP's drafts and the anchor, or a longer prompt-lookup copy (--spec rows)
+    int max_window() const override { return std::max({1, m_.drafts() + 1, m_.lookup_rows()}); }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
