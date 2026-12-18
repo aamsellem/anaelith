@@ -7,6 +7,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill.hpp"
 
@@ -428,6 +429,7 @@ public:
                     next_T = std::min(cap, next_n);
                 }
             }
+            core::progress_at("deepseek41 prefill: preparing chunk from token", pos0 + off);
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
                        off, hist, next_ptr, next_T)) {
                 sync_streams();   // the layer ticks queued so far still point at this object
@@ -999,6 +1001,7 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = il0; il < il1; ++il) {
+            core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
@@ -1106,7 +1109,7 @@ private:
             cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
             if (live && il + 1 < n_run && !node_.role) {   // the chunk's end is reported by `progress`
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
-                cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
+                DS_CUDA(cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]));
             }
         }
         if (node_.role == 1) {   // a two-node master: the chunk leaves for the worker (the stream is drained there)
@@ -1114,9 +1117,11 @@ private:
         } else {
             for (int c = lo_; c < hi_; ++c) {
                 core::OnDevice here(dev_[c]);
+                core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
                 DS_CUDA(cudaStreamSynchronize(st_[c]));
             }
         }
+        core::progress_at("deepseek41 prefill: finishing chunk from token", pos0);
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {

@@ -104,6 +104,8 @@ int resident_load(Context& context) {
             for (int64_t l = o.node_worker() ? 0 : o.node_cut; l < (o.node_worker() ? o.node_cut : g.n_layers); ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e) gpu_only.emplace_back((int32_t) l, (int32_t) e);
         const auto& rank = stages.empty() ? profile : profile_all;
+        // Only split stages read FileExpertSource device aliases from another card; single/peer read from the main card.
+        src.set_complement_all_devices(!stages.empty());
         if (o.serve) basalt::platform::stop_memory_watchdog();
         // Peer-exclusive victim quota (see #2339): per layer, reserve eligible eviction victims the prompt
         // backing may not consume, so peer promotions keep a cold, unbacked victim available in each layer.

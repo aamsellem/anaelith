@@ -89,6 +89,8 @@ public:
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
+    virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
     /// A guess of the experts layer `il`'s next window routes to (core::ExpertTier::predict); predict_round starts one.
