@@ -119,7 +119,8 @@ public:
             int can = 0;
             if (!node_.role) cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);   // (two nodes: through the staging and the link)
             peer_ = can != 0;
-            if (!peer_ && dev_[0] != dev_[1]) {
+            // two nodes: the link sends the rows from this staging even on one card per node
+            if (node_.role || (!peer_ && dev_[0] != dev_[1])) {
                 if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
                     cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
                     err = "out of pinned memory for the split hand-off";
