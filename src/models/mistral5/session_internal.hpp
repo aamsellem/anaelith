@@ -279,7 +279,7 @@ private:
     double front_ms_ = 0, worker_ms_ = 0, link_ms_ = 0;
     // BASALT_PROMPT_PROF=1: a prompt chunk's time by part (GDP mixer, sparse attention, dense MLP, routed experts, shared
     // expert), measured with events around each, logged at the read's end
-    double prof_ms_[6] = {};
+    double prof_ms_[8] = {};   // gdp's products in, attention, mlp, experts, shared, head, gdp's recurrence, gdp's gate and out
     uint64_t prof_windows_ = 0;
     static bool window_prof();   // BASALT_WINDOW_PROF=1: a decode window's time by part, logged every 500 windows
     void window_prof_log();

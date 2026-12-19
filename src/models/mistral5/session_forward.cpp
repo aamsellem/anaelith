@@ -149,6 +149,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
+    const bool wp = window && window_prof() && segs_.empty();
+    if (wp) prof_mark(0);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -172,8 +174,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }
+    if (wp) prof_mark(6);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);
     mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+    if (wp) prof_mark(7);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -346,9 +350,9 @@ bool Session::window_prof() {
 void Session::window_prof_log() {
     if (++prof_windows_ % 500 != 0) return;
     const double n = 500.0;
-    basalt::log::info("basalt mistral5", "window prof: %.2f rows a window: gdp %.2f ms, attention %.2f, mlp %.2f, experts %.2f, shared %.2f, "
-                      "head %.2f", (double) prof_rows_ / n, prof_ms_[0] / n, prof_ms_[1] / n, prof_ms_[2] / n, prof_ms_[3] / n,
-                      prof_ms_[4] / n, prof_ms_[5] / n);
+    basalt::log::info("basalt mistral5", "window prof: %.2f rows a window: gdp in %.2f ms, recurrence %.2f, gate and out %.2f, attention %.2f, "
+                      "mlp %.2f, experts %.2f, shared %.2f, head %.2f", (double) prof_rows_ / n, prof_ms_[0] / n, prof_ms_[6] / n,
+                      prof_ms_[7] / n, prof_ms_[1] / n, prof_ms_[2] / n, prof_ms_[3] / n, prof_ms_[4] / n, prof_ms_[5] / n);
     prof_rows_ = 0;
     std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
 }
@@ -430,7 +434,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
-        if (prof) prof_mark(b.b.kind == Kind::Gdp ? 0 : 1);
+        if (prof && !(b.b.kind == Kind::Gdp && window && window_prof())) prof_mark(b.b.kind == Kind::Gdp ? 0 : 1);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
