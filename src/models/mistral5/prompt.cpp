@@ -9,6 +9,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -20,6 +21,7 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
+namespace mmq = basalt::prefill::mmq;
 
 namespace {
 
@@ -60,6 +62,7 @@ PromptPath::~PromptPath() {
         cudaSetDevice(prev);
     }
     if (bounce_.host) cudaFreeHost(bounce_.host);
+    delete static_cast<mmq::Context*>(mmq_);
 }
 
 bool PromptPath::open_bounce(std::string& err) {
@@ -111,6 +114,23 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    if (mmq_layers()) {   // a GGUF's expert types: their prompt products on MMQ, its tiles ready before the first read
+        const Geometry& g = m_.geo();
+        if (!mmq::built()) {
+            err = "experts in a GGUF's types need the MMQ prompt path, which this build lacks";
+            return false;
+        }
+        for (int l = 0; l < g.n_moe; ++l) {
+            const bk::NativeExpertLayout& L = m_.expert_layout(l);
+            if (!mmq::fits(L.up_type, g.n_ff_exp) || !mmq::fits(L.d_type, g.n_latent)) {
+                err = "MMQ has no tile for expert layer " + std::to_string(l) + "'s types";
+                return false;
+            }
+            mmq::load(L.up_type, g.n_ff_exp, true);
+            mmq::load(L.d_type, g.n_latent, true);
+        }
+        mmq_ = new mmq::Context();
+    }
     return open_bounce(err);
 }
 
@@ -127,6 +147,8 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+    if (mmq_layers())
+        sum += mmq::q8_bytes(P, LT) + (uint64_t) P * g.n_ff_exp * 4 + mmq::q8_bytes(P, g.n_ff_exp) + (uint64_t) P * 4 + 4 * 256;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -149,6 +171,17 @@ cudaError_t PromptPath::alloc_all() {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    if (mmq_layers()) {
+        mq_a_ = a(mmq::q8_bytes(P, LT));
+        mq_h_ = (float*) a((size_t) P * g.n_ff_exp * 4);
+        mq_h8_ = a(mmq::q8_bytes(P, g.n_ff_exp));
+        mq_ident_ = (int32_t*) a((size_t) P * 4);
+        if (ok) {
+            std::vector<int32_t> id((size_t) P);
+            for (int64_t i = 0; i < P; ++i) id[(size_t) i] = (int32_t) i;
+            ok = cudaMemcpy(mq_ident_, id.data(), (size_t) P * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -178,6 +211,7 @@ void PromptPath::use(int s) {
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    if (!began_ && mmq_layers()) fit_ = kMmqChunk;   // MMQ experts: FP32 hidden rows, narrower chunks
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
@@ -286,8 +320,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (pass_cap() > 1)
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -309,7 +341,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
+            dn[(size_t) l * NE + e] = dev + m_.expert_layout(l).down_off;   // its types' layout
         }
     }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
@@ -512,16 +544,60 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
+    lat_f32_ = lat;   // MMQ layers quantize the rows they gather themselves
     mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
+}
+
+// A layer of experts in a GGUF's types on MMQ: the pairs sorted by expert, each pair's latent row gathered as q8_1, the up
+// product into FP32 hidden rows (sorted order), the squared ReLU with the model's clamp, the rows as q8_1 for the down
+// type, the down product to each pair's row of `out` (row r * k + slot).
+void PromptPath::experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const int64_t P = (int64_t) rows * g.n_used;
+    const bk::NativeExpertLayout& L = m_.expert_layout(l);
+    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+    mmq::quantize(lat_f32_, eb_.tok, mq_a_, L.up_type, LT, LT, P, st);
+    mmq::Context& ctx = *static_cast<mmq::Context*>(mmq_);
+    mmq::Product up;
+    up.type = L.up_type;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.n = NE;
+    up.w_ptrs = up_ptrs_ + (size_t) l * NE;
+    up.xq = mq_a_;
+    up.bounds = eb_.bounds;
+    up.ids = mq_ident_;
+    up.total_rows = P;
+    up.max_rows = P;
+    up.opt_rows = std::max<int64_t>(16, P / NE * 2);
+    up.dst = mq_h_;
+    up.ld_dst = F;
+    ctx.run(up, st);
+    relu2(mq_h_, mq_h_, P * F, g.clamp, st);
+    mmq::quantize(mq_h_, nullptr, mq_h8_, L.d_type, F, F, P, st);
+    mmq::Product dn = up;
+    dn.type = L.d_type;
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
+    dn.xq = mq_h8_;
+    dn.ids = eb_.dst;
+    dn.dst = out;
+    dn.ld_dst = LT;
+    ctx.run(dn, st);
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st);
+    if (m_.expert_layout(l).up_type != kTypeMxfp4)
+        experts_mmq(l, ids, rows, out, st);
+    else
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
+                        (int64_t) rows * g.n_used, out, st);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);

@@ -51,6 +51,9 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
+    /// The widest chunk when the experts are in a GGUF's types (Flash's IQ3_XXS and Q3_K): their products run on MMQ,
+    /// whose hidden rows are FP32 between the up and the down product ([pairs][n_ff_exp], 294 MB at 1,024 rows).
+    static constexpr int kMmqChunk = 1024;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -153,6 +156,15 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // experts in a GGUF's types (expert_layout's not MXFP4): MMQ products on q8_1 rows. The latent rows as FP32 (latent()),
+    // their q8_1 copies gathered by pair, the hidden rows FP32 then q8_1, the pairs' identity for the up product's rows.
+    void* mmq_ = nullptr;   // prefill::mmq::Context
+    const float* lat_f32_ = nullptr;
+    void *mq_a_ = nullptr, *mq_h8_ = nullptr;
+    float* mq_h_ = nullptr;
+    int32_t* mq_ident_ = nullptr;
+    bool mmq_layers() const { return !m_.prompt_experts(); }
+    void experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     std::vector<float*> pass_streams_;

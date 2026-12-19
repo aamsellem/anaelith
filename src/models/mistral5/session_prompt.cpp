@@ -16,7 +16,7 @@ namespace basalt::models::mistral5 {
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
     const int E = g_.n_embd;
-    const bool tail = rows <= chunk_from() || !m_.prompt_experts();   // the prompt path runs MXFP4 experts only
+    const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         rows = std::min(kRows, rows);

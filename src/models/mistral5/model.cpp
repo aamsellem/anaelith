@@ -405,7 +405,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if ((int) layouts_.size() <= g.n_moe && (el.gu_type != 39 || el.d_type != 39)) prompt_experts_ = false;
     }
     if (!prompt_experts_)
-        basalt::log::info("basalt mistral5", "experts in a GGUF's types: prompts are read in windows of %d rows", kRows);
+        basalt::log::info("basalt mistral5", "experts in a GGUF's types: a prompt's experts run on MMQ, in chunks of up to %d rows",
+                          PromptPath::kMmqChunk);
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision && node_role_ != 2) {   // the master encodes a picture: the worker takes its rows as the streams
