@@ -375,6 +375,44 @@ read in 11.9 s against 14.1, 239K in 33.8 s against 45.2; an agent's next turn a
 tokens read, 8 of 8. A window takes 4.9 ms on the master, 5.1 ms on the worker and 0.6 ms on the link: the two cards take
 turns, which is what remains to gain. Cuts 14 and 16 land within the noise of 15.
 
+## Mistral 5 Flash
+
+The fourth model: the same engine as Nano's (`src/models/mistral5`), wider (5,632 against 3,072, 92 sublayers, 36 MoE layers
+of 512 experts of 7,168 x 1,536) and too large for one machine in any form: its release is 258 GB. Two Olares Ones hold it
+with its routed experts at about 3 bits a weight.
+
+- **The packs.** `tools/convert/flash_node_pack.py` writes one pack a node from Hugging Face ranges, with no local copy of
+  either source: the trunk's routed experts from a GGUF of the model (the Xylolabs IQ3_XXS set: Q3_K for the first four
+  layers, IQ3_XXS after), each expert a blob [up | down] cut from its two tensors; every other tensor from Mistral's
+  release (BF16 to MXFP8 with one rounding, the release has no FP8 scales of its own), and the MTP block's experts MXFP4 as
+  released. Cut 17: the master's pack is 82.7 GiB, the worker's 93.5 GiB, about 35 minutes each. `BASALT_NODE_PACK_ID`
+  names the pair in the hellos.
+- **What the engine learnt for it**: 32 attention heads (two groups of the 16 the kernel takes, one key and value head), 8
+  indexer heads, the router's bias on the logits, the DeltaProduct's log-decay floor, the MTP block without its shortcut,
+  expert blobs in a GGUF's types (the native expert kernels on the card, the CPU pool beside it, intermediates of up to
+  8,192 values), residual rows of up to 8,192 values, the drafts through the whole draft head (the 2-bit copy stops at
+  4,096).
+- **The drafter's experts** stay out of the worker's tier (`mtp_experts.hpp`): 128 of its 512 on the card, the others
+  nowhere, the set following the drafter's own picks from the pack file. The worker's RAM then holds every expert of its
+  trunk (76.4 GiB), so the card's copies can be lent to a prompt.
+- **A prompt's experts on MMQ** (`PromptPath::experts_mmq`). MMQ decodes an expert's weights once a launch whatever its
+  rows: in chunks of 1,024 rows an expert had 20 rows to its decode and the experts took 96 % of a read. A chunk is now up
+  to 8,192 rows and a layer's experts run in slices of 16,384 pairs (the sorted bounds read back to cut them, the FP32
+  hidden rows of one slice at a time). A 30K-token prompt: 83 to 115 s before, 19.3 s after (1,550 tokens a second);
+  60K in 35 s (1,710). `BASALT_PROMPT_PROF=1` logs a read's time by part.
+- **`BASALT_ROUTE_PRIOR=X`** (opt-in, changes the output; both nodes): a decode window's routers pick as if each expert
+  the card holds had X more on its logit, the weights staying the router's.
+
+Measured on two Olares Ones (context 65,536, `--spec 4`, greedy): exact, a Space Invaders page at 33 to 35 tokens a
+second with 72 % of the lookups on the cards; with a prior of 1, 45 to 51 (58 on a run whose drafts were kept more often)
+with 91 to 96 %, and the same answers on 16 checkable questions and 3 tool calls; a prior of 2 loses drafts (42). A
+window's time with the experts on the card is the dense weights': each node reads about 6.5 GB of them a window, 3.5 GB
+of that the DeltaProduct's input projections (`BASALT_WINDOW_PROF=1`), at about 430 GB/s.
+
+Tried and left out: the copies' shares by layer from the measured misses (72.3 % against 71.3), the MXFP8 window product's
+other block shapes, MTP chains of 5 and 7 drafts (2.1 tokens a window either way), a kernel that keeps a card's clock up
+between its windows (the clock rises, the window does not move: memory-bound).
+
 ## What is not planned
 
 Experts computed on the other machine, or a layer sharded across both: each would cross the link in every layer of every window.
