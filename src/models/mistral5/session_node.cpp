@@ -220,6 +220,7 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
             ++frames;
         }
         if (tier_) tier_->report("node");
+        if (experts_) experts_->report_layers();
     }
 }
 

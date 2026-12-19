@@ -542,7 +542,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         // a node's layers are a slice of the model's: the copies' weights and the profile's rows are the slice's, and the
         // machine's whole RAM is this tier's (the other slice is on the other machine)
         const int lo = node_role_ == 2 ? cut_moe_ : 0;
-        if (lo + layers <= (int) std::size(kLayerSlotWeights))
+        if (full_moe_ + 1 == (int) std::size(kLayerSlotWeights) && lo + layers <= (int) std::size(kLayerSlotWeights))   // Nano's table
             s.layer_weights.assign(std::begin(kLayerSlotWeights) + lo, std::begin(kLayerSlotWeights) + lo + layers);
         s.profile_layers = full_moe_ + (g.mtp_layers > 0 ? 1 : 0);
         s.profile_layer_lo = lo;

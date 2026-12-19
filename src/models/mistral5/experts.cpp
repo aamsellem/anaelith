@@ -72,13 +72,18 @@ struct TierExperts::Impl {
     mutable std::mutex err_mu;
     std::string error;
 
+    void report_layers() {
+        if (lay_look.empty() || lay_look[0] == 0) return;   // where the card's copies are missed: the layers' shares for layer_weights
+        std::string by;
+        for (size_t l = 0; l < lay_look.size(); ++l)
+            by += (l ? " " : "") + std::to_string((int) (1000.0 * (double) lay_miss[l] / (double) std::max<uint64_t>(lay_look[l], 1)));
+        basalt::log::info("basalt mistral5", "experts off the card by layer, per mille of its lookups: %s", by.c_str());
+        std::fill(lay_look.begin(), lay_look.end(), 0);
+        std::fill(lay_miss.begin(), lay_miss.end(), 0);
+    }
+
     ~Impl() {
-        if (!lay_look.empty() && lay_look[0] > 0) {   // where the card's copies are missed: the layers' shares for layer_weights
-            std::string by;
-            for (size_t l = 0; l < lay_look.size(); ++l)
-                by += (l ? " " : "") + std::to_string((int) (1000.0 * (double) lay_miss[l] / (double) std::max<uint64_t>(lay_look[l], 1)));
-            basalt::log::info("basalt mistral5", "experts off the card by layer, per mille of its lookups: %s", by.c_str());
-        }
+        report_layers();
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             stop.store(true, std::memory_order_seq_cst);
@@ -353,6 +358,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 bool TierExperts::off_card() const { return impl_->off; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 const int32_t* TierExperts::held(int l) const { return impl_->d_held + (size_t) l * impl_->n_expert; }
+void TierExperts::report_layers() { impl_->report_layers(); }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;

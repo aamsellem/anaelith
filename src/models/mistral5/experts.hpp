@@ -40,6 +40,8 @@ public:
     /// Layer l's device table of the experts the card holds ([n_expert]: 0 held, -1 not), for a router's prior
     /// (kernels::ResidentTabs). It follows tab(l).
     const int32_t* held(int l) const;
+    /// Logs the experts off the card by layer since the last call (the layers' shares for the copies' weights).
+    void report_layers();
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
     /// placement moved. The doorbell's thread spins from here.
