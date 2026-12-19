@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -129,14 +130,36 @@ std::string Session::kv_pool_line() const {
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
 // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
 // kept rows.
+// two nodes: the master's state is its own regions; the worker's (its blocks' states, the drafter's last row) travels in
+// the checkpoint's head, read off the link on a save and sent back on a restore
+int64_t Session::worker_running_bytes() {
+    if (worker_running_ < 0) {
+        const NodeCall c{0, kNodeCallRunningBytes, 0, 0, 0, 0, 0};
+        int64_t v = -1;
+        if (node_call(c, nullptr, 0, nullptr, 0, nullptr, &v).ok()) worker_running_ = v;
+    }
+    return worker_running_;
+}
+
 size_t Session::running_bytes() const {
-    if (master()) return 0;   // a two-node run keeps no checkpoint yet
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+    return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0) + (master() && worker_running_ > 0 ? (size_t) worker_running_ : 0);
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
-    if (master()) return {model::Status::NotImplemented, "mistral5: a two-node run keeps no checkpoint yet"};
+    if (master()) {
+        const int64_t wb = worker_running_bytes();
+        if (wb < 0) return {model::Status::Error, "mistral5: the worker did not say its running state's size"};
+        if (save) {
+            const NodeCall c{0, kNodeCallRunningSave, 0, 0, 0, 0, pos};
+            std::vector<uint8_t> head;
+            if (model::Result r = node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, true, &head); !r.ok()) return r;
+            if ((int64_t) head.size() != wb) return {model::Status::Error, "mistral5: the worker's running state changed size"};
+            st.head = std::move(head);
+        } else {
+            st.head.assign((size_t) wb, 0);   // the restore's head is the saved one: its size places the regions after it
+        }
+    }
     if (pos < 0) return {model::Status::Error, "mistral5: a negative checkpoint position"};
     std::string err;
     if (save) {
@@ -152,8 +175,14 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    if (master()) {
+        if (!head || worker_running_ < 0) return {model::Status::Error, "mistral5: a checkpoint without the worker's half"};
+        const NodeCall c{0, kNodeCallRunningRestore, 0, 0, 0, 0, pos};
+        const platform::LinkPart p{head, (size_t) worker_running_};
+        if (model::Result r = node_call(c, &p, 1, nullptr, 0, nullptr, nullptr); !r.ok()) return r;
+    }
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -164,7 +193,6 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (master()) return {model::Status::NotImplemented, "mistral5: a two-node run parks no conversation yet"};
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
@@ -179,18 +207,46 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         }))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
     kv.push_back(std::move(k));
+    if (master()) {   // the worker's cells: a second image
+        const NodeCall c{0, kNodeCallCellsSave, 0, 0, 0, 0, positions};
+        std::vector<uint8_t> raw;
+        if (model::Result r = node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, true, &raw); !r.ok()) return r;
+        core::ConversationKv w;
+        w.format = kCellFormat + 1;
+        w.page_size = 1;
+        w.cells = positions;
+        w.head_dim = positions > 0 ? (int64_t) (raw.size() / (size_t) positions) : 0;
+        w.k.resize_for_overwrite(raw.size());
+        if (!w.k.visit(0, raw.size(), [&](uint8_t* p, size_t n, size_t at) {
+                std::memcpy(p, raw.data() + at, n);
+                return true;
+            }))
+            return {model::Status::Error, "mistral5: keeping the worker's cells failed"};
+        kv.push_back(std::move(w));
+    }
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (master()) return {model::Status::NotImplemented, "mistral5: a two-node run parks no conversation yet"};
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
-        kv[0].k.size() < (size_t) positions * (size_t) cs_)
+    if (kv.size() != (master() ? 2u : 1u)) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+    if (model::Result r = restore_local(kv[0], positions); !r.ok() || !master()) return r;
+    if (kv[1].format != kCellFormat + 1 || kv[1].cells != positions) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+    std::vector<platform::LinkPart> parts;
+    (void) kv[1].k.visit(0, kv[1].k.size(), [&](const uint8_t* p, size_t n, size_t) {
+        parts.push_back({p, n});
+        return true;
+    });
+    const NodeCall c{0, kNodeCallCellsRestore, 0, 0, 0, 0, positions};
+    return node_call(c, parts.data(), parts.size(), nullptr, 0, nullptr, nullptr);
+}
+
+model::Result Session::restore_local(const core::ConversationKv& k, int64_t positions) {
+    if (k.format != kCellFormat || k.cells != positions || k.head_dim != cs_ || k.k.size() < (size_t) positions * (size_t) cs_)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
+    if (!k.k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
             return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};

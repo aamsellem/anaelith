@@ -73,7 +73,12 @@ enum : int32_t {
     kNodeCallHistory,    // pos: n tokens follow
     kNodeCallKvBack,     // pos: positions
     kNodeCallKvTrim,     // pos: positions (no answer)
-    kNodeCallLowMemory,  // a: low -> b of the reply: the expert slots
+    kNodeCallLowMemory,  // a: low -> the reply's value: the expert slots
+    kNodeCallRunningBytes,    // -> value: the worker's running state's bytes
+    kNodeCallRunningSave,     // pos -> the running state's bytes
+    kNodeCallRunningRestore,  // pos, the running state's bytes follow
+    kNodeCallCellsSave,       // pos: positions -> their cells' bytes
+    kNodeCallCellsRestore,    // pos: positions, their cells' bytes follow
 };
 struct NodeCall {
     int32_t session, op, a, b, c, pad;
@@ -82,7 +87,7 @@ struct NodeCall {
 struct NodeCallReply {
     int32_t status, token;      // a resample's pick
     int64_t value;              // the low-memory call's expert slots
-    uint64_t floats;            // the floats that follow
+    uint64_t bytes;             // the bytes that follow (floats, or a state's bytes)
     int32_t msg_bytes, pad;     // then the message
 };
 

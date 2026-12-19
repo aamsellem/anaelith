@@ -150,7 +150,8 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    size_t cells_bytes(int64_t positions) const override { return m_.node_role() == 1 ? 0 : (size_t) positions * (size_t) cs_; }
+    // two nodes: the worker holds about as many cells again
+    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_ * (m_.node_role() == 1 ? 2 : 1); }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
@@ -254,8 +255,12 @@ private:
     platform::NodeLink* link(std::string& err);
     model::Result node_decode(const model::DecodeRequest& r);
     model::Result node_prefill(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r);
-    model::Result node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, float* out, uint64_t out_n,
-                            int32_t* token, int64_t* value, bool answer = true);
+    /// `out`: the reply's bytes (at most `out_bytes`; `out_vec` instead: as many as come).
+    model::Result node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,
+                            int32_t* token, int64_t* value, bool answer = true, std::vector<uint8_t>* out_vec = nullptr);
+    int64_t worker_running_ = -1;   // the worker's running state's bytes (asked once)
+    int64_t worker_running_bytes();
+    model::Result restore_local(const core::ConversationKv& k, int64_t positions);
     model::Result node_draft_begin(int32_t anchor, int64_t pos, int n);
     model::Result node_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     /// The streams of a node's rows at the cut go through m_.node_rows(), its row 0 at position node_at_: a master's

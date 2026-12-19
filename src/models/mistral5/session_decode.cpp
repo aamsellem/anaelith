@@ -80,7 +80,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
         if (n < 1) return {model::Status::Error, "mistral5: no rows"};
         const NodeCall c{0, kNodeCallLogprobs, row0, n, top, 0, 0};
         const platform::LinkPart p{picks, (size_t) n * 4};
-        return node_call(c, &p, 1, out, (uint64_t) n * bk::kLogprobStride, nullptr, nullptr);
+        return node_call(c, &p, 1, out, (uint64_t) n * bk::kLogprobStride * 4, nullptr, nullptr);
     }
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
@@ -94,7 +94,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 model::Result Session::copy_logits(int row, float* out) {
     if (master()) {
         const NodeCall c{0, kNodeCallLogits, row, 0, 0, 0, 0};
-        return node_call(c, nullptr, 0, out, (uint64_t) g_.n_vocab, nullptr, nullptr);
+        return node_call(c, nullptr, 0, out, (uint64_t) g_.n_vocab * 4, nullptr, nullptr);
     }
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)

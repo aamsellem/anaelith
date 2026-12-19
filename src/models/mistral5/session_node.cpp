@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace basalt::models::mistral5 {
@@ -348,8 +349,8 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
 }
 
 // One of the head's or the cells' calls: the reply's floats to `out` (at most `out_n`), its token and value when given.
-model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, float* out, uint64_t out_n,
-                                 int32_t* token, int64_t* value, bool answer) {
+model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,
+                                 int32_t* token, int64_t* value, bool answer, std::vector<uint8_t>* out_vec) {
     std::string err;
     platform::NodeLink* l = link(err);
     if (!l) return {model::Status::Error, err};
@@ -362,8 +363,13 @@ model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* pa
     NodeCallReply rep{};
     if (!wait_frame(*l, kNodeCallReply, f, err) || f.bytes < sizeof rep || !l->recv_body(&rep, sizeof rep, err))
         return {model::Status::Error, "mistral5: the link: " + err};
-    if (rep.floats > out_n) return {model::Status::Error, "mistral5: the worker answered more floats than asked"};
-    if (rep.floats > 0 && !l->recv_body(out, (size_t) rep.floats * 4, err)) return {model::Status::Error, "mistral5: the link: " + err};
+    if (out_vec) {
+        out_vec->resize((size_t) rep.bytes);
+        out = out_vec->data();
+        out_bytes = rep.bytes;
+    }
+    if (rep.bytes > out_bytes) return {model::Status::Error, "mistral5: the worker answered more bytes than asked"};
+    if (rep.bytes > 0 && !l->recv_body(out, (size_t) rep.bytes, err)) return {model::Status::Error, "mistral5: the link: " + err};
     std::string msg((size_t) rep.msg_bytes, '\0');
     if (rep.msg_bytes > 0 && !l->recv_body(msg.data(), msg.size(), err)) return {model::Status::Error, "mistral5: the link: " + err};
     if (token) *token = rep.token;
@@ -562,6 +568,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         if (!body(payload.data(), more)) return false;
         model::Result res;
         std::vector<float> out;
+        std::vector<uint8_t> raw;   // a state's or the cells' bytes
         int32_t token = -1;
         int64_t value = 0;
         const size_t mask_words = ((size_t) V + 31) / 32;
@@ -599,12 +606,66 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         case kNodeCallKvBack: res = kv_back(c.pos); break;
         case kNodeCallKvTrim: kv_trim(c.pos); return true;   // no answer
         case kNodeCallLowMemory: res = set_low_memory(c.a != 0, value); break;
+        case kNodeCallRunningBytes: value = (int64_t) running_bytes(); break;
+        case kNodeCallRunningSave:
+        case kNodeCallRunningRestore: {
+            core::RunningState st;
+            const bool save = c.op == kNodeCallRunningSave;
+            res = running_state(c.pos, save, st);
+            if (!res.ok()) break;
+            if (!save && more != st.regions_bytes()) {
+                res = {model::Status::Error, "mistral5: a running state of another size"};
+                break;
+            }
+            if (save) raw.resize(st.regions_bytes());
+            size_t at = 0;
+            for (const core::DeviceRegion& rg : st.regions) {
+                if (save) cudaMemcpyAsync(raw.data() + at, rg.dev, rg.bytes, cudaMemcpyDeviceToHost, stream_);
+                else cudaMemcpyAsync(rg.dev, payload.data() + at, rg.bytes, cudaMemcpyHostToDevice, stream_);
+                at += rg.bytes;
+            }
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                res = {model::Status::Error, "mistral5: copying the running state failed"};
+                raw.clear();
+                break;
+            }
+            if (!save) res = running_restored(c.pos, nullptr);
+            break;
+        }
+        case kNodeCallCellsSave: {
+            std::vector<core::ConversationKv> kv;
+            res = save_cells(kv, c.pos);
+            if (!res.ok()) break;
+            raw.resize(kv[0].k.size());
+            if (!kv[0].k.visit(0, raw.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(raw.data() + at, p, n);
+                    return true;
+                }))
+                res = {model::Status::Error, "mistral5: reading the cells failed"};
+            break;
+        }
+        case kNodeCallCellsRestore: {
+            core::ConversationKv k;
+            k.format = 0x4d35;
+            k.page_size = 1;
+            k.cells = c.pos;
+            k.head_dim = c.pos > 0 ? (int64_t) (more / (size_t) c.pos) : 0;
+            k.k.resize_for_overwrite(more);
+            (void) k.k.visit(0, more, [&](uint8_t* p, size_t n, size_t at) {
+                std::memcpy(p, payload.data() + at, n);
+                return true;
+            });
+            res = restore_local(k, c.pos);
+            break;
+        }
         default: err = "a call this worker does not know"; return false;
         }
-        if (!res.ok()) out.clear();
-        const NodeCallReply rep{(int32_t) res.status, token, value, (uint64_t) out.size(), (int32_t) res.message.size(), 0};
-        const platform::LinkPart parts[3] = {{&rep, sizeof rep}, {out.data(), out.size() * 4}, {res.message.data(), res.message.size()}};
-        return l.send_parts(kNodeCallReply, parts, 3, err);
+        if (!res.ok()) out.clear(), raw.clear();
+        const uint64_t bytes = out.size() * 4 + raw.size();
+        const NodeCallReply rep{(int32_t) res.status, token, value, bytes, (int32_t) res.message.size(), 0};
+        const platform::LinkPart parts[4] = {{&rep, sizeof rep}, {out.data(), out.size() * 4}, {raw.data(), raw.size()},
+                                             {res.message.data(), res.message.size()}};
+        return l.send_parts(kNodeCallReply, parts, 4, err);
     }
     default: err = "a frame of type " + std::to_string(f.type) + " this worker does not know"; return false;
     }
