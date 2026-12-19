@@ -547,6 +547,18 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         s.profile_layers = full_moe_ + (g.mtp_layers > 0 ? 1 : 0);
         s.profile_layer_lo = lo;
         s.ram_whole = true;
+        // BASALT_LAYER_WEIGHTS: the copies' shares by MoE layer of the whole model ("w0,w1,..."), this node's slice of it
+        if (const char* lw = std::getenv("BASALT_LAYER_WEIGHTS"); lw != nullptr && *lw) {
+            std::vector<float> all;
+            for (const char* p = lw; *p;) {
+                char* end = nullptr;
+                const float v = std::strtof(p, &end);
+                if (end == p) break;
+                all.push_back(v);
+                p = *end == ',' ? end + 1 : end;
+            }
+            if ((int) all.size() >= lo + layers) s.layer_weights.assign(all.begin() + lo, all.begin() + lo + layers);
+        }
     } else {
         if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
             s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);

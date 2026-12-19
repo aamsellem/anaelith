@@ -35,6 +35,7 @@ struct TierExperts::Impl {
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
     int32_t *d_held = nullptr, *h_held = nullptr;   // [layer][n_expert]: 0 on the card, -1 off it (a router's prior)
+    std::vector<uint64_t> lay_look, lay_miss;       // [layer] the learned windows' lookups and those off the card
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
@@ -72,6 +73,12 @@ struct TierExperts::Impl {
     std::string error;
 
     ~Impl() {
+        if (!lay_look.empty() && lay_look[0] > 0) {   // where the card's copies are missed: the layers' shares for layer_weights
+            std::string by;
+            for (size_t l = 0; l < lay_look.size(); ++l)
+                by += (l ? " " : "") + std::to_string((int) (1000.0 * (double) lay_miss[l] / (double) std::max<uint64_t>(lay_look[l], 1)));
+            basalt::log::info("basalt mistral5", "experts off the card by layer, per mille of its lookups: %s", by.c_str());
+        }
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             stop.store(true, std::memory_order_seq_cst);
@@ -244,9 +251,12 @@ struct TierExperts::Impl {
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
             int nu = 0;
+            if (lay_look.empty()) lay_look.assign((size_t) n_layers, 0), lay_miss.assign((size_t) n_layers, 0);
             for (int i = 0; i < n; ++i) {
                 const int32_t e = ids[i];
                 if (e < 0) continue;
+                ++lay_look[(size_t) l];
+                lay_miss[(size_t) l] += e < n_expert && !on_card[(size_t) l * n_expert + e];
                 bool seen = false;
                 for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
                 if (!seen) uniq[nu++] = e;
