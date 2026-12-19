@@ -157,7 +157,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 // four k steps, so a row's scores do not depend on the rows beside it.
 // H indexer heads (Nano 4, Flash 8): a 16-row MMA tile holds 16 / H rows of H heads.
 constexpr int kScoreKeys = 128, kScoreWarps = 8;
-template <int H> constexpr int score_rows() { return kScoreWarps * 16 / H; }
+template <int H> __host__ __device__ constexpr int score_rows() { return kScoreWarps * 16 / H; }
 constexpr int kScoreLd = kIdxDim + 16;   // smem bytes a row: 36 words, so a fragment's 32 loads hit 32 banks
 template <int kIdxHeads>
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
