@@ -367,6 +367,7 @@ bool Session::init(std::string& err) {
         return alloc(bytes, k);
     });
     prompt_ = &m_.prompt();
+    if (!feat_open(err)) return false;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

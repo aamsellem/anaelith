@@ -9,6 +9,7 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -51,11 +52,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
+        if (fd_.on) feat_row0_ = (int) (pos0 - fd_.pos0);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi)
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                if (fd_.on) feat_row0_ = (int) (at(s) - fd_.pos0);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         prompt_->hold(false);
@@ -77,6 +80,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+                if (fd_.on) feat_final(w, w.hn, (int) (p0 - fd_.pos0), n);
             }
             if (!m_.mtp()) continue;
             std::vector<int32_t> next((size_t) n);
@@ -101,7 +105,15 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+// BASALT_PROMPT_KEEP=1 (a feature dump's runs: prompt after prompt, a token decoded between them): the path stays open,
+// its buffers and the tier's lend with it, so a read does not pay the lend and the refill of the read before.
+bool Session::prompt_end(std::string& err) {
+    static const bool keep = [] {
+        const char* e = std::getenv("BASALT_PROMPT_KEEP");
+        return e != nullptr && *e == '1';
+    }();
+    return keep || prompt_->end(stream_, err);
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.

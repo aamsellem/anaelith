@@ -59,6 +59,7 @@ bool Session::check(std::string& err) {
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     TierExperts* ex = m_.experts();
+    if (fd_.on) feat_row0_ = (int) (pos0 - fd_.pos0);
     if (!ex->begin_window(stream_, err)) return false;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
@@ -80,7 +81,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
-            } else if (window_prof() || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            } else if (window_prof() || fd_.on || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed();
                 body(w_, rows, head, keys, true);
             } else {
@@ -413,8 +414,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
+        const auto feat = [&] {   // BASALT_FEAT_DUMP: this block's mixer input is one of the features
+            if (!fd_.on) return;
+            for (size_t f = 0; f < fd_.blocks.size(); ++f)
+                if (fd_.blocks[f] == (int) bi) feat_capture(w, (int) f, w.xa, feat_row0_, rows);
+        };
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            feat();
             if (fork) {   // the routed experts beside the mixer
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
@@ -431,6 +438,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+            feat();
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
@@ -453,6 +461,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    if (fd_.on) feat_final(w, w.hn, feat_row0_, rows);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);

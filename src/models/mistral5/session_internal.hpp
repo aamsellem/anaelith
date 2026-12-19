@@ -23,6 +23,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <set>
@@ -266,6 +267,26 @@ private:
     /// The streams of a node's rows at the cut go through m_.node_rows(), its row 0 at position node_at_: a master's
     /// forward writes them there, a worker's reads them from there in place of the embedding.
     void cut_rows(Work& w, int rows, int64_t pos0, bool out);
+
+    // session_feat.cpp: BASALT_FEAT_DUMP, a block drafter's training rows written as a worker reads a prompt
+    struct FeatDump {
+        std::vector<int> blocks;        // this node's blocks whose mixer input is a feature; the final state is the last
+        int n_feat = 0, dim = 0, cap = 0;
+        uint16_t* proj = nullptr;       // device [n_feat][dim][n_embd] BF16 (null: the features whole)
+        float* top = nullptr;           // device: a slice of the draft head's logits
+        int32_t *pick = nullptr, *pick_h = nullptr;
+        float* host = nullptr;          // pinned [n_feat][cap][dim]
+        FILE* file = nullptr;
+        bool on = false;                // a read is open and fits
+        int64_t pos0 = 0, records = 0, tokens = 0, skipped = 0;
+        int rows = 0;
+    } fd_;
+    int feat_row0_ = 0;                 // the open read's row of the next body call's first row
+    bool feat_open(std::string& err);
+    void feat_begin(int64_t pos0, int rows);
+    void feat_capture(Work& w, int feat, const float* x, int row0, int rows);
+    void feat_final(Work& w, const float* hn, int row0, int rows);
+    void feat_end(const int32_t* tokens, int done);
 
     Mistral5Model& m_;
     const Geometry& g_;

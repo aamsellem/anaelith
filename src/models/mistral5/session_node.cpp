@@ -498,6 +498,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             if (!settle(h.pos, e)) res = {model::Status::Error, "mistral5: " + e};
             hist_.resize((size_t) std::min<int64_t>(h.pos, (int64_t) hist_.size()));
             if (!h.pic) m_.draft_ctx(pf_tokens_.data(), h.n_tokens, -1, stream_);
+            feat_begin(h.pos, h.pic ? fd_.cap + 1 : h.n_tokens);   // a picture's rows are not dumped
         }
         return send_ack(l, res, 0, err);
     }
@@ -544,6 +545,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         model::Result res;
         if (cudaStreamSynchronize(stream_) != cudaSuccess) res = {model::Status::Error, "mistral5: the prompt failed"};
         else if (h.rows == pf_n_) stale_ = false;
+        feat_end(pf_tokens_.empty() ? nullptr : pf_tokens_.data(), res.ok() ? h.rows : -1);
         if (prof_rows_ > 0) {
             basalt::log::info("basalt mistral5", "prompt prof: %lld rows: gdp %.0f ms, attention %.0f, mlp %.0f, experts %.0f, shared %.0f",
                               (long long) prof_rows_, prof_ms_[0], prof_ms_[1], prof_ms_[2], prof_ms_[3], prof_ms_[4]);
