@@ -70,7 +70,39 @@ int mtp_chain(int depth) {
 
 Mistral5Model::Mistral5Model() = default;
 
+// BASALT_GPU_KEEP: for 3 s after a session's last work, one-thread kernels of about 2 ms back to back on a stream of their own.
+void Mistral5Model::keep_loop() {
+    cudaSetDevice(device_);
+    cudaStream_t st = nullptr;
+    unsigned* sink = nullptr;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess || cudaMalloc((void**) &sink, 4) != cudaSuccess) return;
+    cudaEvent_t ev = nullptr;
+    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    long long iters = 1 << 20;
+    while (!keep_stop_.load(std::memory_order_relaxed)) {
+        const long long now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const double idle_s = (double) (now - last_work_.load(std::memory_order_relaxed)) *
+                              (double) std::chrono::steady_clock::period::num / (double) std::chrono::steady_clock::period::den;
+        if (idle_s > 3.0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        keep_busy(iters, sink, st);
+        cudaEventRecord(ev, st);
+        while (cudaEventQuery(ev) == cudaErrorNotReady) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms < 1.5) iters *= 2;   // towards kernels of 2 to 4 ms
+        else if (ms > 6.0) iters = std::max<long long>(iters / 2, 1 << 16);
+    }
+    cudaEventDestroy(ev);
+    cudaFree(sink);
+    cudaStreamDestroy(st);
+}
+
 Mistral5Model::~Mistral5Model() {
+    keep_stop_.store(true);
+    if (keeper_.joinable()) keeper_.join();
     if (stream_) cudaStreamSynchronize(stream_);
     batch_.reset();
     prompt_.reset();
@@ -609,6 +641,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (const char* k = std::getenv("BASALT_GPU_KEEP"); k != nullptr && *k == '1') {
+        keeper_ = std::thread([this] { keep_loop(); });
+        basalt::log::info("basalt mistral5", "gpu keep: a one-thread kernel runs between this card's windows (its clock stays up)");
+    }
     if (node_role_ != 0) {   // a window's or a prompt piece's streams where the cut stands, on their way to or from the link
         const size_t bytes = (size_t) PromptPath::kMaxChunk * kStreams * pack_.geo.n_embd * sizeof(float);
         if (cudaHostAlloc((void**) &node_rows_, bytes, cudaHostAllocDefault) != cudaSuccess) {

@@ -118,6 +118,9 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream);
 /// gdp_conv (with `in_copy`) and gdp_prep of the rows in one launch, the same bits.
+/// A one-thread kernel that counts for `iters` steps (device word `sink`): keeps the card reporting work between a
+/// node's windows, so its clock does not fall while the other node runs (BASALT_GPU_KEEP).
+void keep_busy(long long iters, unsigned* sink, void* stream);
 /// The DeltaProduct's log-decay floor for the kernels that make the decays (0: none, as Nano). Set once at load.
 void set_gdp_decay_floor(float floor);
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
