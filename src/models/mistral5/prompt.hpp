@@ -51,9 +51,11 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
-    /// The widest chunk when the experts are in a GGUF's types (Flash's IQ3_XXS and Q3_K): their products run on MMQ,
-    /// whose hidden rows are FP32 between the up and the down product ([pairs][n_ff_exp], 294 MB at 1,024 rows).
-    static constexpr int kMmqChunk = 1024;
+    /// The widest chunk when the experts are in a GGUF's types (Flash's IQ3_XXS and Q3_K): their products run on MMQ, which
+    /// decodes an expert's weights once a launch whatever its rows, so a chunk is wide (an expert then has some 160 rows
+    /// to its decode) and its experts run in slices of kMmqSlice pairs, the FP32 hidden rows of one slice at a time.
+    static constexpr int kMmqChunk = 8192;
+    static constexpr int kMmqSlice = 16384;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -163,6 +165,10 @@ private:
     void *mq_a_ = nullptr, *mq_h8_ = nullptr;
     float* mq_h_ = nullptr;
     int32_t* mq_ident_ = nullptr;
+    int32_t* mq_rel_ = nullptr;      // device [2 n_expert + 2]: each slice's bounds from its first pair
+    int32_t* mq_bounds_h_ = nullptr; // pinned [n_expert + 1]: a layer's bounds, read back to cut the slices
+    int32_t* mq_rel_h_ = nullptr;    // pinned [kStage][2 n_expert + 2]
+    uint64_t mq_n_ = 0;
     bool mmq_layers() const { return !m_.prompt_experts(); }
     void experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)

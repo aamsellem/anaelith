@@ -17,6 +17,9 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <stdexcept>
+#include <vector>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -62,6 +65,8 @@ PromptPath::~PromptPath() {
         cudaSetDevice(prev);
     }
     if (bounce_.host) cudaFreeHost(bounce_.host);
+    if (mq_bounds_h_) cudaFreeHost(mq_bounds_h_);
+    if (mq_rel_h_) cudaFreeHost(mq_rel_h_);
     delete static_cast<mmq::Context*>(mmq_);
 }
 
@@ -130,6 +135,11 @@ bool PromptPath::init(std::string& err) {
             mmq::load(L.d_type, g.n_latent, true);
         }
         mmq_ = new mmq::Context();
+        if (cudaHostAlloc((void**) &mq_bounds_h_, (size_t) (g.n_expert + 1) * 4, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &mq_rel_h_, (size_t) 4 * (2 * g.n_expert + 2) * 4, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot pin the prompt's expert bounds";
+            return false;
+        }
     }
     return open_bounce(err);
 }
@@ -148,7 +158,8 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
     if (mmq_layers())
-        sum += mmq::q8_bytes(P, LT) + (uint64_t) P * g.n_ff_exp * 4 + mmq::q8_bytes(P, g.n_ff_exp) + (uint64_t) P * 4 + 4 * 256;
+        sum += mmq::q8_bytes(P, LT) + (uint64_t) kMmqSlice * g.n_ff_exp * 4 + mmq::q8_bytes(kMmqSlice, g.n_ff_exp) + (uint64_t) P * 4 +
+               (uint64_t) (2 * g.n_expert + 2) * 4 + 5 * 256;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -173,9 +184,10 @@ cudaError_t PromptPath::alloc_all() {
     blas_ws_ = a(kBlasWorkspace);
     if (mmq_layers()) {
         mq_a_ = a(mmq::q8_bytes(P, LT));
-        mq_h_ = (float*) a((size_t) P * g.n_ff_exp * 4);
-        mq_h8_ = a(mmq::q8_bytes(P, g.n_ff_exp));
+        mq_h_ = (float*) a((size_t) kMmqSlice * g.n_ff_exp * 4);
+        mq_h8_ = a(mmq::q8_bytes(kMmqSlice, g.n_ff_exp));
         mq_ident_ = (int32_t*) a((size_t) P * 4);
+        mq_rel_ = (int32_t*) a((size_t) (2 * g.n_expert + 2) * 4);
         if (ok) {
             std::vector<int32_t> id((size_t) P);
             for (int64_t i = 0; i < P; ++i) id[(size_t) i] = (int32_t) i;
@@ -552,9 +564,10 @@ void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
 }
 
-// A layer of experts in a GGUF's types on MMQ: the pairs sorted by expert, each pair's latent row gathered as q8_1, the up
-// product into FP32 hidden rows (sorted order), the squared ReLU with the model's clamp, the rows as q8_1 for the down
-// type, the down product to each pair's row of `out` (row r * k + slot).
+// A layer of experts in a GGUF's types on MMQ: the pairs sorted by expert, each pair's latent row gathered as q8_1, then by
+// slices of whole experts (kMmqSlice pairs at most, cut from the bounds read back): the up product into the slice's FP32
+// hidden rows, the squared ReLU with the model's clamp, the rows as q8_1 for the down type, the down product to each
+// pair's row of `out` (row r * k + slot). A pair's result is its own row against its expert's matrix whatever the slice.
 void PromptPath::experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
@@ -562,34 +575,61 @@ void PromptPath::experts_mmq(int l, const int32_t* ids, int rows, float* out, cu
     const bk::NativeExpertLayout& L = m_.expert_layout(l);
     bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
     mmq::quantize(lat_f32_, eb_.tok, mq_a_, L.up_type, LT, LT, P, st);
+    if (cudaMemcpyAsync(mq_bounds_h_, eb_.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+        throw std::runtime_error("mistral5 prompt experts: reading the bounds failed");
+    // the slices, and each one's bounds from its first pair (the down product's rows are the slice's)
+    struct Slice {
+        int e0, e1, at;
+        int64_t b0, rows, most;
+    };
+    std::vector<Slice> slices;
+    int32_t* rel = mq_rel_h_ + (size_t) (mq_n_++ % 4) * (2 * NE + 2);
+    int at = 0;
+    for (int e0 = 0; e0 < NE;) {
+        int e1 = e0 + 1;
+        while (e1 < NE && mq_bounds_h_[e1 + 1] - mq_bounds_h_[e0] <= kMmqSlice) ++e1;
+        Slice sl{e0, e1, at, mq_bounds_h_[e0], mq_bounds_h_[e1] - mq_bounds_h_[e0], 0};
+        for (int e = e0; e <= e1; ++e) rel[at++] = mq_bounds_h_[e] - mq_bounds_h_[e0];
+        for (int e = e0; e < e1; ++e) sl.most = std::max<int64_t>(sl.most, mq_bounds_h_[e + 1] - mq_bounds_h_[e]);
+        if (sl.rows > kMmqSlice) throw std::runtime_error("mistral5 prompt experts: an expert with more pairs than a slice holds");
+        if (sl.rows > 0) slices.push_back(sl);
+        e0 = e1;
+    }
+    cudaMemcpyAsync(mq_rel_, rel, (size_t) at * 4, cudaMemcpyHostToDevice, st);
     mmq::Context& ctx = *static_cast<mmq::Context*>(mmq_);
-    mmq::Product up;
-    up.type = L.up_type;
-    up.w_rows = F;
-    up.w_cols = LT;
-    up.n = NE;
-    up.w_ptrs = up_ptrs_ + (size_t) l * NE;
-    up.xq = mq_a_;
-    up.bounds = eb_.bounds;
-    up.ids = mq_ident_;
-    up.total_rows = P;
-    up.max_rows = P;
-    up.opt_rows = std::max<int64_t>(16, P / NE * 2);
-    up.dst = mq_h_;
-    up.ld_dst = F;
-    ctx.run(up, st);
-    relu2(mq_h_, mq_h_, P * F, g.clamp, st);
-    mmq::quantize(mq_h_, nullptr, mq_h8_, L.d_type, F, F, P, st);
-    mmq::Product dn = up;
-    dn.type = L.d_type;
-    dn.w_rows = LT;
-    dn.w_cols = F;
-    dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
-    dn.xq = mq_h8_;
-    dn.ids = eb_.dst;
-    dn.dst = out;
-    dn.ld_dst = LT;
-    ctx.run(dn, st);
+    for (const Slice& sl : slices) {
+        mmq::Product up;
+        up.type = L.up_type;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = sl.e1 - sl.e0;
+        up.w_ptrs = up_ptrs_ + (size_t) l * NE + sl.e0;
+        up.xq = mq_a_;
+        up.bounds = eb_.bounds + sl.e0;          // the pairs' rows of mq_a_
+        up.ids = mq_ident_;                      // pair p's hidden row: p - b0
+        up.total_rows = P;
+        up.max_rows = sl.most;
+        up.dst = mq_h_ - (ptrdiff_t) sl.b0 * F;
+        up.ld_dst = F;
+        ctx.run(up, st);
+        relu2(mq_h_, mq_h_, sl.rows * F, g.clamp, st);
+        mmq::quantize(mq_h_, nullptr, mq_h8_, L.d_type, F, F, sl.rows, st);
+        mmq::Product dn;
+        dn.type = L.d_type;
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.n = up.n;
+        dn.w_ptrs = dn_ptrs_ + (size_t) l * NE + sl.e0;
+        dn.xq = mq_h8_;
+        dn.bounds = mq_rel_ + sl.at;
+        dn.ids = eb_.dst + sl.b0;
+        dn.total_rows = sl.rows;
+        dn.max_rows = sl.most;
+        dn.dst = out;
+        dn.ld_dst = LT;
+        ctx.run(dn, st);
+    }
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
