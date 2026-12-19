@@ -26,6 +26,8 @@ public:
     const unsigned long long* tab() const { return tab_; }
     /// The device counts the drafter's router adds its picks to (count_picks).
     int* hist() const { return hist_; }
+    /// The device table of the experts on the card ([n]: 0 held, -1 not), for the drafter's router prior.
+    const int32_t* held() const { return held_; }
     /// Between draft chains, on the drafter's stream: the experts read in since the last call take their slots.
     void apply(cudaStream_t st);
     /// After a chain (its stream synced): every kPeriod chains the counts are read and the next swaps start.
@@ -41,6 +43,7 @@ private:
     unsigned long long* tab_h_ = nullptr;    // [n] pinned, written then copied whole
     int* hist_ = nullptr;                    // [n] device
     int* hist_h_ = nullptr;                  // [n] pinned
+    int32_t *held_ = nullptr, *held_h_ = nullptr;   // [n] device and pinned, written with the table
     std::vector<float> heat_;                // decayed counts
     std::vector<int> slot_of_, in_slot_;     // expert -> slot (-1), slot -> expert
     uint8_t* load_h_ = nullptr;              // kSwaps x blob pinned: the experts being read

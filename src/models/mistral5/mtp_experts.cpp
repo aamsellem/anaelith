@@ -15,6 +15,8 @@ MtpExperts::~MtpExperts() {
     if (dev_) cudaFree(dev_);
     if (tab_) cudaFree(tab_);
     if (hist_) cudaFree(hist_);
+    if (held_) cudaFree(held_);
+    if (held_h_) cudaFreeHost(held_h_);
     if (tab_h_) cudaFreeHost(tab_h_);
     if (hist_h_) cudaFreeHost(hist_h_);
     if (load_h_) cudaFreeHost(load_h_);
@@ -25,7 +27,8 @@ bool MtpExperts::open(int fd, uint64_t off, uint64_t blob, uint64_t stride, int 
     fd_ = fd, off_ = off, blob_ = blob, stride_ = stride, n_ = n_expert, slots_ = std::min(slots, n_expert);
     const uint64_t slot = (blob + 255) / 256 * 256;
     if (cudaMalloc((void**) &dev_, (size_t) slots_ * slot) != cudaSuccess || cudaMalloc((void**) &tab_, (size_t) n_ * 8) != cudaSuccess ||
-        cudaMalloc((void**) &hist_, (size_t) n_ * 4) != cudaSuccess ||
+        cudaMalloc((void**) &hist_, (size_t) n_ * 4) != cudaSuccess || cudaMalloc((void**) &held_, (size_t) n_ * 4) != cudaSuccess ||
+        cudaHostAlloc((void**) &held_h_, (size_t) n_ * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &tab_h_, (size_t) n_ * 8, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &hist_h_, (size_t) n_ * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &load_h_, (size_t) std::max(kSwaps, 1) * blob, cudaHostAllocDefault) != cudaSuccess) {
@@ -58,7 +61,9 @@ bool MtpExperts::open(int fd, uint64_t off, uint64_t blob, uint64_t stride, int 
             tab_h_[s + j] = (unsigned long long) (uintptr_t) d;
         }
     }
-    if (cudaMemcpy(tab_, tab_h_, (size_t) n_ * 8, cudaMemcpyHostToDevice) != cudaSuccess || cudaMemset(hist_, 0, (size_t) n_ * 4) != cudaSuccess) {
+    for (int e = 0; e < n_; ++e) held_h_[e] = slot_of_[(size_t) e] >= 0 ? 0 : -1;
+    if (cudaMemcpy(tab_, tab_h_, (size_t) n_ * 8, cudaMemcpyHostToDevice) != cudaSuccess || cudaMemset(hist_, 0, (size_t) n_ * 4) != cudaSuccess ||
+        cudaMemcpy(held_, held_h_, (size_t) n_ * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "cannot write the drafter's expert table";
         return false;
     }
@@ -91,6 +96,8 @@ void MtpExperts::apply(cudaStream_t st) {
         tab_h_[e] = (unsigned long long) (uintptr_t) (dev_ + (size_t) s * slot);
     }
     cudaMemcpyAsync(tab_, tab_h_, (size_t) n_ * 8, cudaMemcpyHostToDevice, st);
+    for (int e = 0; e < n_; ++e) held_h_[e] = slot_of_[(size_t) e] >= 0 ? 0 : -1;
+    cudaMemcpyAsync(held_, held_h_, (size_t) n_ * 4, cudaMemcpyHostToDevice, st);
     // the pinned table and blobs are read by the copies above: the next read waits for them (after_chain syncs)
     swaps_ += want_.size();
     want_.clear();

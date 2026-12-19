@@ -289,6 +289,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (!node_slice(err)) return {model::Status::Error, "mistral5: " + err};
     cudaGetDevice(&device_);
     set_gdp_decay_floor(pack_.geo.decay_floor);   // Flash's -20; Nano's none
+    if (const char* e = std::getenv("BASALT_ROUTE_PRIOR"); e != nullptr && *e) route_prior_ = std::max(0.f, (float) std::atof(e));
+    if (const char* e = std::getenv("BASALT_DRAFT_PRIOR"); e != nullptr && *e) draft_prior_ = std::max(0.f, (float) std::atof(e));
+    if (route_prior_ > 0.f)
+        basalt::log::info("basalt mistral5", "route prior %.2f: a window's routers prefer the experts on the card (not the exact model)",
+                          (double) route_prior_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };

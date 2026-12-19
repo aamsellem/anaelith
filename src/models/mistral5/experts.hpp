@@ -37,6 +37,9 @@ public:
     bool off_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// Layer l's device table of the experts the card holds ([n_expert]: 0 held, -1 not), for a router's prior
+    /// (kernels::ResidentTabs). It follows tab(l).
+    const int32_t* held(int l) const;
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
     /// placement moved. The doorbell's thread spins from here.
