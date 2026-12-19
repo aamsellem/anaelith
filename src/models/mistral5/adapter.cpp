@@ -4,6 +4,8 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/node_link.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -11,6 +13,8 @@
 #include "pretok_cased.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -69,10 +73,26 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     // --draft-vocab: the MTP head's tokens
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
-        if (row.id != model::Flag::draft_vocab) return false;
-        draft_vocab_file() = value.text;
-        return true;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int& code) const override {
+        const std::string v = value.text != nullptr ? value.text : "";
+        switch (row.id) {
+        case model::Flag::draft_vocab: draft_vocab_file() = v; return true;
+        // anaelith: a run on two nodes (node.hpp): the model reads BASALT_NODE_ROLE, _CUT, _PEER and _LISTEN, which a flag sets over
+        case model::Flag::node_role: ::setenv("BASALT_NODE_ROLE", v.c_str(), 1); return true;
+        case model::Flag::node_peer:
+        case model::Flag::node_listen: {
+            std::string host;
+            int port = 0;
+            if (!platform::parse_host_port(v, host, port)) {
+                basalt::log::error("basalt mistral5", "%s %s: HOST:PORT", row.name, v.c_str());
+                code = 2;
+            }
+            ::setenv(row.id == model::Flag::node_peer ? "BASALT_NODE_PEER" : "BASALT_NODE_LISTEN", v.c_str(), 1);
+            return true;
+        }
+        case model::Flag::node_cut: ::setenv("BASALT_NODE_CUT", std::to_string(value.number).c_str(), 1); return true;
+        default: return false;
+        }
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;

@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/node.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -74,6 +76,11 @@ Mistral5Model::~Mistral5Model() {
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
+    if (node_link_) {
+        std::string e;
+        (void) node_link_->send(kNodeBye, nullptr, 0, e);
+    }
+    if (node_rows_) cudaFreeHost(node_rows_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -272,12 +279,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
+    path_ = path;
+    if (!node_slice(err)) return {model::Status::Error, "mistral5: " + err};
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
+    if (node_role_ != 0 && req.gpus.cards.size() > 1) return fail("a node of a two-node run holds one card");
+    if (node_role_ != 0 && req.sessions > 1) return fail("a two-node run serves one conversation at a time (--max-running 1)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -312,8 +323,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
-    if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
-        !(readout_ = small("readout", kStreams, reads, file, err)))
+    // the head and the readout: the worker's on two nodes
+    if (node_role_ != 1 && (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
+                            !(readout_ = small("readout", kStreams, reads, file, err))))
         return fail(err);
 
     const GdpShape& gs = g.gdp;
@@ -350,8 +362,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                 return fail(err);
         }
     }
-    // the MTP block: drafts with --spec 2 or more
-    if (g.mtp_layers > 0 && req.spec >= 2) {
+    // the MTP block: drafts with --spec 2 or more (the worker's on two nodes: the master drafts through it, its windows
+    // the same shape)
+    if (node_role_ == 1 && g.mtp_layers > 0 && req.spec >= 2) {
+        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        lookup_rows_ = std::min(req.spec, kRows);
+    } else if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_;
         const std::string b = "mtp.";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
@@ -379,7 +395,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
-    if (req.vision) {
+    if (req.vision && node_role_ != 2) {   // the master encodes a picture: the worker takes its rows as the streams
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
@@ -476,11 +492,22 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
-        s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
-    if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
-        s.profile_layers = g.n_moe + 1;
-        s.profile_layer_lo = 0;
+    if (node_role_ != 0) {
+        // a node's layers are a slice of the model's: the copies' weights and the profile's rows are the slice's, and the
+        // machine's whole RAM is this tier's (the other slice is on the other machine)
+        const int lo = node_role_ == 2 ? cut_moe_ : 0;
+        if (lo + layers <= (int) std::size(kLayerSlotWeights))
+            s.layer_weights.assign(std::begin(kLayerSlotWeights) + lo, std::begin(kLayerSlotWeights) + lo + layers);
+        s.profile_layers = full_moe_ + (g.mtp_layers > 0 ? 1 : 0);
+        s.profile_layer_lo = lo;
+        s.ram_whole = true;
+    } else {
+        if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
+            s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+        if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+            s.profile_layers = g.n_moe + 1;
+            s.profile_layer_lo = 0;
+        }
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
@@ -517,6 +544,18 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (node_role_ != 0) {   // a window's or a prompt piece's streams where the cut stands, on their way to or from the link
+        const size_t bytes = (size_t) PromptPath::kMaxChunk * kStreams * pack_.geo.n_embd * sizeof(float);
+        if (cudaHostAlloc((void**) &node_rows_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            node_rows_ = nullptr;
+            return {model::Status::Error, "mistral5: cannot pin " + std::to_string(bytes >> 20) + " MiB for the rows on the link"};
+        }
+        basalt::log::info("basalt node", "%s: blocks %d-%d of %d (MoE layers %d-%d)%s", node_role_ == 1 ? "master" : "worker",
+                          node_role_ == 1 ? 0 : cut_block_, node_role_ == 1 ? cut_block_ - 1 : full_blocks_ - 1, full_blocks_,
+                          node_role_ == 1 ? 0 : cut_moe_, node_role_ == 1 ? cut_moe_ - 1 : full_moe_ - 1,
+                          node_role_ == 1 ? ", the embedding and the server" : ", the head, the sampling and the drafter");
+    }
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

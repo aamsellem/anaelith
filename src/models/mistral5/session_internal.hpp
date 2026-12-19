@@ -19,6 +19,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/node.hpp"
 
 #include <cuda_runtime.h>
 
@@ -149,7 +150,7 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    size_t cells_bytes(int64_t positions) const override { return m_.node_role() == 1 ? 0 : (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
@@ -170,6 +171,10 @@ public:
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+
+    // session_node.cpp: a worker runs the master's frame `f` (its session index read) and answers it; false: the link is
+    // broken (`err`)
+    bool node_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -243,8 +248,31 @@ private:
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n);
 
+    // session_node.cpp: the master's calls through the link
+    bool master() const { return m_.node_role() == 1; }
+    bool worker() const { return m_.node_role() == 2; }
+    platform::NodeLink* link(std::string& err);
+    model::Result node_decode(const model::DecodeRequest& r);
+    model::Result node_prefill(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r);
+    model::Result node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, float* out, uint64_t out_n,
+                            int32_t* token, int64_t* value, bool answer = true);
+    model::Result node_draft_begin(int32_t anchor, int64_t pos, int n);
+    model::Result node_draft_end(int32_t* ids, float* conf, int max_n, int& n);
+    /// The streams of a node's rows at the cut go through m_.node_rows(), its row 0 at position node_at_: a master's
+    /// forward writes them there, a worker's reads them from there in place of the embedding.
+    void cut_rows(Work& w, int rows, int64_t pos0, bool out);
+
     Mistral5Model& m_;
     const Geometry& g_;
+    int64_t node_at_ = 0;
+    bool draft_sent_ = false;
+    model::Result draft_status_;
+    std::vector<int32_t> pf_tokens_;   // a worker's read: its tokens, first position, count, whether it runs in windows
+    int64_t pf_pos_ = 0;
+    int pf_n_ = 0;
+    bool pf_windows_ = false;
+    double front_ms_ = 0, worker_ms_ = 0, link_ms_ = 0;
+    uint64_t node_windows_ = 0;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

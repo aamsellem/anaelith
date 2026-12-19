@@ -7,6 +7,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/node_link.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
@@ -146,6 +147,20 @@ public:
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
 
+    // anaelith: a run on two nodes (node.hpp, docs/architecture/two-node.md). The geometry is this node's blocks only:
+    // the master's from 0 to the cut, the worker's from the cut to the end (their MoE layers counted from 0, the MTP
+    // block's last), so the caches, the states and the expert tier hold this node's layers alone.
+    /// 0 one machine, 1 the master (the embedding, the blocks before the cut, the server), 2 the worker (the blocks from
+    /// the cut, the head, the sampling, the drafter).
+    int node_role() const { return node_role_; }
+    /// The master's link to the worker, opened at its first use (it waits for the worker's load); null with `err`.
+    platform::NodeLink* node_link(std::string& err) const;
+    /// The worker's loop: serves one master at a time, in place of the server. -1 on a master or one machine.
+    int node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// Page-locked rows of the streams where the cut stands, [PromptPath::kMaxChunk][kStreams][n_embd]: what a node sends
+    /// or receives of a window or a prompt piece.
+    float* node_rows() const { return node_rows_; }
+
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
@@ -157,8 +172,16 @@ private:
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
+    std::string node_hello(const char* role) const;
+    bool node_slice(std::string& err);
+
     Pack pack_;
     model::ModelDesc desc_;
+    int node_role_ = 0;
+    int cut_moe_ = 0, cut_block_ = 0, full_blocks_ = 0, full_moe_ = 0;
+    std::string path_;
+    mutable std::unique_ptr<platform::NodeLink> node_link_;
+    float* node_rows_ = nullptr;
     model::LoadRequest flags_;
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;

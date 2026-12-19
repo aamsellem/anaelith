@@ -1,0 +1,89 @@
+// src/models/mistral5/node.hpp - the frames of a Mistral 5 run on two nodes (docs/architecture/two-node.md): the master
+// holds the embedding and the blocks before the cut and drives the server; the worker holds the blocks from the cut,
+// the head, the sampling and the MTP drafter. What crosses is the residual streams where the cut stands, [rows][kStreams]
+// [n_embd] floats, the window's tokens and sampling, and the picks back. The worker's session mirrors the master's calls:
+// every call of the master's session that changes a conversation's state is a frame, and the worker runs the same session
+// code on its blocks with the streams in place of the embedding.
+//   kNodeDecode -> kNodeDecodeReply   a decode window: NodeDecode, tokens, [sampling], [histories], the streams
+//   kNodePrefill -> kNodeAck          a prompt read opens: NodePrefill, its tokens (none for a picture)
+//   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows (the master sends the next piece
+//                                     before it reads this one's answer)
+//   kNodePrefillEnd -> kNodeAck       the read ends: NodeStep (rows: the tokens read)
+//   kNodeDraftBegin                   the drafter's chain: NodeDraft (no answer)
+//   kNodeDraftEnd -> kNodeDraftReply  its drafts: NodeDraft (n: the most wanted) -> NodeDraftReply, ids, confidences
+//   kNodeCall -> kNodeCallReply       the head's other calls and the cells': NodeCall, its payload -> NodeCallReply, floats
+// kNodeError answers any request with text; kNodeAck and kNodeCallReply carry a model::Status and its message.
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::models::mistral5 {
+
+enum : uint16_t {
+    kNodeError = 1,
+    kNodeBye,
+    kNodeDecode,
+    kNodeDecodeReply,
+    kNodePrefill,
+    kNodeStep,
+    kNodePrefillEnd,
+    kNodeAck,
+    kNodeDraftBegin,
+    kNodeDraftEnd,
+    kNodeDraftReply,
+    kNodeCall,
+    kNodeCallReply,
+};
+
+struct NodeDecode {
+    int32_t session, n_tokens;
+    int64_t pos;
+    int32_t want_rows, want_next, want_logits, has_sampling;
+    int32_t hist_len, pad;
+};
+struct NodeDecodeReply {
+    int32_t status, n_picks;   // the picks that follow (row_tokens, else the next token), then n_vocab logits when asked
+    int32_t has_logits, msg_bytes;   // a refusal's or an error's text follows instead
+    float worker_ms, pad;
+};
+struct NodePrefill {
+    int32_t session, n_tokens, pic, pad;
+    int64_t pos;
+};
+struct NodeStep {
+    int32_t session, rows;
+    int64_t pos0;
+};
+struct NodeAck {
+    int32_t status, msg_bytes;   // the message follows
+    float ms, pad;
+};
+struct NodeDraft {
+    int32_t session, anchor, n, pad;
+    int64_t pos;
+};
+struct NodeDraftReply {
+    int32_t status, n;   // n ids, then n confidences
+};
+enum : int32_t {
+    kNodeCallBias = 1,   // a: has a bias (n_vocab floats follow)
+    kNodeCallResample,   // a: row, b: has a mask ((n_vocab + 31) / 32 words follow), c: has a bias (n_vocab floats after it)
+    kNodeCallLogprobs,   // a: row0, b: n, c: top; n picks follow -> n * kLogprobStride floats
+    kNodeCallLogits,     // a: row -> n_vocab floats
+    kNodeCallHistory,    // pos: n tokens follow
+    kNodeCallKvBack,     // pos: positions
+    kNodeCallKvTrim,     // pos: positions (no answer)
+    kNodeCallLowMemory,  // a: low -> b of the reply: the expert slots
+};
+struct NodeCall {
+    int32_t session, op, a, b, c, pad;
+    int64_t pos;
+};
+struct NodeCallReply {
+    int32_t status, token;      // a resample's pick
+    int64_t value;              // the low-memory call's expert slots
+    uint64_t floats;            // the floats that follow
+    int32_t msg_bytes, pad;     // then the message
+};
+
+}  // namespace basalt::models::mistral5

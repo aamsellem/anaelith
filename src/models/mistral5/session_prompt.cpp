@@ -39,7 +39,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
-            if (embeds) {
+            if (worker()) {   // the master's streams at the cut
+                cut_rows(w, n_of(s), at(s), false);
+            } else if (embeds) {
                 cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
@@ -55,6 +57,16 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         prompt_->hold(false);
+        if (master()) {   // the streams at the cut, on their way to the worker
+            for (int s = 0; s < S; ++s) {
+                prompt_->use(s);
+                cut_rows(w, n_of(s), at(s), true);
+            }
+            prompt_->use(0);
+            win_pos_ = pos0 + rows;
+            win_rows_ = 0;
+            return check(err);
+        }
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             const int n = n_of(s);
@@ -99,6 +111,7 @@ int Session::chunk_from() const {
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (master()) return node_prefill(r.tokens, nullptr, r.n_tokens, r.pos, &r);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
@@ -184,6 +197,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    if (master()) return node_prefill(nullptr, rows, n_rows, pos, nullptr);
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};

@@ -99,10 +99,18 @@ model::Result Session::ensured(int64_t positions) {
     return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
 }
 
-model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
+model::Result Session::kv_back(int64_t positions) {
+    if (model::Result r = ensured(positions); !r.ok() || !master()) return r;
+    const NodeCall c{0, kNodeCallKvBack, 0, 0, 0, 0, positions};
+    return node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr);
+}
 
 void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
+    if (master()) {   // the worker's cells too (no answer)
+        const NodeCall c{0, kNodeCallKvTrim, 0, 0, 0, 0, positions};
+        (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
+    }
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
@@ -122,11 +130,13 @@ std::string Session::kv_pool_line() const {
 // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
 // kept rows.
 size_t Session::running_bytes() const {
+    if (master()) return 0;   // a two-node run keeps no checkpoint yet
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (master()) return {model::Status::NotImplemented, "mistral5: a two-node run keeps no checkpoint yet"};
     if (pos < 0) return {model::Status::Error, "mistral5: a negative checkpoint position"};
     std::string err;
     if (save) {
@@ -154,6 +164,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (master()) return {model::Status::NotImplemented, "mistral5: a two-node run parks no conversation yet"};
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
@@ -172,6 +183,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (master()) return {model::Status::NotImplemented, "mistral5: a two-node run parks no conversation yet"};
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         kv[0].k.size() < (size_t) positions * (size_t) cs_)

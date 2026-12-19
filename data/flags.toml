@@ -256,15 +256,15 @@ route-prior-tools.flag = {value = "X", type = "string", models = ["deepseek41"]}
 route-prior-tools.help = "models that take it, with --route-prior: the prior while a reply writes its tool\ncalls (from the first DSML marker to the turn's end), X in [0, 16]; 0 routes as\nthe model.  Default: --route-prior's.  Two nodes: the master's decides (anaelith)"
 route-prior-answer.flag = {value = "X", type = "string", models = ["deepseek41"]}
 route-prior-answer.help = "... and after the thinking block (the answer), X in [0, 16].  Default:\n--route-prior's (anaelith)"
-node-role.flag = {value = "master|worker", type = "choice", choices = ["master", "worker"], error = "--node-role: master or worker", models = ["qwen4exp", "deepseek41"]}
+node-role.flag = {value = "master|worker", type = "choice", choices = ["master", "worker"], error = "--node-role: master or worker", models = ["qwen4exp", "deepseek41", "mistral5"]}
 node-role.help = "two machines, one model (docs/architecture/two-node.md): the master runs the\nfirst layers, the drafter and the server; the worker the layers from the cut, the\nhead and the sampling.  Each holds its own layers' experts in its VRAM and RAM"
-node-peer.flag = {value = "HOST:PORT", type = "string", models = ["qwen4exp", "deepseek41"]}
+node-peer.flag = {value = "HOST:PORT", type = "string", models = ["qwen4exp", "deepseek41", "mistral5"]}
 node-peer.help = "the master's: the worker's address"
-node-listen.flag = {value = "ADDR:PORT", type = "string", models = ["qwen4exp", "deepseek41"]}
+node-listen.flag = {value = "ADDR:PORT", type = "string", models = ["qwen4exp", "deepseek41", "mistral5"]}
 node-listen.help = "the worker's: where it listens for the master"
 node-back.flag = {value = "ADDR:PORT", type = "string", models = ["qwen4exp"]}
 node-back.help = "on both nodes or neither: the worker's answers come back on a second connection\nthe worker opens to the master (two nodes in pods behind exposed ports)"
-node-cut.flag = {value = "L", type = "i64", models = ["qwen4exp", "deepseek41"]}
+node-cut.flag = {value = "L", type = "i64", models = ["qwen4exp", "deepseek41", "mistral5"]}
 node-cut.help = "the worker's first layer, the same on both (default: the model's own)"
 node-spin-us.flag = {value = "U", type = "int", min = 0, default = 200, models = ["qwen4exp"]}
 node-spin-us.help = "a receive polls the link U us before it sleeps (default {default})"

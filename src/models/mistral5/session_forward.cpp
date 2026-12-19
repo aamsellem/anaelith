@@ -33,6 +33,13 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
+void Session::cut_rows(Work& w, int rows, int64_t pos0, bool out) {
+    float* h = m_.node_rows() + (size_t) (pos0 - node_at_) * kStreams * g_.n_embd;
+    const size_t bytes = (size_t) rows * kStreams * g_.n_embd * 4;
+    if (out) cudaMemcpyAsync(h, w.streams, bytes, cudaMemcpyDeviceToHost, stream_);
+    else cudaMemcpyAsync(w.streams, h, bytes, cudaMemcpyHostToDevice, stream_);
+}
+
 bool Session::check(std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -49,11 +56,17 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     if (!ex->begin_window(stream_, err)) return false;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
+    // two nodes: a worker's window starts from the master's streams (copied in before its graph), a master's ends at
+    // the cut (its streams copied out after it)
+    const auto embed = [&] {
+        if (!worker()) embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+    };
+    if (worker()) cut_rows(w_, rows, pos0, false);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        if (embeds) {
+        if (embeds && !worker()) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
@@ -62,13 +75,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                embed();
                 body(w_, rows, head, keys, true);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed();
                     body(w_, rows, head, keys, true);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
@@ -79,7 +92,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     err.clear();
                     graphs_.clear();
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed();
                     body(w_, rows, head, keys, true);
                     ok = true;
                 }
@@ -89,6 +102,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
+    if (master()) cut_rows(w_, rows, pos0, true);
     ex->issue_copies();
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
@@ -367,8 +381,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
-    if (only_block >= 0) {
-        step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
+    if (only_block >= 0 || master()) {
+        step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch (or the master's rows leave at the cut)
         return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
