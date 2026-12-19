@@ -91,6 +91,7 @@ public:
             return true;
         }
         case model::Flag::node_cut: ::setenv("BASALT_NODE_CUT", std::to_string(value.number).c_str(), 1); return true;
+        case model::Flag::node_chain: ::setenv("BASALT_NODE_CHAIN", v == "on" ? "1" : "0", 1); return true;
         default: return false;
         }
     }

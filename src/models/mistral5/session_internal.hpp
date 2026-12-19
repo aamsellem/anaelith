@@ -255,6 +255,37 @@ private:
     bool worker() const { return m_.node_role() == 2; }
     platform::NodeLink* link(std::string& err);
     model::Result node_decode(const model::DecodeRequest& r);
+    model::Result node_recv_window(platform::NodeLink& l, const model::DecodeRequest& r, bool chained);
+    // --node-chain (a master, one conversation): when a window repeats earlier text, the window that would follow runs on
+    // this node and leaves behind it, so the worker does not wait for this node while text is copied. This node keeps
+    // the state the window before it had (its kept DeltaProduct states and convolutions, its tokens to run again) and puts
+    // it back when the worker skips the window run ahead; the worker runs it only when it follows the window before.
+    struct Chain {
+        bool on = false, pending = false, has_sp = false;
+        int T = 0;
+        int64_t pos = 0, w_pos = 0;
+        int32_t tok[kRows] = {};
+        std::vector<int32_t> w_tok;
+        kernels::SamplerParams sp;
+    } chain_;
+    float *chain_gs_ = nullptr, *chain_gconv_ = nullptr;
+    int chain_wait_ = 0, chain_miss_streak_ = 0;
+    uint64_t chain_sent_ = 0, chain_held_ = 0, chain_dropped_ = 0;
+    uint64_t chain_why_[5] = {};   // windows not run ahead: shape, sampling, state, waiting after misses, no copy found
+    static constexpr int kChainMatch = 16, kChainRows = 4;
+    int chain_propose(const int32_t* ctx, int n, int32_t* out, int max_k) const;
+    bool chain_same_sampling(const kernels::SamplerParams* sp) const;
+    bool chain_try(const model::DecodeRequest& r);
+    bool chain_take(const model::DecodeRequest& r, model::Result& res);
+    void chain_drop();
+    bool chain_restore(std::string& err);
+    void chain_missed() {
+        chain_miss_streak_ = std::min(chain_miss_streak_ + 1, 4);
+        chain_wait_ = 1 << chain_miss_streak_;
+    }
+    // a worker: its last window, which a chained one must follow
+    std::vector<int32_t> last_tok_, last_picks_;
+    int64_t last_pos_ = -1;
     model::Result node_prefill(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r);
     /// `out`: the reply's bytes (at most `out_bytes`; `out_vec` instead: as many as come).
     model::Result node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,

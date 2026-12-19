@@ -303,6 +303,8 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (chain_gs_) cudaFree(chain_gs_);
+    if (chain_gconv_) cudaFree(chain_gconv_);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
@@ -323,6 +325,10 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
+    {   // --node-chain: a master with one conversation and copies of several rows, unless BASALT_NODE_CHAIN=0
+        const char* c = std::getenv("BASALT_NODE_CHAIN");
+        chain_.on = master() && m_.slots() == 1 && m_.lookup_rows() >= kChainRows && !(c && *c == '0');
+    }
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
     std::vector<void*> at;

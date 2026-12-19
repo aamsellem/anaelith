@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 dd2356c51c87a9ae46d7ed39f969b0702f732f2c4bd83178b19e096359dac0e3
+// table sha256 b4b0025081ae588dfd610136e3adebf8c56f800dfdc1ee8096ae89a426886722
 // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -99,7 +99,7 @@ BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "ba
 BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_prompt_split, "--no-prompt-split", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(node_back, "--node-back", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(node_chain, "--node-chain", Choice, false, false, 0x2, 0x0, 0, "on|off", "--node-chain: on (the default) or off", "basalt")
+BASALT_FLAG(node_chain, "--node-chain", Choice, false, false, 0x202, 0x0, 0, "on|off", "--node-chain: on (the default) or off", "basalt")
 BASALT_FLAG(node_cut, "--node-cut", I64, false, false, 0x203, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(node_listen, "--node-listen", String, false, false, 0x203, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(node_peer, "--node-peer", String, false, false, 0x203, 0x0, 0, "", "", "basalt")

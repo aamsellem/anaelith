@@ -101,12 +101,18 @@ model::Result Session::ensured(int64_t positions) {
 }
 
 model::Result Session::kv_back(int64_t positions) {
+    // a window run ahead stays out: backing is all this asks, and the worker backs a window's positions as it runs it
+    if (chain_.pending) return ensured(positions);
     if (model::Result r = ensured(positions); !r.ok() || !master()) return r;
     const NodeCall c{0, kNodeCallKvBack, 0, 0, 0, 0, positions};
     return node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr);
 }
 
 void Session::kv_trim(int64_t positions) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     positions = std::max<int64_t>(positions, 0);
     if (master()) {   // the worker's cells too (no answer)
         const NodeCall c{0, kNodeCallKvTrim, 0, 0, 0, 0, positions};
@@ -147,6 +153,10 @@ size_t Session::running_bytes() const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) {
         const int64_t wb = worker_running_bytes();
         if (wb < 0) return {model::Status::Error, "mistral5: the worker did not say its running state's size"};
@@ -176,6 +186,10 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
     if (master()) {
         if (!head || worker_running_ < 0) return {model::Status::Error, "mistral5: a checkpoint without the worker's half"};
@@ -193,6 +207,10 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
@@ -228,6 +246,10 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     if (kv.size() != (master() ? 2u : 1u)) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = restore_local(kv[0], positions); !r.ok() || !master()) return r;

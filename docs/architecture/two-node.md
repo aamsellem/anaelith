@@ -413,6 +413,33 @@ Tried and left out: the copies' shares by layer from the measured misses (72.3 %
 other block shapes, MTP chains of 5 and 7 drafts (2.1 tokens a window either way), a kernel that keeps a card's clock up
 between its windows (the clock rises, the window does not move: memory-bound).
 
+### Mistral 5 on two nodes: EXL3 experts and windows run ahead
+
+Flash's routed experts can come from an ExLlamaV3 checkpoint (`flash_node_pack.py --experts-exl3`, Mia-AiLab's 3.0 bpw
+mul1 set): each expert's blob is `[up | down | suh_up svh_up 0 0 suh_down svh_down]`, the six fp16 vectors of an EXL3 blob
+with the gateless up's in the gate's place. The CPU pool and the GPU grouped call (`exl3_mid_relu2_kernel`) run the up
+alone and the squared ReLU with the model's clamp. A prompt's experts are decoded to fp16 once a chunk
+(`exl3_dequant_*_f16_multi`) and multiplied on cuBLAS; passes of several chunks share the copies of the experts off the
+card, and when the card is short the pass shrinks before the chunk does. Two Ones, the same text as the IQ3_XXS set on
+the checks, 30K tokens read in 22.9 s and 60K in 40.2 s (IQ3_XXS 19.4 / 34.8).
+
+`--node-chain` (on by default on a master with one conversation) runs windows ahead as on DeepSeek: when a window's end
+stands 16 tokens or more earlier in the conversation, the master runs the window that would follow on the state the
+current one leaves when all its rows stay, and sends it behind it. The worker runs it only when every draft of the
+window before it was kept and its last pick is the chained window's first token, and answers skipped otherwise. The
+master keeps the kept DeltaProduct states and convolutions it had before (about 60 MB) and the window's tokens: when the
+worker skips, it puts the states back and records the window again; when the worker ran it and the server asks for
+something else, both drop the window run ahead (kNodeChainDrop). `kv_back` lets a window run ahead stay out (backing only).
+BASALT_CHAIN_VERIFY=1 runs each window taken again as asked and logs any pick that differs (none on 264 windows).
+Flash EXL3, code and text edits (the same text, md5 checked), `--spec 16`:
+
+| | windows run ahead off | on |
+|---|---:|---:|
+| exact routing | 64 to 82 tokens/s | 110 to 118 |
+| route prior 1 | 162 to 188 | 203 to 279 |
+
+445 of 457 windows run ahead were taken. Ordinary decoding is unchanged (Space Invaders 50.7 tokens/s with it on, 48.5 off).
+
 ## What is not planned
 
 Experts computed on the other machine, or a layer sharded across both: each would cross the link in every layer of every window.

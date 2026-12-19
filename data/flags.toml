@@ -268,7 +268,7 @@ node-cut.flag = {value = "L", type = "i64", models = ["qwen4exp", "deepseek41", 
 node-cut.help = "the worker's first layer, the same on both (default: the model's own)"
 node-spin-us.flag = {value = "U", type = "int", min = 0, default = 200, models = ["qwen4exp"]}
 node-spin-us.help = "a receive polls the link U us before it sleeps (default {default})"
-node-chain.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", error = "--node-chain: on (the default) or off", models = ["deepseek41"]}
+node-chain.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", error = "--node-chain: on (the default) or off", models = ["deepseek41", "mistral5"]}
 node-chain.help = "the master, one conversation (--max-running 1): when a window of drafts\nrepeats earlier text, the window that would follow runs on the master and leaves for\nthe worker behind it, so both machines work at once while text is copied (a code\nedit, a quote).  The worker runs it only when every draft before it was kept.  Same\noutput.  Default on"
 node-pipe.flag = {value = "off|on|auto", type = "choice", choices = ["off", "on", "auto"], default = "off", error = "--node-pipe: off, on or auto", models = ["deepseek41"]}
 node-pipe.help = "the master: a window of drafts leaves in two parts, its first row ahead, and the\nworker skips the drafts' rows when it refuses the first draft; auto does so when the\ndrafter doubts that draft.  Same output.  Default off"

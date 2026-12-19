@@ -214,6 +214,10 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) return node_draft_begin(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
@@ -248,6 +252,10 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) return node_draft_end(ids, conf, max_n, n);
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};

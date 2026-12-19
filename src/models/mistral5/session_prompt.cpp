@@ -125,6 +125,10 @@ int Session::chunk_from() const {
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) return node_prefill(r.tokens, nullptr, r.n_tokens, r.pos, &r);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
@@ -167,6 +171,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                     model::ImageGrid& grid) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
     if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
@@ -219,6 +227,10 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) return node_prefill(nullptr, rows, n_rows, pos, nullptr);
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};

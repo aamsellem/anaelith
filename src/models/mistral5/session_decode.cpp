@@ -49,6 +49,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) {
         const NodeCall c{0, kNodeCallBias, bias != nullptr, 0, 0, 0, 0};
         const platform::LinkPart p{bias, bias ? (size_t) g_.n_vocab * 4 : 0};
@@ -60,6 +64,10 @@ model::Result Session::set_logit_bias(const float* bias) {
 }
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) {
         const NodeCall c{0, kNodeCallResample, row, allow_mask != nullptr, bias != nullptr, 0, 0};
         const platform::LinkPart p[2] = {{allow_mask, allow_mask ? ((size_t) g_.n_vocab + 31) / 32 * 4 : 0},
@@ -76,6 +84,10 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) {
         if (n < 1) return {model::Status::Error, "mistral5: no rows"};
         const NodeCall c{0, kNodeCallLogprobs, row0, n, top, 0, 0};
@@ -92,6 +104,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 }
 
 model::Result Session::copy_logits(int row, float* out) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     if (master()) {
         const NodeCall c{0, kNodeCallLogits, row, 0, 0, 0, 0};
         return node_call(c, nullptr, 0, out, (uint64_t) g_.n_vocab * 4, nullptr, nullptr);
@@ -103,6 +119,10 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     hist_.assign(tokens, tokens + n);
     if (master()) {
         const NodeCall c{0, kNodeCallHistory, 0, 0, 0, 0, n};
@@ -131,6 +151,10 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
 // ones it held.
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
+        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
+        chain_drop();
+    }
     std::string e;
     core::ExpertTier* t = m_.tier();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};

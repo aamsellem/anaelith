@@ -12,6 +12,7 @@
 //   kNodeDraftBegin                   the drafter's chain: NodeDraft (no answer)
 //   kNodeDraftEnd -> kNodeDraftReply  its drafts: NodeDraft (n: the most wanted) -> NodeDraftReply, ids, confidences
 //   kNodeCall -> kNodeCallReply       the head's other calls and the cells': NodeCall, its payload -> NodeCallReply, floats
+//   kNodeChainDrop                    a window run ahead is dropped: the worker's rows of it go (no answer)
 // kNodeError answers any request with text; kNodeAck and kNodeCallReply carry a model::Status and its message.
 #pragma once
 
@@ -33,14 +34,22 @@ enum : uint16_t {
     kNodeDraftReply,
     kNodeCall,
     kNodeCallReply,
+    kNodeChainDrop,   // a window run ahead that the server did not ask for: int64 its position (no answer)
 };
 
 struct NodeDecode {
     int32_t session, n_tokens;
     int64_t pos;
     int32_t want_rows, want_next, want_logits, has_sampling;
-    int32_t hist_len, pad;
+    int32_t hist_len, chained;   // chained: a window run ahead (--node-chain), run only when it follows the window before
 };
+struct NodeChainDrop {
+    int32_t session, pad;
+    int64_t pos;   // the dropped window's position
+};
+/// A chained window's answer when the worker did not run it (the window before it left a draft or did not end on its
+/// first token): NodeDecodeReply::status, no picks.
+inline constexpr int32_t kNodeChainSkipped = -77;
 struct NodeDecodeReply {
     int32_t status, n_picks;   // the picks that follow (row_tokens, else the next token), then n_vocab logits when asked
     int32_t has_logits, msg_bytes;   // a refusal's or an error's text follows instead
