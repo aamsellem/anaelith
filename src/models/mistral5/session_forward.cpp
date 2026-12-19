@@ -15,8 +15,12 @@
 #include "models/mistral5/mtp_experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/log.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -76,7 +80,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            } else if (window_prof() || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed();
                 body(w_, rows, head, keys, true);
             } else {
@@ -330,6 +334,25 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
+bool Session::window_prof() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_WINDOW_PROF");
+        return e != nullptr && *e == '1';
+    }();
+    return on;
+}
+
+// Every 500 profiled windows: a window's time by part (launched direct and synced at each mark, so longer than a graph's).
+void Session::window_prof_log() {
+    if (++prof_windows_ % 500 != 0) return;
+    const double n = 500.0;
+    basalt::log::info("basalt mistral5", "window prof: %.2f rows a window: gdp %.2f ms, attention %.2f, mlp %.2f, experts %.2f, shared %.2f, "
+                      "head %.2f", (double) prof_rows_ / n, prof_ms_[0] / n, prof_ms_[1] / n, prof_ms_[2] / n, prof_ms_[3] / n,
+                      prof_ms_[4] / n, prof_ms_[5] / n);
+    prof_rows_ = 0;
+    std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
+}
+
 void Session::prof_mark(int part) {
     if (!prof_ev_[0]) {
         cudaEventCreate(&prof_ev_[0]);
@@ -350,7 +373,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const char* e = std::getenv("BASALT_PROMPT_PROF");
         return e != nullptr && *e == '1';
     }();
-    const bool prof = prof_on && prompt_rows(rows);
+    const bool prof = (prof_on && prompt_rows(rows)) || (window && window_prof());
     if (prof) {
         prof_mark(-1);
         if (only_block <= 0) prof_rows_ += rows;
@@ -422,6 +445,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     if (only_block >= 0 || master()) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch (or the master's rows leave at the cut)
+        if (prof && window) window_prof_log();
         return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
@@ -434,6 +458,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (prof && window) {
+        prof_mark(5);   // the readout and the head
+        window_prof_log();
+    }
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
