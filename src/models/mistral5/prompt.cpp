@@ -273,10 +273,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends. MMQ
-    // layers' chunks are narrow (kMmqChunk): the chunks of a pass share each layer's copies, so the tier lends the room
+    // and EXL3 layers' chunks are narrow (kMmqChunk): the chunks of a pass share each layer's copies, so the tier lends the room
     // for a pass of the read's chunks too (up to 16, a node's piece)
-    const int mmq_pass = mmq_layers() ? std::min({kMaxPass, 16, (std::max(rows, 1) + rows_ - 1) / rows_}) : 1;
-    const auto pass_room = [&] { return mmq_pass > 1 ? (uint64_t) (mmq_pass - 1) * rows_ * pass_row_bytes(g) : 0; };
+    // (of the chunks the piece takes at the width it ends up with: a narrower chunk makes a pass of more of them)
+    const bool shared_pass = mmq_layers() || exl3_layers();
+    // When the card is short, a smaller pass comes before a narrower chunk: a narrower chunk decodes and multiplies every
+    // expert again, a smaller pass only copies the experts off the card once more.
+    const auto mmq_pass = [&] { return shared_pass ? std::min({kMaxPass, 16, (std::max(rows, 1) + rows_ - 1) / rows_}) : 1; };
+    int pass_k = mmq_pass();
+    const auto pass_room = [&] { return pass_k > 1 ? (uint64_t) (pass_k - 1) * rows_ * pass_row_bytes(g) : 0; };
     uint64_t own = work_bytes(rows_) + kMargin + pass_room();
     int most = most_off();
     for (int round = 0;; ++round) {
@@ -292,8 +297,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
+        if (!lent && pass_k > 2) {   // a smaller pass first
+            pass_k = std::max(2, pass_k / 2);
+            own = work_bytes(rows_) + kMargin + pass_room();
+            round = -1;
+            continue;
+        }
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+            pass_k = mmq_pass();
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin + pass_room();
@@ -311,7 +323,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
     // Use only the remaining room for extra streams, without another lend or a smaller chunk.
     int pass = 1;
-    if (most > 0 && (rows_ < want || mmq_pass > 1)) {
+    if (most > 0 && (rows_ < want || pass_k > 1)) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
