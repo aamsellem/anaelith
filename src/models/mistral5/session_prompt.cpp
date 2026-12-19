@@ -134,6 +134,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    feat_begin(r.pos, r.n_tokens);                    // BASALT_FEAT_DUMP on one machine
     int done = 0;
     bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -153,6 +154,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
+    feat_end(r.tokens, done);
     if (prof_rows_ > 0) {
         basalt::log::info("basalt mistral5", "prompt prof: %lld rows: gdp %.0f ms, attention %.0f, mlp %.0f, experts %.0f, shared %.0f",
                           (long long) prof_rows_, prof_ms_[0], prof_ms_[1], prof_ms_[2], prof_ms_[3], prof_ms_[4]);

@@ -1,4 +1,4 @@
-// src/models/mistral5/session_feat.cpp - BASALT_FEAT_DUMP (a two-node worker): the rows a block drafter is trained on,
+// src/models/mistral5/session_feat.cpp - BASALT_FEAT_DUMP (a two-node worker, or one machine): the rows a block drafter is trained on,
 // written as a prompt is read. For every position of a read: its token, the token the model's draft head picks after it,
 // and the features: the mixer input of the blocks BASALT_FEAT_BLOCKS names (this node's block indices, "0,14") and the
 // final normed state. With BASALT_FEAT_PROJ (a file of n_feat matrices [dim][n_embd] BF16, a PCA fitted on a first
@@ -44,7 +44,7 @@ uint16_t f16(float f) {   // round to nearest even; the features are far from th
 
 bool Session::feat_open(std::string& err) {
     const char* path = std::getenv("BASALT_FEAT_DUMP");
-    if (path == nullptr || *path == '\0' || !worker()) return true;
+    if (path == nullptr || *path == '\0' || master()) return true;   // a worker's, or one machine's
     const int E = g_.n_embd;
     fd_.blocks.clear();
     if (const char* b = std::getenv("BASALT_FEAT_BLOCKS"); b != nullptr)
