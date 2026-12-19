@@ -14,11 +14,8 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
-#include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <memory>
-#include <thread>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -135,8 +132,6 @@ public:
     /// had this much more (on the logit for Flash, on the score for Nano). BASALT_DRAFT_PRIOR: the same for the drafter's
     /// own expert set (mtp_experts.hpp), which changes only the drafts (default 2).
     float route_prior() const { return route_prior_; }
-    /// A session's work just ran: BASALT_GPU_KEEP's kernel keeps the card busy for a few seconds after it.
-    void touch() const { last_work_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed); }
     float draft_prior() const { return draft_prior_; }
     /// Every trunk expert layer is MXFP4: the prompt path's W4A8 products run them. Otherwise a prompt is read in windows.
     bool prompt_experts() const { return prompt_experts_; }
@@ -234,12 +229,6 @@ private:
     ExpertLayer mtp_layer_{};
     int mtp_slots_ = 0;   // the drafter's experts outside the tier: its slots on the card (0: in the tier)
     float route_prior_ = 0.f, draft_prior_ = 2.f;
-    // BASALT_GPU_KEEP=1 (a two-node trial): between this node's windows a one-thread kernel runs on its own stream, so the
-    // card's utilisation stays up and its clock does not drop while the other node holds the window
-    mutable std::atomic<long long> last_work_{0};
-    std::thread keeper_;
-    std::atomic<bool> keep_stop_{false};
-    void keep_loop();
     bool prompt_experts_ = true;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;

@@ -937,15 +937,4 @@ void count_picks(const int32_t* ids, int n, int* hist, void* stream) {
     count_picks_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, (cudaStream_t) stream>>>(ids, n, hist);
 }
 
-// One thread that counts for `iters` steps: a kernel that is running, and nothing else (gpu_keep).
-__global__ void keep_busy_kernel(long long iters, unsigned* sink) {
-    unsigned x = 1u;
-    for (long long i = 0; i < iters; ++i) x = x * 1664525u + 1013904223u;
-    *sink = x;
-}
-
-void keep_busy(long long iters, unsigned* sink, void* stream) {
-    keep_busy_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(iters, sink);
-}
-
 }  // namespace basalt::models::mistral5
