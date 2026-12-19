@@ -23,6 +23,7 @@ Every number on this page was measured on that hardware, through the API a clien
 ## Contents
 
 - [Why anaelith](#why-anaelith)
+- [Mistral 5, from day one](#mistral-5-from-day-one)
 - [Two machines, one model](#two-machines-one-model)
 - [Long conversations on a 24 GB card](#long-conversations-on-a-24-gb-card)
 - [Speed that comes from the text itself](#speed-that-comes-from-the-text-itself)
@@ -45,6 +46,28 @@ Every number on this page was measured on that hardware, through the API a clien
   read them.
 - **Measured, not promised.** Each change ships with its numbers on the target machine, and what did not pay off is
   written down too ([docs/one-notes.md](docs/one-notes.md)).
+
+## Mistral 5, from day one
+
+Mistral 5 Nano and Mistral 5 Flash (NemoChonk) came out on December 17, 2026. anaelith ran Nano on the Olares One that
+evening, and Flash, 422 billion parameters, on two Ones two days later.
+
+**Mistral 5 Nano** (95B, 7B active) on one Olares One:
+
+| | |
+|---|---:|
+| Long code answer | **172 tokens/s** |
+| Editing a file (drafts copied from the context) | **450 to 560 tokens/s** |
+| Reading a 239,000-token prompt | 45 s |
+| Context | 256K by default, up to 1M |
+| Images, tool calls, reasoning effort | yes |
+
+On two Ones (preview): 178 to 197 tokens/s, file edits at 551 to 631, the 239,000-token prompt in 34 s.
+
+**Mistral 5 Flash** (422B, 24B active) on two Ones, in progress: 3-bit experts split over the two machines, prompts read
+at 1,000 to 1,700 tokens/s, all 16 checkable answers and 3 tool calls right on our test set.
+
+Mistral 5 Nano Uncensored is one click away on the [Olares One market](#one-click-on-an-olares-one).
 
 ## Two machines, one model
 
