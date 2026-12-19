@@ -346,6 +346,35 @@ and 73.3 to 84.6 with a seed (13.6 %); P = 0.3 gives 82.9 and 81.2.
 logits of each drafter step and of each head row, to measure offline what a change to the drafts or to the verify rule
 would keep before building it.
 
+## Mistral 5 Nano
+
+The third model (`src/models/mistral5`, `node.hpp`, `session_node.cpp`). Mistral 5 Nano's pack (59 GB, MXFP4 experts) fits one
+One, but its card holds only 175 of each layer's 512 experts beside the rest of the model, and the CPU's share of the misses
+costs about a quarter of a token's time. Split by layers, each card holds the experts of its own layers: 418 of 512 a layer on
+the master, 426 on the worker.
+
+- `--node-role master|worker` and `--node-cut M` (the worker's first MoE layer, 15 by default of 28): the master holds the
+  embedding and the blocks before the cut (24 of 44), reads pictures and runs the server; the worker the blocks from the cut,
+  the readout and head, the sampling and the MTP drafter (whose input is the final state of each row, which then never
+  crosses the link). Each node's geometry is its own blocks only, their MoE layers counted from 0, so the caches, the
+  DeltaProduct states and the expert tier hold that node's layers alone (`Mistral5Model::node_slice`).
+- What crosses is the three residual streams where the cut stands, FP32 ([rows][3][n_embd], 48 KB a row), after the
+  master's last sublayer has written into them. The worker's session runs the master's calls as they come (`node_frame`):
+  a decode window (the tokens, the sampling, the histories, the streams; the picks back), a prompt read in pieces of up to
+  16,384 rows (the master sends a piece's streams and runs the next piece while the worker runs this one), the drafter's
+  chain, the head's other calls (a bias, a draw again under a mask, log probabilities, logits), the cells' growth and trim.
+- A checkpoint's running state has the worker's half (its DeltaProduct states, the drafter's last row) in its head bytes; a
+  parked conversation has the worker's cells as a second image.
+- One conversation at a time (`--max-running 1`); a worker runs as the engine alone (`basalt --serve`), not under the
+  Python server.
+
+Measured on two Olares Ones over Thunderbolt (context 262,144, `--spec 16`), against the same engine on one One: a Space
+Invaders page greedy at 178 to 197 tokens a second against 172; sampled answers at 160 to 170 (prose), 190 to 198 (code) and
+139 to 144 (French) against 135, 154 and 129; code edits at 551 to 631 against 450 to 560, the same text; a 90K-token prompt
+read in 11.9 s against 14.1, 239K in 33.8 s against 45.2; an agent's next turn after three tool calls resumed with 29
+tokens read, 8 of 8. A window takes 4.9 ms on the master, 5.1 ms on the worker and 0.6 ms on the link: the two cards take
+turns, which is what remains to gain. Cuts 14 and 16 land within the noise of 15.
+
 ## What is not planned
 
 Experts computed on the other machine, or a layer sharded across both: each would cross the link in every layer of every window.
