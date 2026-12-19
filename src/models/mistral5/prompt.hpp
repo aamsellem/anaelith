@@ -63,10 +63,15 @@ public:
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
+    /// The pack's kinds of expert layers beside MXFP4: EXL3 (fp16 decode buffers) and GGUF types (MMQ buffers).
+    struct Kinds {
+        bool exl3 = false, mmq = false;
+    };
+    static Kinds kinds(const Mistral5Model& m);
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, Kinds k);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context, Kinds k);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.

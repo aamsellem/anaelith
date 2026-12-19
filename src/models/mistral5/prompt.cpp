@@ -178,7 +178,17 @@ bool PromptPath::init(std::string& err) {
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+PromptPath::Kinds PromptPath::kinds(const Mistral5Model& m) {
+    Kinds k;
+    for (int l = 0; l < m.geo().n_moe; ++l) {
+        const int t = m.expert_layout(l).up_type;
+        if (bk::cpu::exl3_supported(t)) k.exl3 = true;
+        else if (t != kTypeMxfp4) k.mmq = true;
+    }
+    return k;
+}
+
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, Kinds k) {
     const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
@@ -189,18 +199,18 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
-    if (exl3_layers()) sum += ex3_bytes(LT, g.n_ff_exp);
-    if (mmq_layers())
+    if (k.exl3) sum += ex3_bytes(LT, g.n_ff_exp);
+    if (k.mmq)
         sum += mmq::q8_bytes(P, LT) + (uint64_t) kMmqSlice * g.n_ff_exp * 4 + mmq::q8_bytes(kMmqSlice, g.n_ff_exp) + (uint64_t) P * 4 +
                (uint64_t) (2 * g.n_expert + 2) * 4 + 5 * 256;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, Kinds k) {
+    return buffer_bytes(g, context, kHomeChunk, k) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows, kinds(m_)); }
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
