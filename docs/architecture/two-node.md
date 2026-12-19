@@ -358,7 +358,7 @@ the master, 426 on the worker.
   the readout and head, the sampling and the MTP drafter (whose input is the final state of each row, which then never
   crosses the link). Each node's geometry is its own blocks only, their MoE layers counted from 0, so the caches, the
   DeltaProduct states and the expert tier hold that node's layers alone (`Mistral5Model::node_slice`).
-- What crosses is the three residual streams where the cut stands, FP32 ([rows][3][n_embd], 48 KB a row), after the
+- What crosses is the three residual streams where the cut stands, FP32 ([rows][3][n_embd], 37 KB a row for Nano), after the
   master's last sublayer has written into them. The worker's session runs the master's calls as they come (`node_frame`):
   a decode window (the tokens, the sampling, the histories, the streams; the picks back), a prompt read in pieces of up to
   16,384 rows (the master sends a piece's streams and runs the next piece while the worker runs this one), the drafter's
