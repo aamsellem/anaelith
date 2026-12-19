@@ -122,7 +122,10 @@ std::string Mistral5Model::node_hello(const char* role) const {
         if (fseeko(f, 0, SEEK_END) == 0) size = (uint64_t) ftello(f);
         std::fclose(f);
     }
-    const std::string pack = (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
+    // BASALT_NODE_PACK_ID: one name for two node packs (Flash's: each holds its own half), in place of the file's
+    const char* id = std::getenv("BASALT_NODE_PACK_ID");
+    const std::string pack = id != nullptr && *id ? std::string(id)
+                                                  : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
     return std::string("basalt node 1 mistral5 ") + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
            " cut=" + std::to_string(cut_moe_) + " n_embd=" + std::to_string(pack_.geo.n_embd) + " context=" + std::to_string(ctx_) +
            " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_);

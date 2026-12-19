@@ -41,6 +41,11 @@ struct Geometry {
     float routed_scale = 1.f, clamp = 16.f;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
+    // Mistral 5 Flash: the router's bias on the logits (Nano's on the scores), the DeltaProduct's log-decay floor (0:
+    // none), the MTP block's experts on its post-attention norm's rows (Nano's: a shortcut from its input)
+    bool bias_on_logits = false;
+    float decay_floor = 0.f;
+    bool mtp_shortcut = true;
     // vision
     bool vision = false;
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;

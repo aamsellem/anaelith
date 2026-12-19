@@ -118,6 +118,8 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream);
 /// gdp_conv (with `in_copy`) and gdp_prep of the rows in one launch, the same bits.
+/// The DeltaProduct's log-decay floor for the kernels that make the decays (0: none, as Nano). Set once at load.
+void set_gdp_decay_floor(float floor);
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);

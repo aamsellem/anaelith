@@ -1,6 +1,8 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
+
 #include "basalt/model/pack_json.hpp"
 
 #include <sstream>
@@ -11,7 +13,6 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
 
 }  // namespace
 
@@ -90,6 +91,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.routed_scale = (float) num("expert_weights_scale");
     g.clamp = (float) num("activation_clamp");
     g.mtp_layers = (int) opt("nextn_predict_layers", 0);
+    const auto flag = [&](const char* s, bool d) {
+        const Json* j = kv->get(std::string("mistral5.") + s);
+        return !j ? d : j->type == Json::Type::Bool ? j->b : j->is_number() ? j->num() != 0.0 : d;
+    };
+    g.bias_on_logits = flag("expert_router_bias_on_logits", false);
+    g.decay_floor = (float) opt("gdp.decay_floor", 0);
+    g.mtp_shortcut = flag("nextn_shortcut_moe", true);
     g.mtp_depth = (int) opt("nextn_depth", 0);
     if (kv->get("mistral5.vision.block_count")) {
         g.vision = true;
@@ -113,7 +121,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
     g.n_moe = n_moe;
     if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
-        g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
+        g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > 2 * kSdsaMaxHeads ||
+        (g.n_head > kSdsaMaxHeads && g.n_head % kSdsaMaxHeads) ||
         g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
         g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
         err = path + ": a Mistral 5 geometry this engine does not run";
@@ -152,8 +161,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        // MXFP4 as released, or a GGUF's types (Flash's IQ3_XXS and Q3_K sets): what the native expert kernels run
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] ||
+            !kernels::native_expert_supported((int) gu, (int) dt, g.n_latent, g.n_ff_exp)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

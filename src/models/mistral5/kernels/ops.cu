@@ -193,6 +193,10 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
     for (int i = 0; i < n; ++i) st[(size_t) i * cols + c] = keep[i];
 }
 
+// The DeltaProduct's log-decay floor (Mistral 5 Flash: -20): a step's log-decay is max(-exp(a_log) softplus(x + dt), floor).
+// -inf (Nano's: none) leaves every decay as it was, bit for bit.
+__constant__ float c_decay_floor = -INFINITY;
+
 // A row's DeltaProduct inputs made ready for the scan, in place: each head's q and each step's k L2-normed (a warp a
 // vector, 4 values a lane, the reduction order the scan's own norms had), the decay input to the decay and the step
 // inputs to their betas.
@@ -219,7 +223,7 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
     float* abr = ab + (size_t) r * ld_ab;
     for (int i = threadIdx.x; i < heads * (1 + n); i += kPrepThreads) {
         const float x = abr[i];
-        abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+        abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), c_decay_floor)) : 1.0f / (1.0f + expf(-x));
     }
 }
 
@@ -249,7 +253,7 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
         float* abr = ab + (size_t) r * ld_ab;
         for (int i = t; i < heads * (1 + n); i += kGdpK) {
             const float x = abi[i];
-            abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+            abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), c_decay_floor)) : 1.0f / (1.0f + expf(-x));
         }
         return;
     }
@@ -312,7 +316,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
             float* abr = ab + (size_t) r * ld_ab;
             for (int i = t; i < heads * (1 + n); i += kGdpK) {
                 const float x = abr[i];
-                abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+                abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), c_decay_floor)) : 1.0f / (1.0f + expf(-x));
             }
         }
         return;
@@ -916,6 +920,11 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
+}
+
+void set_gdp_decay_floor(float floor) {
+    const float v = floor < 0.f ? floor : -INFINITY;
+    cudaMemcpyToSymbol(c_decay_floor, &v, sizeof v);
 }
 
 }  // namespace basalt::models::mistral5

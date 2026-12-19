@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/node_link.hpp"
@@ -119,6 +120,10 @@ public:
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     int lookup_rows() const { return lookup_rows_; }   ///< the rows of a prompt-lookup window at most (0: --spec below 2)
     core::ExpertTier* tier() const { return tier_.get(); }
+    /// Expert layer l's blob layout for the native kernels (gateless, squared ReLU): MXFP4 as released, or a GGUF's types.
+    const kernels::NativeExpertLayout& expert_layout(int l) const { return layouts_[(size_t) l]; }
+    /// Every trunk expert layer is MXFP4: the prompt path's W4A8 products run them. Otherwise a prompt is read in windows.
+    bool prompt_experts() const { return prompt_experts_; }
     TierExperts* experts() const { return experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
     int stage_experts() const { return stage_experts_; }
@@ -207,6 +212,8 @@ private:
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
+    std::vector<kernels::NativeExpertLayout> layouts_;
+    bool prompt_experts_ = true;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;

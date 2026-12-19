@@ -194,6 +194,9 @@ __device__ __forceinline__ float score(float x, int gate) {
     return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
 }
 
+// A flag bit of the select kernels' `gate`: the bias is added to the logit for the choice (RouterArgs::bias_on_logits).
+constexpr int kBiasOnLogits = 0x100;
+
 // Shared memory of one token's selection.
 struct SelectScratch {
     float wmax[kMaxExpert / 32];   // each warp's largest biased score
@@ -214,8 +217,10 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                     SelectScratch& sh, const ResidentTabs& held, float prior) {
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
+    const bool on_logits = (gate & kBiasOnLogits) != 0;   // the bias chooses on the logit, the weight stays s
+    gate &= ~kBiasOnLogits;
     float s = score(logits[e], gate);
-    float b = bias ? s + bias[e] : s;
+    float b = bias ? (on_logits ? logits[e] : s) + bias[e] : s;
     if (kPrior && held.held(e)) b += prior;
     if (isnan(b)) { b = -INFINITY; s = 0.f; }
     float m = b;
@@ -374,10 +379,12 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
     if (t >= n_tokens) return;
     const float* tl = logits + (size_t) t * NE;
     float s[EP], b[EP];
+    const bool on_logits = (gate & kBiasOnLogits) != 0;
+    gate &= ~kBiasOnLogits;
 #pragma unroll
     for (int j = 0; j < EP; ++j) {
         s[j] = score(tl[lane + 32 * j], gate);
-        b[j] = bias ? s[j] + bias_reg[j] : s[j];
+        b[j] = bias ? (on_logits ? tl[lane + 32 * j] : s[j]) + bias_reg[j] : s[j];
         if (isnan(b[j])) { b[j] = -INFINITY; s[j] = 0.f; }
     }
     unsigned used = 0u;
@@ -518,18 +525,19 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
+    const int gate = (int) a.gate | (a.bias_on_logits ? kBiasOnLogits : 0);
     if ((a.prior > 0.0f || a.prior_rows != nullptr) && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, a.prior, a.prior_rows);
+                   gate, ids, weights, a.held, a.prior, a.prior_rows);
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights);
+                   gate, ids, weights);
     else if (a.n_expert == 256)
         launch_pdl(router_select_warp_kernel<256>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights);
+                   gate, ids, weights);
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f, (const float*) nullptr);
+                   gate, ids, weights, a.held, 0.0f, (const float*) nullptr);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

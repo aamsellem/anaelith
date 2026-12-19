@@ -29,6 +29,9 @@ struct RouterArgs {
     /// different phases: --route-prior-tools / --route-prior-answer). Read with `held` like `prior`; a row's
     /// prior of 0 chooses as the plain router does.
     const float* prior_rows = nullptr;
+    /// The bias is added to the logits rather than to s for the choice (Mistral 5 Flash); the weights stay the
+    /// unbiased s either way.
+    bool bias_on_logits = false;
 };
 
 /// logits = gate . x (fp32, gate row-major [n_expert][n_embd]); s = the gate function of the logit; the top-k of s + bias
