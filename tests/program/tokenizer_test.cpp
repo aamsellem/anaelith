@@ -626,7 +626,9 @@ int parity(const std::string& dir, const std::string& golden) {
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
     t.set_scored(scored);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err,
                 scored ? read_all(dir + "/scores.json") : std::string())) {

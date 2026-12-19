@@ -101,10 +101,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
             }
-            if (split_) prefill_->open_split_shares(plan_tokens);
-            prefill_->progress = r.progress;
-            prefill_->live = r.live;
-            prefill_->stop = r.stop;
+            if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             if (node_ == 2) {   // a two-node worker: ready for the master's chunks, each answered, until the read's end frame
                 prefill_->set_node_link(node_plink_);
@@ -122,7 +119,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             } else {
                 // a two-node master: the worker opens its side first and says its largest chunk
                 if (node_ == 1 && !node_prompt_open(r, err)) return prompt_failed(err);
-                bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n);
+                bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
                 if (node_ == 1) {
                     std::string fe;
                     if (!prefill_->finish_node(fe) && ran) {
@@ -302,7 +299,8 @@ void Session::images_done() {
     }
 }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                          const model::PrefillCallbacks& callbacks) {
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
@@ -323,7 +321,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
     }
-    if (split_) prefill_->open_split_shares(n_rows);
+    if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
     if (node_ == 1) {   // a two-node master: the worker opens its side of the read, as for text
         model::PrefillRequest pr;
@@ -336,7 +334,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         pr.more = false;
         if (!node_prompt_open(pr, err)) return prompt_failed(err);
     }
-    bool ran = prefill_->run_embeddings(rows, n_rows, pos, hist_, err);
+    bool ran = prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks);
     if (node_ == 1) {
         std::string fe;
         if (!prefill_->finish_node(fe) && ran) {

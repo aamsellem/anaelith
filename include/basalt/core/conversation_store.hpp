@@ -22,6 +22,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_stream.hpp"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -88,13 +89,18 @@ public:
 
     /// Creates `dir` if needed and indexes the files written under `identity`.  `budget` bytes of files at most (every
     /// identity's files count).  False with `error` when the directory cannot be used.
+    /// Several processes may store in one directory: each indexes what the others write and remove (at most once a
+    /// second when it looks for a prefix, and always before it removes anything), what removes files holds the
+    /// directory's lock file, and while another process writes a conversation no file that nothing refers to is removed:
+    /// the write may be about to refer to it.
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
 
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
-    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
-    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
+    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
+    /// stored in the directory since it last looked.
+    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec);
 
     /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
     /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
@@ -112,17 +118,15 @@ public:
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
-    /// since (an eviction or a later turn of it); one that only moved in it is read where it is.
+    /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
 
-    /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  A projected total over the budget makes room least recently used first.  False,
-    /// with nothing queued and a line that says why, when the image is larger than the budget or than `queue_cap`,
-    /// the queue does not take it now (conversation_queue_takes), or the budget cannot hold it once the least
-    /// recently used conversations are evicted.
+    /// Queues `image` for the writer thread. Older checkpoint sets stay until evicted, least recently used first.
+    /// Returns false without queuing if the image exceeds the budget or `queue_cap`, the queue cannot take it now
+    /// (conversation_queue_takes), or eviction cannot free enough space while reads and writes are in progress.
     bool put(SavedConversation&& image, uint64_t queue_cap);
     /// Whether the queue takes an image of `bytes` now (conversation_queue_takes): one that fits() may still wait for
     /// the images ahead of it.  A caller asks before it copies a conversation off the card.
@@ -160,6 +164,9 @@ public:
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Whether each checkpoint can already be restored from a stored or queued conversation.
+    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const;
+
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.
     void flush(const std::function<void()>& waiting = {});
@@ -184,11 +191,16 @@ private:
     };
     class KvFileRead;
     class KvQueuedRead;
+    class DirLock;                           ///< the directory's lock file, held for this process at one level
     void writer();
+    /// The index entry of the conversation file `f`: null with `why` when it does not check out (`stopped`: it could
+    /// not be read for want of a read buffer, and stays).
+    std::unique_ptr<Entry> index_file(const basalt::platform::DirFile& f, std::string& why, bool& stopped);
+    /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
+    void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    std::vector<const Entry*> superseded_locked(const Entry& e) const;
     Entry& place_locked(std::unique_ptr<Entry> e);
-    void supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file);
+    void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged);
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
@@ -242,6 +254,14 @@ private:
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;
+    basalt::platform::FileLock dir_lock_{};   ///< the directory's lock file while held (dir_lock_depth_ > 0)
+    int dir_lock_depth_ = 0;
+    int64_t refreshed_at_ = 0;                ///< when refresh_locked() last looked, on the file clock
+    /// The directory's writer lock while this store writes a conversation, from before its first file until the index has
+    /// it: one process writes at a time, and the others remove no unused file meanwhile.  Set and cleared under mu_.
+    basalt::platform::FileLock writer_lock_{};
+    /// Whether another process is writing a conversation into the directory now.
+    bool another_writes_locked();
 };
 
 /// What conversation_cache_to_store moved: the conversations that left the cache and their bytes, those of them it

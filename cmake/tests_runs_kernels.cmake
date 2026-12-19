@@ -347,7 +347,8 @@ if(NOT _iq_python STREQUAL "")
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(convert_tests PROPERTIES TIMEOUT 300)
+  # keep OpenBLAS single-threaded so concurrent CTest jobs do not oversubscribe CPU cores
+  set_tests_properties(convert_tests PROPERTIES ENVIRONMENT "OPENBLAS_NUM_THREADS=1" TIMEOUT 300)
   # the v1 -> v2 file migration on a tiny file
   basalt_cpu_test(NAME migration_tests COMMAND ${_iq_python} -m unittest discover -s tools/migrations -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -558,6 +559,13 @@ target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 basalt_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+# the wide sampler with a seed and draw index of its own for every row against the one-row call of each row, the same
+# tokens (GPU, synthetic; --bench times N one-row calls against one batched call)
+add_executable(sampler_rows_wide_parity tests/kernels/sampler_rows_wide_parity.cpp)
+target_include_directories(sampler_rows_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(sampler_rows_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME sampler_rows_wide_parity COMMAND sampler_rows_wide_parity)
+set_tests_properties(sampler_rows_wide_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a pick's log probability and the row's likeliest tokens (row_logprobs) against a double CPU reference
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)
 target_include_directories(logprobs_parity PRIVATE ${_gpu_include_directories})

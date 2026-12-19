@@ -334,7 +334,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
-    if (ahead_) return routed_ahead(il, T, x, w, out, st, err);
+    if (ahead_) return routed_ahead(il, T, x, staged, w, out, st, err);
+    const bool has_pre_ev = staged;   // the ids came over on the staging stream: shared() may start on its event
     int32_t* const map_h = h_map_[buf];
     std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
     for (int e = 0; e < T * K; ++e) {
@@ -348,7 +349,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err)) return false;
+    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, has_pre_ev ? (void*) ids_ev_in_ : nullptr))
+        return false;
 
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;

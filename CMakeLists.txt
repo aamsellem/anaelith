@@ -10,7 +10,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.9.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.10.0 LANGUAGES C CXX CUDA)
 
 # The widest solo verify window (basalt::kernels::kVerifySegMaxT, qwen4exp): the rows one sequence's window verifies at
 # once. Default 8, the width every measurement and precision claim in docs/ was made at. Compile-time on purpose: the
