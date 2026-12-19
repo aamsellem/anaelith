@@ -321,7 +321,8 @@ void native_expert_gateless(NativeExpertLayout& L, float cap) {
     L.relu2_cap = cap;
     L.up_off = 0;
     L.down_off = (size_t) L.n_ff * L.up_row;
-    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row +
+              (exl3_family(L.gu_type) ? cpu::exl3_vec_bytes(L.n_embd, L.n_ff) : cpu::native_scale_bytes(L.gu_type, L.d_type));
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {

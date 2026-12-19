@@ -1,6 +1,7 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include "basalt/model/pack_json.hpp"
@@ -161,9 +162,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        // MXFP4 as released, or a GGUF's types (Flash's IQ3_XXS and Q3_K sets): what the native expert kernels run
+        // MXFP4 as released, a GGUF's types (Flash's IQ3_XXS and Q3_K sets), or EXL3 (an ExLlamaV3 checkpoint's, gateless)
         if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] ||
-            !kernels::native_expert_supported((int) gu, (int) dt, g.n_latent, g.n_ff_exp)) {
+            !(kernels::native_expert_supported((int) gu, (int) dt, g.n_latent, g.n_ff_exp) ||
+              kernels::exl3_expert_supported((int) gu, (int) dt, g.n_latent, g.n_ff_exp))) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

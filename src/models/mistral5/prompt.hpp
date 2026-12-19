@@ -169,8 +169,15 @@ private:
     int32_t* mq_bounds_h_ = nullptr; // pinned [n_expert + 1]: a layer's bounds, read back to cut the slices
     int32_t* mq_rel_h_ = nullptr;    // pinned [kStage][2 n_expert + 2]
     uint64_t mq_n_ = 0;
-    bool mmq_layers() const { return !m_.prompt_experts(); }
+    /// A layer whose experts are a GGUF's types (MMQ), or EXL3 (their own grouped kernels, in plans of kPlanMaxPairs pairs).
+    bool exl3_layer(int l) const;
+    bool mmq_layers() const;
+    bool exl3_layers() const;
     void experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void* ex3_scr_ = nullptr;           // EXL3: the grouped call's scratch, and its plan
+    unsigned long long* xp_ptr_ = nullptr;
+    int32_t *xp_start_ = nullptr, *xp_ng_ = nullptr, *xp_dst_ = nullptr, *xp_tok_ = nullptr;
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     std::vector<float*> pass_streams_;

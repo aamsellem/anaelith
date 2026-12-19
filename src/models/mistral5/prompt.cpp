@@ -4,7 +4,9 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -127,6 +129,7 @@ bool PromptPath::init(std::string& err) {
         }
         for (int l = 0; l < g.n_moe; ++l) {
             const bk::NativeExpertLayout& L = m_.expert_layout(l);
+            if (exl3_layer(l) || L.up_type == kTypeMxfp4) continue;
             if (!mmq::fits(L.up_type, g.n_ff_exp) || !mmq::fits(L.d_type, g.n_latent)) {
                 err = "MMQ has no tile for expert layer " + std::to_string(l) + "'s types";
                 return false;
@@ -157,6 +160,8 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+    if (exl3_layers())
+        sum += bk::exl3_expert_scratch_bytes(bk::kPlanMaxPairs, LT, g.n_ff_exp) + (uint64_t) bk::kPlanMaxPairs * 16 + 5 * 256 + 16;
     if (mmq_layers())
         sum += mmq::q8_bytes(P, LT) + (uint64_t) kMmqSlice * g.n_ff_exp * 4 + mmq::q8_bytes(kMmqSlice, g.n_ff_exp) + (uint64_t) P * 4 +
                (uint64_t) (2 * g.n_expert + 2) * 4 + 5 * 256;
@@ -182,6 +187,14 @@ cudaError_t PromptPath::alloc_all() {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    if (exl3_layers()) {
+        ex3_scr_ = a(bk::exl3_expert_scratch_bytes(bk::kPlanMaxPairs, LT, g.n_ff_exp));
+        xp_ptr_ = (unsigned long long*) a((size_t) bk::kPlanMaxPairs * 8);
+        xp_start_ = (int32_t*) a((size_t) (bk::kPlanMaxPairs + 2) * 4);
+        xp_ng_ = (int32_t*) a(16);
+        xp_dst_ = (int32_t*) a((size_t) bk::kPlanMaxPairs * 4);
+        xp_tok_ = (int32_t*) a((size_t) bk::kPlanMaxPairs * 4);
+    }
     if (mmq_layers()) {
         mq_a_ = a(mmq::q8_bytes(P, LT));
         mq_h_ = (float*) a((size_t) kMmqSlice * g.n_ff_exp * 4);
@@ -632,11 +645,41 @@ void PromptPath::experts_mmq(int l, const int32_t* ids, int rows, float* out, cu
     }
 }
 
+bool PromptPath::exl3_layer(int l) const { return bk::cpu::exl3_supported(m_.expert_layout(l).up_type); }
+bool PromptPath::mmq_layers() const {
+    for (int l = 0; l < m_.geo().n_moe; ++l)
+        if (!exl3_layer(l) && m_.expert_layout(l).up_type != kTypeMxfp4) return true;
+    return false;
+}
+bool PromptPath::exl3_layers() const {
+    for (int l = 0; l < m_.geo().n_moe; ++l)
+        if (exl3_layer(l)) return true;
+    return false;
+}
+
+// EXL3 experts: the decode's grouped kernels over plans of at most kPlanMaxPairs pairs (every expert of the layer is on
+// the card while it runs: the staged table up_ptrs_ holds the blobs, an EXL3 blob's up at its start)
+void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent, k = g.n_used;
+    const bk::NativeExpertLayout& L = m_.expert_layout(l);
+    const auto* tab = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+    const int step = bk::kPlanMaxPairs / k;
+    for (int r0 = 0; r0 < rows; r0 += step) {
+        const int n = std::min(step, rows - r0), pairs = n * k;
+        bk::moe_plan(ids + (size_t) r0 * k, n, k, NE, tab, xp_ptr_, xp_start_, xp_ng_, xp_dst_, xp_tok_, st);
+        bk::exl3_expert_grouped(L, xp_ptr_, xp_start_, xp_ng_, xp_dst_, xp_tok_, std::min(pairs, NE), pairs,
+                                lat_f32_ + (size_t) r0 * LT, ex3_scr_, out + (size_t) r0 * k * LT, st, 0);
+    }
+}
+
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    if (m_.expert_layout(l).up_type != kTypeMxfp4)
+    if (exl3_layer(l))
+        experts_exl3(l, ids, rows, out, st);
+    else if (m_.expert_layout(l).up_type != kTypeMxfp4)
         experts_mmq(l, ids, rows, out, st);
     else
         expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),

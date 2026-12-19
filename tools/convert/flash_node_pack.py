@@ -8,6 +8,12 @@ Hugging Face repositories, with no local copy of either:
                      experts as its quantizer left them (per layer: the up and the down types, IQ3_XXS or Q3_K for the
                      Xylolabs IQ3_XXS set), each expert's blob [up rows | down rows] cut from its two tensors
 
+  --experts-exl3 URL instead of --experts-gguf: an ExLlamaV3 checkpoint of the model (its resolve/<rev>/ base URL, the
+                     mul1 codebook, as Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw): each expert's w1 (up) and w2
+                     (down) trellises, tiles reordered output-major as tools/convert/exl3_checkpoint.py does, and their fp16
+                     vectors; the blob [up | down | suh_up svh_up 0 0 suh_down svh_down] (the six vectors of an EXL3 blob,
+                     the gateless up's in the gate's place, the up's place zeros), types 160 + 2 K
+
   --node master|worker, --cut M   the node's half: the master the sublayers before MoE layer M's mixer, the embedding and
                      the vision tower; the worker the rest, the readout and head, the MTP block. experts.layout lists
                      every layer (the other node's with no bytes in this pack) so both packs read the same geometry.
@@ -290,7 +296,148 @@ class GgufExperts:
                 yield ("experts", batch)
 
 
+class Exl3Experts:
+    """The experts section from an ExLlamaV3 checkpoint (mul1): the node's MoE layers' blobs, and the MTP block's MXFP4
+    from the release. Every expert of a layer must share one rate, up and down each."""
+
+    TYPE_BASE = 160
+
+    def __init__(self, base: str, ck, g, node: str, cut: int, cache: pathlib.Path):
+        self.base, self.ck, self.g = base.rstrip("/") + "/", ck, g
+        idx = cache / "exl3.index.json"
+        if not idx.is_file():
+            fetch(self.base + "model.safetensors.index.json", idx)
+        wmap = json.loads(idx.read_text(encoding="utf-8"))["weight_map"]
+        qc = cache / "exl3.config.json"
+        if not qc.is_file():
+            fetch(self.base + "config.json", qc)
+        q = json.loads(qc.read_text(encoding="utf-8")).get("quantization_config") or {}
+        if q.get("quant_method") != "exl3" or q.get("codebook", "mul1") != "mul1":
+            raise S.ConvertError(f"{self.base}: not an EXL3 mul1 checkpoint ({q})")
+        self.t = {}
+        heads = {}
+        need = sorted({wmap[k] for k in wmap if ".experts." in k})
+        for sh in need:
+            url = self.base + sh
+            n = struct.unpack("<Q", http_pread(url, 0, 8))[0]
+            heads[sh] = (url, n, json.loads(http_pread(url, 8, n)))
+        for sh, (url, n, head) in heads.items():
+            for k, v in head.items():
+                if k == "__metadata__" or ".experts." not in k:
+                    continue
+                a, b = v["data_offsets"]
+                self.t[k] = (url, 8 + n + a, v["dtype"], list(v["shape"]), b - a)
+        ne, nf = g.latent, g.ff_exp
+        self.layers = []   # (layer, up type, down type, up bytes, down bytes, local)
+        for li in range(len(g.moe)):
+            ku = kd = None
+            for e in range(g.n_expert):
+                for m, (kin, kout) in (("w1", (ne, nf)), ("w2", (nf, ne))):
+                    p = f"layers.{g.moe[li]}.experts.{e}.{m}."   # the release's names: the mixer's sublayer
+                    tr = self.t.get(p + "trellis")
+                    if tr is None or self.t.get(p + "suh") is None or self.t.get(p + "svh") is None:
+                        raise S.ConvertError(f"{p}: missing in the EXL3 checkpoint")
+                    sh = tr[3]
+                    if tr[2] != "I16" or sh[:2] != [kin // 16, kout // 16] or sh[2] % 16:
+                        raise S.ConvertError(f"{p}trellis: {tr[2]} {sh}")
+                    if self.t[p + "suh"][3] != [kin] or self.t[p + "svh"][3] != [kout] or self.t[p + "suh"][2] != "F16":
+                        raise S.ConvertError(f"{p}: vectors {self.t[p + 'suh'][3]} / {self.t[p + 'svh'][3]}")
+                    k2 = sh[2] // 8   # 16 K words a tile: 2 K = words / 8
+                    if m == "w1":
+                        ku = k2 if ku is None else ku
+                        if ku != k2:
+                            raise S.ConvertError(f"layer {li}: up rates differ between experts ({ku / 2} and {k2 / 2} bits)")
+                    else:
+                        kd = k2 if kd is None else kd
+                        if kd != k2:
+                            raise S.ConvertError(f"layer {li}: down rates differ between experts ({kd / 2} and {k2 / 2} bits)")
+            up, down = ne * nf * ku // 16, nf * ne * kd // 16
+            local = (li < cut) == (node == "master")
+            self.layers.append((li, self.TYPE_BASE + ku, self.TYPE_BASE + kd, up, down, local))
+        self.vec = 6 * (ne + nf)
+        self.mtp = bool(g.mtp) and node == "worker"
+        self.mtp_blob = g.ff_exp * (g.latent // 32 * 17) + g.latent * (g.ff_exp // 32 * 17)
+        self.n_moe = len(g.moe)
+        off = 0
+        self.offsets = {}
+        for li, tu, td, up, down, local in self.layers:
+            self.offsets[li] = off if local else 0
+            if local:
+                off += (up + down + self.vec) * g.n_expert
+        if g.mtp:
+            self.offsets[self.n_moe] = off if self.mtp else 0
+            if self.mtp:
+                off += self.mtp_blob * g.n_expert
+        self.total = off
+
+    def layout_text(self) -> bytes:
+        g = self.g
+        lines = [f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {g.n_expert}, total {self.total}; EXL3 blob "
+                 "[up | down | suh_up svh_up 0 0 suh_down svh_down], no gate; a layer of the other node: offset 0, no bytes here)\n"]
+        for li, tu, td, up, down, local in self.layers:
+            lines.append(f"{li} {tu} {td} {self.offsets[li]} {up + down + self.vec}\n")
+        if g.mtp:
+            lines.append(f"{self.n_moe} {M5.MXFP4} {M5.MXFP4} {self.offsets[self.n_moe]} {self.mtp_blob}\n")
+        return "".join(lines).encode()
+
+    def jobs(self):
+        g = self.g
+        for li, tu, td, up, down, local in self.layers:
+            if not local:
+                continue
+            for e0 in range(0, g.n_expert, 8):
+                spec = []
+                for e in range(e0, min(g.n_expert, e0 + 8)):
+                    spec.append([self.t[f"layers.{g.moe[li]}.experts.{e}.{m}.{part}"] for m in ("w1", "w2") for part in ("trellis", "suh", "svh")])
+                yield ("exl3_experts", g.latent, g.ff_exp, spec)
+        if self.mtp:
+            p = "mtp_layers.0."
+            for e0 in range(0, g.n_expert, M5.EXPERTS_PER_JOB):
+                batch = []
+                for e in range(e0, min(g.n_expert, e0 + M5.EXPERTS_PER_JOB)):
+                    spec = []
+                    for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                        wp, woff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight"]
+                        sp, soff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale"]
+                        spec.append(((wp, woff), (sp, soff), rows, cols))
+                    batch.append((f"{p}expert {e}", spec))
+                yield ("experts", batch)
+
+
+def _exl3_blob(ne: int, nf: int, parts) -> bytes:
+    """One expert's blob from its six tensors' bytes: w1 trellis, suh, svh, w2 trellis, suh, svh."""
+    t1, s1, v1, t2, s2, v2 = parts
+    def om(b, kin, kout):   # [kin/16][kout/16][words] -> output-major [kout/16][kin/16][words]
+        a = np.frombuffer(b, "<u2").reshape(kin // 16, kout // 16, -1)
+        return np.ascontiguousarray(a.transpose(1, 0, 2)).tobytes()
+    zero = bytes(2 * (ne + nf))
+    return om(t1, ne, nf) + om(t2, nf, ne) + s1 + v1 + zero + s2 + v2
+
+
 def _job(args):
+    if args[0] == "exl3_experts":
+        _, ne, nf, spec = args
+        out = []
+        # the batch's tensors, read in runs of neighbours of one shard (a gap under 1 MiB is read through)
+        flat = [t for ex in spec for t in ex]
+        order = sorted(range(len(flat)), key=lambda i: (flat[i][0], flat[i][1]))
+        got = [None] * len(flat)
+        i = 0
+        while i < len(order):
+            url, a0 = flat[order[i]][0], flat[order[i]][1]
+            j, end = i, a0 + flat[order[i]][4]
+            while j + 1 < len(order) and flat[order[j + 1]][0] == url and flat[order[j + 1]][1] - end < (1 << 20) \
+                    and flat[order[j + 1]][1] + flat[order[j + 1]][4] - a0 < (256 << 20):
+                j += 1
+                end = max(end, flat[order[j]][1] + flat[order[j]][4])
+            b = http_pread(url, a0, end - a0)
+            for q in order[i:j + 1]:
+                o = flat[q][1] - a0
+                got[q] = b[o:o + flat[q][4]]
+            i = j + 1
+        for x in range(len(spec)):
+            out.append(_exl3_blob(ne, nf, got[6 * x:6 * x + 6]))
+        return b"".join(out)
     if args[0] == "gguf_experts":
         _, (uu, uo, up), (du, do, down), n = args
         ub = http_pread(uu, uo, up * n)
@@ -318,7 +465,9 @@ def flash_geometry(prm: dict):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", required=True)
-    ap.add_argument("--experts-gguf", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--experts-gguf")
+    src.add_argument("--experts-exl3")
     ap.add_argument("--node", choices=("master", "worker"), required=True)
     ap.add_argument("--cut", type=int, required=True)
     ap.add_argument("--out")
@@ -337,8 +486,9 @@ def main():
         ck = RemoteCheckpoint(a.checkpoint, cache)
         g = flash_geometry(ck.params)
         mine, first = node_sublayers(g, a.node, a.cut)
-        gg = Gguf(a.experts_gguf)
-        print(f"headers read in {time.time() - t0:.1f} s: release {len(ck.t)} tensors, GGUF {len(gg.t)}", flush=True)
+        gg = Gguf(a.experts_gguf) if a.experts_gguf else None
+        print(f"headers read in {time.time() - t0:.1f} s: release {len(ck.t)} tensors"
+              f"{f', GGUF {len(gg.t)}' if gg else ''}", flush=True)
         plan = M5.Plan.__new__(M5.Plan)
         if not g.mtp_shortcut and g.mtp:
             # the MTP block routes the post-attention norm's rows: its moe_norm is the ffn_norm (the engine reads the
@@ -351,7 +501,11 @@ def main():
         plan.mx = lambda name, srcs, rows, cols, own=False: plain_mx(plan, name, srcs, rows, cols, own=True)
         M5.Plan.__init__(plan, ck, g, vision and a.node == "master")
         plan.items = [it for it in plan.items if keep_item(it[0], a.node, mine)]
-        experts = GgufExperts(gg, ck, g, a.node, a.cut)
+        if gg:
+            experts = GgufExperts(gg, ck, g, a.node, a.cut)
+        else:
+            experts = Exl3Experts(a.experts_exl3, ck, g, a.node, a.cut, cache)
+            print(f"EXL3 headers: {len(experts.t)} expert tensors in {time.time() - t0:.1f} s", flush=True)
         gbytes = sum(M5.Plan.type_bytes(t, s) for _, t, s, _, _ in plan.items)
         types = {}
         for li, tu, td, up, down, local in experts.layers:
@@ -422,11 +576,12 @@ def main():
             meta = {
                 "format": "basalt", "version": 2, "name": a.name, "arch": M5.ARCH,
                 "converter": {"tool": "tools/convert/flash_node_pack.py", "node": a.node, "cut": a.cut},
-                "sources": [{"checkpoint": a.checkpoint, "experts_gguf": a.experts_gguf}],
+                "sources": [{"checkpoint": a.checkpoint, "experts_gguf": a.experts_gguf} if gg else
+                            {"checkpoint": a.checkpoint, "experts_exl3": a.experts_exl3}],
                 "gguf_kv": kv, "tensors": tens,
                 "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
                 "params": ck.params,
-                "experts_gguf_kv": gg.kv,
+                "experts_gguf_kv": gg.kv if gg else None,
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()

@@ -111,6 +111,25 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     const unsigned ce = (unsigned) cap_entries;
 
+    if (L.relu2_cap > 0.f) {   // gateless (Mistral 5): the up alone, its vectors in the gate's place; the squared ReLU
+        if (cpu::stq_pair_supported(L.gu_type)) {
+            basalt::log::error("basalt", "exl3_expert_grouped: a gateless STQ expert");
+            std::exit(1);
+        }
+        exl3_in_kernel<<<dim3((unsigned) (ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
+                                                                       nullptr, ne, nf, (long long) cap_entries);
+        PdlScope pdl(true);
+        RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, L.up_off, (size_t) 0, (long long) cap_entries, 1, ne, nf};
+        launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (nf / 16), gy), s, a);
+        launch_pdl(exl3_mid_relu2_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   (const float*) gu, ha, vec_off, ne, nf, L.relu2_cap);
+        RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
+        launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
+        launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
+                   (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
+        check("exl3_expert_grouped relu2");
+        return;
+    }
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
                                                                        nullptr, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)

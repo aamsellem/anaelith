@@ -3,6 +3,8 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -316,8 +318,12 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
     bk::moe_plan(w.ids, rows, k, g_.n_expert, m_.expert_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     const bk::NativeExpertLayout& L = m_.expert_layout(mw.layer);   // its types: MXFP4, or a GGUF's
     const int pairs = rows * k;
-    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
-                              w.ex_scr, w.ex_rows, stream_);
+    if (bk::cpu::exl3_supported(L.gu_type))   // EXL3: the floats, each expert transforms them itself
+        bk::exl3_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.lat,
+                                w.ex_scr, w.ex_rows, stream_, 0);
+    else
+        bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
+                                  w.ex_scr, w.ex_rows, stream_, 0);
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
