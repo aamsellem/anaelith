@@ -7,8 +7,11 @@
 //           picks [rows] int32, then for each feature its rows (int8: the rows' scales first)
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include <cmath>
 #include <cstdio>
