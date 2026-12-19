@@ -927,4 +927,14 @@ void set_gdp_decay_floor(float floor) {
     cudaMemcpyToSymbol(c_decay_floor, &v, sizeof v);
 }
 
+__global__ void count_picks_kernel(const int32_t* __restrict__ ids, int n, int* __restrict__ hist) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && ids[i] >= 0) atomicAdd(hist + ids[i], 1);
+}
+
+void count_picks(const int32_t* ids, int n, int* hist, void* stream) {
+    if (n <= 0) return;
+    count_picks_kernel<<<(unsigned) ((n + 127) / 128), 128, 0, (cudaStream_t) stream>>>(ids, n, hist);
+}
+
 }  // namespace basalt::models::mistral5

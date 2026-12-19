@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/mtp_experts.hpp"
 #include "models/mistral5/node.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -70,6 +71,7 @@ Mistral5Model::~Mistral5Model() {
         if (e) cudaEventDestroy(e);
     if (side_) cudaStreamDestroy(side_);
     if (stream_) cudaStreamDestroy(stream_);
+    mtp_ex_.reset();
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
@@ -85,6 +87,10 @@ Mistral5Model::~Mistral5Model() {
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
+
+const unsigned long long* Mistral5Model::expert_tab(int l) const {
+    return mtp_ex_ && l == (int) pack_.experts.size() ? mtp_ex_->tab() : experts_->tab(l);
+}
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
 
@@ -396,6 +402,21 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         // the MTP keeps its own depth, so --spec above it only lengthens the copies
         lookup_rows_ = std::min(req.spec, kRows);
     }
+    // a two-node worker whose trunk experts are a GGUF's (Flash): the drafter's experts stay out of the tier and its RAM,
+    // a set of them on the card following its picks (BASALT_MTP_SLOTS, default 128; 0 keeps them in the tier)
+    if (mtp_ && node_role_ == 2 && (int) pack_.experts.size() == g.n_moe + 1) {
+        bool gguf = false;
+        for (int l = 0; l < g.n_moe; ++l) gguf |= pack_.experts[(size_t) l].gu_type != 39;
+        const char* ms = std::getenv("BASALT_MTP_SLOTS");
+        mtp_slots_ = ms != nullptr && *ms ? std::atoi(ms) : gguf ? 128 : 0;
+        if (mtp_slots_ > 0) {
+            mtp_layer_ = pack_.experts.back();
+            pack_.experts.pop_back();
+            mtp_layout_ = kernels::native_expert_layout(mtp_layer_.gu_type, mtp_layer_.d_type, g.n_latent, g.n_ff_exp);
+            kernels::native_expert_gateless(mtp_layout_, g.clamp);
+            if (mtp_layer_.blob_bytes != mtp_layout_.bytes) return fail("experts.layout: the MTP block's blob is not an [up | down] expert");
+        }
+    }
     layouts_.clear();
     for (const ExpertLayer& el : pack_.experts) {
         kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
@@ -446,6 +467,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
+    if (mtp_slots_ > 0) {   // the drafter's slots before the tier takes the card's room
+        mtp_ex_ = std::make_unique<MtpExperts>();
+        if (!mtp_ex_->open(fd_, pack_.experts_range.offset + mtp_layer_.offset, mtp_layer_.blob_bytes, mtp_layer_.blob_bytes, g.n_expert,
+                           mtp_slots_, err))
+            return fail(err);
+    }
     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;

@@ -81,6 +81,7 @@ struct MtpWeights {
 };
 
 class TierExperts;
+class MtpExperts;
 class PromptPath;
 struct BatchScratch;
 
@@ -121,7 +122,12 @@ public:
     int lookup_rows() const { return lookup_rows_; }   ///< the rows of a prompt-lookup window at most (0: --spec below 2)
     core::ExpertTier* tier() const { return tier_.get(); }
     /// Expert layer l's blob layout for the native kernels (gateless, squared ReLU): MXFP4 as released, or a GGUF's types.
-    const kernels::NativeExpertLayout& expert_layout(int l) const { return layouts_[(size_t) l]; }
+    const kernels::NativeExpertLayout& expert_layout(int l) const {
+        return (size_t) l < layouts_.size() ? layouts_[(size_t) l] : mtp_layout_;
+    }
+    /// Expert layer l's device table of blobs (0: not on the card): the tier's, or the drafter's own (mtp_experts.hpp).
+    const unsigned long long* expert_tab(int l) const;
+    MtpExperts* mtp_experts() const { return mtp_ex_.get(); }
     /// Every trunk expert layer is MXFP4: the prompt path's W4A8 products run them. Otherwise a prompt is read in windows.
     bool prompt_experts() const { return prompt_experts_; }
     TierExperts* experts() const { return experts_.get(); }
@@ -213,6 +219,10 @@ private:
     int reserve_mib_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::vector<kernels::NativeExpertLayout> layouts_;
+    kernels::NativeExpertLayout mtp_layout_{};
+    std::unique_ptr<MtpExperts> mtp_ex_;
+    ExpertLayer mtp_layer_{};
+    int mtp_slots_ = 0;   // the drafter's experts outside the tier: its slots on the card (0: in the tier)
     bool prompt_experts_ = true;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;

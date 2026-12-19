@@ -12,6 +12,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/mtp_experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
@@ -294,7 +295,8 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, w.ids, stream_);
     }
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    if (MtpExperts* mx = m_.mtp_experts(); mx && mw.layer == g_.n_moe) count_picks(w.ids, rows * k, mx->hist(), stream_);   // the drafter's picks
+    bk::moe_plan(w.ids, rows, k, g_.n_expert, m_.expert_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     const bk::NativeExpertLayout& L = m_.expert_layout(mw.layer);   // its types: MXFP4, or a GGUF's
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,

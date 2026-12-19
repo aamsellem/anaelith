@@ -1,5 +1,6 @@
 // src/models/mistral5/session_mtp.cpp - the MTP block: its caches over the conversation's rows (each position's entry
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
+#include "models/mistral5/mtp_experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
@@ -222,6 +223,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (MtpExperts* mx = m_.mtp_experts()) mx->apply(stream_);   // the experts read in since the last chain take their slots
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(n);
@@ -253,6 +255,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (MtpExperts* mx = m_.mtp_experts()) mx->after_chain(stream_);
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
