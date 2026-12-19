@@ -15,6 +15,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
+
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
@@ -380,7 +382,20 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         const bool narrow_32w = ct == 1 && nb >= 128 && sms > 0 && blocks <= sms / 4;
         const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
         const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
-        if (ct == 1) {
+        // BASALT_MX_WARPS=8|16|32 (a trial): the warps a block of a long-K product of up to 8 columns takes, in place of
+        // the wave fit below (tuned on matrices a third the size of Mistral 5 Flash's DeltaProduct projections)
+        static const int force = [] {
+            const char* e = std::getenv("BASALT_MX_WARPS");
+            return e != nullptr && *e ? std::atoi(e) : 0;
+        }();
+        if (force != 0 && ct == 1 && nb >= 128 && blocks > sms) {
+            if (force == 32) launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+            else if (force == 16) launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            else if (force == 328) {
+                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
+                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+            } else launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+        } else if (ct == 1) {
             if (narrow_32w) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
