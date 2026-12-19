@@ -241,8 +241,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         return most;
     };
-    // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
+    // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends. MMQ
+    // layers' chunks are narrow (kMmqChunk): the chunks of a pass share each layer's copies, so the tier lends the room
+    // for a pass of the read's chunks too (up to 16, a node's piece)
+    const int mmq_pass = mmq_layers() ? std::min({kMaxPass, 16, (std::max(rows, 1) + rows_ - 1) / rows_}) : 1;
+    const auto pass_room = [&] { return mmq_pass > 1 ? (uint64_t) (mmq_pass - 1) * rows_ * pass_row_bytes(g) : 0; };
+    uint64_t own = work_bytes(rows_) + kMargin + pass_room();
     int most = most_off();
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
@@ -261,7 +265,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
+            own = work_bytes(rows_) + kMargin + pass_room();
             round = -1;
             continue;
         }
@@ -276,13 +280,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
     // Use only the remaining room for extra streams, without another lend or a smaller chunk.
     int pass = 1;
-    if (most > 0 && rows_ < want) {
+    if (most > 0 && (rows_ < want || mmq_pass > 1)) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
+        const uint64_t need = tier->free_floor() + own - pass_room() + 2 * (uint64_t) most * slot;
         const uint64_t spare = free_b > need ? free_b - need : 0;
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
