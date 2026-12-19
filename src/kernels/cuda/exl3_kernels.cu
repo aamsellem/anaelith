@@ -311,6 +311,20 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
     n = std::min(n, kDqBatch);
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     DqArgs a{};
+    if (L.relu2_cap > 0.f) {   // gateless: the up alone, [n_ff][n_embd], its vectors in the gate's place
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* b = (const uint8_t*) blobs[i];
+            const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+            DqMat& M = a.m[i];
+            M.w = (const uint32_t*) (b + L.up_off);
+            M.suh = vec;
+            M.svh = vec + ne;
+            M.dst = dst[i];
+            M.n_in = ne; M.n_out = nf; M.row_mul = 1; M.row_add = 0;
+        }
+        dequant_matrices(L.gu_type, a, n, (cudaStream_t) stream);
+        return;
+    }
     for (int i = 0; i < n; ++i) {
         const uint8_t* b = (const uint8_t*) blobs[i];
         const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));

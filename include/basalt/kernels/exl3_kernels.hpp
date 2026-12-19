@@ -82,6 +82,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);
 /// The blob's down matrix in the original basis as fp16: n_embd rows of n_ff.
 void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);
+/// A gateless layout (relu2_cap > 0): exl3_dequant_gu_f16* write the up alone, n_ff rows of n_embd.
 /// The same for up to kDqBatch experts in one launch, each expert's result in its own dst: a single expert's 200
 /// gate/up tiles leave the machine mostly idle, four experts' 800 fill it.
 void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,

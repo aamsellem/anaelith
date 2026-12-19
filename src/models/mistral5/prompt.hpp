@@ -169,15 +169,25 @@ private:
     int32_t* mq_bounds_h_ = nullptr; // pinned [n_expert + 1]: a layer's bounds, read back to cut the slices
     int32_t* mq_rel_h_ = nullptr;    // pinned [kStage][2 n_expert + 2]
     uint64_t mq_n_ = 0;
-    /// A layer whose experts are a GGUF's types (MMQ), or EXL3 (their own grouped kernels, in plans of kPlanMaxPairs pairs).
+    /// A layer whose experts are a GGUF's types (MMQ), or EXL3 (their own grouped kernels, a chunk read in calls of whole experts).
     bool exl3_layer(int l) const;
     bool mmq_layers() const;
     bool exl3_layers() const;
     void experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
-    void* ex3_scr_ = nullptr;           // EXL3: the grouped call's scratch, and its plan
-    unsigned long long* xp_ptr_ = nullptr;
-    int32_t *xp_start_ = nullptr, *xp_ng_ = nullptr, *xp_dst_ = nullptr, *xp_tok_ = nullptr;
+    // EXL3: kEx3Batch experts' up and down decoded to fp16 at once, and a piece of at most kEx3Rows pairs through them
+    static constexpr int kEx3Rows = 4096;
+    static constexpr int kEx3Batch = 4;
+    uint16_t* x3_w_ = nullptr;          // [2 kEx3Batch][n_ff][n_latent]: ups, then downs
+    float* x3_xf_ = nullptr;            // [kEx3Rows][n_latent] the piece's rows, gathered
+    uint16_t* x3_x16_ = nullptr;        // the same as fp16
+    float* x3_hf_ = nullptr;            // [kEx3Rows][n_ff] the up's products, then relu2
+    uint16_t* x3_h16_ = nullptr;        // the same as fp16
+    float* x3_yf_ = nullptr;            // [kEx3Rows][n_latent] the down's products, scattered to the pairs' rows
+    int32_t* x3_bounds_h_ = nullptr;    // pinned
+    static uint64_t ex3_bytes(int64_t LT, int64_t F) {
+        return 2 * (uint64_t) kEx3Batch * F * LT * 2 + (uint64_t) kEx3Rows * (LT * 4 + LT * 2 + F * 4 + F * 2 + LT * 4) + 6 * 256;
+    }
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     std::vector<float*> pass_streams_;
