@@ -185,9 +185,16 @@ void Session::draft_chain(int n) {
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
         float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
-        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
-        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
-                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+        int32_t* pick = ds_.io + kMaxDrafts + 1 + j;
+        if (m_.head_screen()) {
+            bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+            bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, pick,
+                               m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+        } else {   // a width the 2-bit copy has no kernel for (Flash's 5632): the whole draft head, its best row
+            mx8(w, head, w.hn, 1, ds_.logits);
+            if (!m_.draft_map() || !bk::sample_greedy_top_prob(ds_.logits, 1, (int) head.rows, m_.draft_map(), pick, lp, stream_))
+                throw std::runtime_error("the draft head's pick needs the draft vocabulary and thread-block clusters");
+        }
     }
 }
 

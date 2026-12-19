@@ -139,7 +139,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
 }
 
 void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
-    if (!dctx_.on() || !head_screen_) return;
+    if (!dctx_.on()) return;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
     if (prompt) dctx_.prompt(prompt, n);
     if (pick >= 0) dctx_.note(pick);
@@ -153,7 +153,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
     cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
     kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
-    basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
+    if (head_screen_) basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
 
@@ -382,11 +382,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
-        if (!basalt::kernels::mx_screen_supported((int) E) ||
-            !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
-            return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
-        basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
-                          (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        if (!basalt::kernels::mx_screen_supported((int) E)) {   // Flash's 5632: the drafts read the whole draft head
+            if (!dmap_) return fail("--draft-vocab none: a model of this width drafts through the draft vocabulary only");
+            basalt::log::info("basalt mistral5", "draft head: no 2-bit copy for rows of %lld values: a draft reads its %lld rows",
+                              (long long) E, (long long) dv);
+        } else {
+            if (!(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
+                return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+            basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+                              (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        }
         // prompt lookup: a copy of the context verifies in windows of up to --spec rows (the window's kRows at most);
         // the MTP keeps its own depth, so --spec above it only lengthens the copies
         lookup_rows_ = std::min(req.spec, kRows);
