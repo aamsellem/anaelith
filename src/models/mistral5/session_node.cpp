@@ -5,6 +5,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/log.hpp"
 
