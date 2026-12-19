@@ -277,6 +277,12 @@ private:
     int pf_n_ = 0;
     bool pf_windows_ = false;
     double front_ms_ = 0, worker_ms_ = 0, link_ms_ = 0;
+    // BASALT_PROMPT_PROF=1: a prompt chunk's time by part (GDP mixer, sparse attention, dense MLP, routed experts, shared
+    // expert), measured with events around each, logged at the read's end
+    double prof_ms_[5] = {};
+    int64_t prof_rows_ = 0;
+    cudaEvent_t prof_ev_[2] = {};
+    void prof_mark(int part);   // the time since the last mark to `part` (-1: only the mark)
     uint64_t node_windows_ = 0;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's

@@ -16,6 +16,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -322,7 +323,31 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
+void Session::prof_mark(int part) {
+    if (!prof_ev_[0]) {
+        cudaEventCreate(&prof_ev_[0]);
+        cudaEventCreate(&prof_ev_[1]);
+    }
+    cudaEventRecord(prof_ev_[1], stream_);
+    if (part >= 0) {
+        cudaEventSynchronize(prof_ev_[1]);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, prof_ev_[0], prof_ev_[1]);
+        prof_ms_[part] += ms;
+    }
+    std::swap(prof_ev_[0], prof_ev_[1]);
+}
+
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+    static const bool prof_on = [] {
+        const char* e = std::getenv("BASALT_PROMPT_PROF");
+        return e != nullptr && *e == '1';
+    }();
+    const bool prof = prof_on && prompt_rows(rows);
+    if (prof) {
+        prof_mark(-1);
+        if (only_block <= 0) prof_rows_ += rows;
+    }
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -345,6 +370,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             if (prompt_rows(rows)) {
                 prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
+                if (prof) prof_mark(2);
             } else {
                 mx8(w, b.up, w.xf, rows, w.ffh, !xq);
                 glu(w, w.ffh, (int64_t) rows * b.up.rows);
@@ -367,20 +393,24 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 cudaEventRecord(join_ev_, side_);
             } else {
                 moe_start(w, b.moe, w.xr, rows, true);
+                if (prof) prof_mark(3);
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        if (prof) prof_mark(b.b.kind == Kind::Gdp ? 0 : 1);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        if (prof) prof_mark(4);
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
+        if (prof) prof_mark(3);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0 || master()) {
