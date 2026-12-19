@@ -59,6 +59,13 @@ constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+// The drafts a chain makes at most: the pack's MTP depth, or BASALT_MTP_CHAIN (a trial: the block run past the depth it was
+// trained for; a window's cost on a wide model barely grows with its rows, so a draft that is right half the time pays).
+int mtp_chain(int depth) {
+    const char* e = std::getenv("BASALT_MTP_CHAIN");
+    return e != nullptr && *e ? std::max(1, std::atoi(e)) : depth;
+}
+
 }  // namespace
 
 Mistral5Model::Mistral5Model() = default;
@@ -377,7 +384,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the MTP block: drafts with --spec 2 or more (the worker's on two nodes: the master drafts through it, its windows
     // the same shape)
     if (node_role_ == 1 && g.mtp_layers > 0 && req.spec >= 2) {
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = std::min({req.spec - 1, mtp_chain(g.mtp_depth), kMaxDrafts});
         lookup_rows_ = std::min(req.spec, kRows);
     } else if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_;
@@ -389,7 +396,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = std::min({req.spec - 1, mtp_chain(g.mtp_depth), kMaxDrafts});
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
