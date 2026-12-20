@@ -13,6 +13,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -244,6 +245,7 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    ::basalt::kernels::RouterArgs router_args(const MoeWeights& mw, int rows) const;
     void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows);
