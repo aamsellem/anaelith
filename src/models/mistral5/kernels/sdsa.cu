@@ -736,7 +736,8 @@ int sdsa_pass_rows(int limit, void* stream) {
     // Move them into the next pass when they share the last indexer tile with this wave.
     const int wave = kRowBlocksPerSm * multiprocessors((cudaStream_t) stream);
     const int full = limit / wave * wave;
-    return full && (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
+    constexpr int kTile = score_rows<4>();   // Nano's indexer tile (32 rows); Flash's 16-row tiles divide it
+    return full && (full - 1) / kTile == (limit - 1) / kTile ? full : limit;
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
