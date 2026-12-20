@@ -378,7 +378,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // anaelith: the staging is one allocation, so the loan has to hold it whole: a short prompt's loan (what the card
         // misses) can be smaller than the staging while the loan and the room beside it each miss part of it
         const uint64_t stage_b = 2 * (uint64_t) most * slot + 4096;
-        const uint64_t ask = std::max(need, avail + stage_b);
+        // (MMQ and EXL3 packs size their loans with their passes, which already hold the staging: unchanged)
+        const uint64_t ask = shared_pass ? need : std::max(need, avail + stage_b);
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(ask, true, savings() + kMargin, 2);
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
