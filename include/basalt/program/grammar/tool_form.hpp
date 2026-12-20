@@ -19,6 +19,10 @@ struct ToolForm {
     /// A value may hold text_end: the tag ends it only where the call's structure follows.  For a model whose
     /// server-side parser reads values that way; off, the first text_end ends the value.
     bool text_holds_end = false;
+    /// Optional, for a model that writes each call as a message of its own: what ends one call's message and opens the next
+    /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
+    /// grammar, which starts at the trigger.
+    std::string call_join, call_join_end;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the

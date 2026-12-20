@@ -159,6 +159,8 @@ struct Options : CommonOptions {
     bool cvec_default = true;              ///< --cvec-default on|off: a request that does not say (no cvec key) runs with the vector
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
+    std::string kv_disk;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).
