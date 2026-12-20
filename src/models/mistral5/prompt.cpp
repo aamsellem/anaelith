@@ -930,6 +930,10 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     mx::quantize_tokens(lat, rows, LT, LT, act_, st);
     lat_f32_ = lat;   // anaelith: EXL3 and MMQ layers read the float rows they gather
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    // anaelith: EXL3 and MMQ layers wait on the host while they run (bounds and tables read back), so the next layer's
+    // copies go out before them, into the other half of the staging, or they would start only once this layer is done
+    const bool host_paced = exl3_layer(l) || m_.expert_layout(l).up_type != kTypeMxfp4;
+    if (staging_ && !hold_ && host_paced && l + 1 < g.n_moe) issue(l + 1, rows);
     if (exl3_layer(l))
         experts_exl3(l, ids, rows, out, st);
     else if (m_.expert_layout(l).up_type != kTypeMxfp4)
@@ -941,7 +945,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) issue(l + 1, rows);
+        if (!host_paced && l + 1 < g.n_moe) issue(l + 1, rows);
     }
 }
 
