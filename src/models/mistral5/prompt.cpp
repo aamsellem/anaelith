@@ -229,7 +229,7 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
-    const int64_t R = rows_, P = R * g.n_used;
+    const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
     // When both fit in the loan, put work at the deep end. The first layers have many
     // copies there and we can read them before work starts. On a smaller loan take staging first.
     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
