@@ -775,7 +775,7 @@ public:
             node_pic_ = h.pic != 0;
             left_rows_ = left_rows_ || h.cut > 0;   // rows that stopped short of this node's last layers
             err_.clear();
-            if (why.empty() && !chunk(node_tok_.data(), nullptr, h.T, h.pos0, 0, hist, h.next_T > 0 ? node_next_.data() : nullptr, h.next_T)) {
+            if (why.empty() && !chunk(node_tok_.data(), nullptr, h.T, h.pos0, 0, hist, h.next_T > 0 ? node_next_.data() : nullptr, h.next_T, {})) {   // the worker reports no progress
                 sync_streams();
                 why = err_.empty() ? "deepseek41: prefill failed" : err_;
             }
