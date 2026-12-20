@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
+#include <cstdlib>
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/device_take.hpp"
@@ -368,9 +369,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
+        if (std::getenv("BASALT_PROMPT_DEBUG"))
+            basalt::log::info("basalt mistral5", "prompt path debug: round %d rows %d need %llu MiB avail %llu MiB most %d own %llu extra %llu lent %llu",
+                              round, rows_, (unsigned long long) (need >> 20), (unsigned long long) (avail >> 20), most,
+                              (unsigned long long) (own >> 20), (unsigned long long) (extra >> 20), (unsigned long long) (tier->lent_bytes() >> 20));
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, 2);
+        // anaelith: the staging is one allocation, so the loan has to hold it whole: a short prompt's loan (what the card
+        // misses) can be smaller than the staging while the loan and the room beside it each miss part of it
+        const uint64_t stage_b = 2 * (uint64_t) most * slot + 4096;
+        const uint64_t ask = std::max(need, avail + stage_b);
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(ask, true, savings() + kMargin, 2);
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -422,10 +431,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bufs_.base = tier->lent_data();
     // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    const bool protect = loan && loan <= savings();
+    bool protect = loan && loan <= savings();
     bufs_.left = protect ? 0 : loan;
     stage_n_ = most;
-    const cudaError_t status = alloc_all();
+    cudaError_t status = alloc_all();
+    if (status == cudaErrorMemoryAllocation && protect) {
+        // anaelith: the sharing's savings cover the loan but the buffers did not fit beside it (a short prompt: its small
+        // loan and the room left outside it are both under the buffers and the staging): take them from the loan instead
+        cudaGetLastError();
+        free_all();
+        protect = false;
+        bufs_.base = tier->lent_data();
+        bufs_.left = loan;
+        stage_n_ = most;
+        status = alloc_all();
+    }
     if (status != cudaSuccess) {
         cudaGetLastError();
         if (status == cudaErrorMemoryAllocation) return fallback();
