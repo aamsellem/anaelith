@@ -118,6 +118,44 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     std::vector<float> out(q.size()), again(q.size());
     attend(rows, out.data());
     attend(rows, again.data());
+    if (!decode && type == mg::KvType::I8) {
+        const size_t bytes = (size_t) std::min<int64_t>(keys, cap) * KV * HD * sizeof(__half);
+        ck(cudaMalloc(&a.stage_k, bytes));
+        ck(cudaMalloc(&a.stage_v, bytes));
+        cudaEvent_t t, u;
+        ck(cudaEventCreate(&t));
+        ck(cudaEventCreate(&u));
+        for (int pass : {0, 1, 1, 0}) {
+            a.stage_bytes = bytes - (pass ? 0 : 1);
+            ck(cudaMemset(a.stage_k, 0x7f, bytes));
+            ck(cudaMemset(a.stage_v, 0x7f, bytes));
+            ck(cudaEventRecord(t));
+            for (int i = 0; i < 4; ++i) mg::attn_prompt(a, rows, nullptr);
+            ck(cudaEventRecord(u));
+            ck(cudaEventSynchronize(u));
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, t, u));
+            ck(cudaMemcpy(again.data(), dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            unsigned k = 0, v = 0;
+            ck(cudaMemcpy(&k, a.stage_k, sizeof(k), cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(&v, a.stage_v, sizeof(v), cudaMemcpyDeviceToHost));
+            const bool used_k = k != 0x7f7f7f7fu, used_v = v != 0x7f7f7f7fu;
+            const bool same = !std::memcmp(out.data(), again.data(), out.size() * sizeof(float));
+            std::printf("rows %d keys %lld stage %d used %d exact %d ms %.4f\n",
+                        rows, (long long) keys, pass, used_k && used_v, same, ms / 4);
+            if (!same || used_k != (pass != 0) || used_v != (pass != 0)) std::exit(1);
+        }
+        ck(cudaEventDestroy(t));
+        ck(cudaEventDestroy(u));
+        ck(cudaFree(a.stage_k));
+        ck(cudaFree(a.stage_v));
+        a.stage_k = a.stage_v = nullptr;
+        a.stage_bytes = 0;
+        if (rows == 2048) {
+            cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
+            return;
+        }
+    }
     // Check every seventh row and the last. The prompt rounds its queries to fp16.
     // Decode keeps the residual as a second term, so compare against the full query.
     double max_err = 0, sum_sq = 0, ref_sq = 0;
@@ -173,15 +211,23 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no GPU\n");
         return 77;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
+        run("ring",2048,4096,4095,2048,0.25,mg::KvType::I8);
+        for (int keys : {2048,4096,16384,32768,65536,106496,131072}) {
+            run("stage",0,keys,keys-2048,2048,0.25,mg::KvType::I8);
+        }
+        return 0;
+    }
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    run("int8, short ring with partial last tile", 2048, 4128, 0, 129, 0.25, mg::KvType::I8);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
