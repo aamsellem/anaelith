@@ -90,4 +90,19 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
 
+/// Bytes of one [n_out][n_in] weight matrix in block_mxfp8 layout (n_in a multiple of 128):
+/// 4 UE8M0 scales + 128 E4M3 codes = 132 B per 128-value block.
+inline size_t exl3_mxfp8_matrix_bytes(int64_t n_out, int64_t n_in) noexcept {
+    return (size_t) n_out * (size_t) (n_in / 128) * 132u;
+}
+/// Batch-dequantize `n` experts directly to block_mxfp8 for W8A8 prefill (zero host sync).
+/// `blobs` and optional `bounds` ([n + 1]) are device pointers; experts with bounds[e+1] <= bounds[e] are skipped.
+/// Gateless layouts (relu2_cap > 0) write up [n_ff][n_embd]; gated layouts write concatenated [gate | up].
+void exl3_dequant_gu_mxfp8_batch(const NativeExpertLayout& L, const void* const* blobs, const int32_t* bounds,
+                                 uint8_t* dst, int n, void* stream);
+/// Batch-dequantize `n` experts' down matrices [n_embd][n_ff] directly to block_mxfp8.
+/// `blobs` must point to the expert blob starts (same array as gu, NOT down-offset pointers).
+void exl3_dequant_down_mxfp8_batch(const NativeExpertLayout& L, const void* const* blobs, const int32_t* bounds,
+                                   uint8_t* dst, int n, void* stream);
+
 }  // namespace basalt::kernels

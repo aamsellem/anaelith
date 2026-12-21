@@ -81,7 +81,6 @@ PromptPath::~PromptPath() {
     if (bounce_.host) cudaFreeHost(bounce_.host);
     if (mq_bounds_h_) cudaFreeHost(mq_bounds_h_);
     if (mq_rel_h_) cudaFreeHost(mq_rel_h_);
-    if (x3_bounds_h_) cudaFreeHost(x3_bounds_h_);
     delete static_cast<mmq::Context*>(mmq_);
 }
 
@@ -179,11 +178,6 @@ bool PromptPath::init(std::string& err) {
             return false;
         }
     }
-    if (exl3_layers() && !x3_bounds_h_ &&
-        cudaHostAlloc((void**) &x3_bounds_h_, (size_t) (m_.geo().n_expert + 1) * 4, cudaHostAllocDefault) != cudaSuccess) {
-        err = "cannot pin the prompt's EXL3 expert bounds";
-        return false;
-    }
     return open_bounce(err);
 }
 
@@ -265,15 +259,7 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
-    if (exl3_layers()) {
-        const size_t F = (size_t) g.n_ff_exp, Lt = (size_t) LT;
-        x3_w_ = (uint16_t*) a(2 * (size_t) kEx3Batch * F * Lt * 2);
-        x3_xf_ = (float*) a((size_t) kEx3Rows * Lt * 4);
-        x3_x16_ = (uint16_t*) a((size_t) kEx3Rows * Lt * 2);
-        x3_hf_ = (float*) a((size_t) kEx3Rows * F * 4);
-        x3_h16_ = (uint16_t*) a((size_t) kEx3Rows * F * 2);
-        x3_yf_ = (float*) a((size_t) kEx3Rows * Lt * 4);
-    }
+    if (exl3_layers()) x3_w_ = (uint8_t*) a((size_t) ex3_bytes(LT, g.n_ff_exp));
     if (mmq_layers()) {
         mq_a_ = a(mmq::q8_bytes(P, LT));
         mq_h_ = (float*) a((size_t) kMmqSlice * g.n_ff_exp * 4);
@@ -954,63 +940,53 @@ bool PromptPath::exl3_layers() const {
     return false;
 }
 
-// EXL3 experts: the pairs sorted by expert (moe_sort); kEx3Batch experts at a time decoded to fp16 in the original basis
-// (exl3_dequant_*_f16_multi, a gateless up), then for each expert, in pieces of at most kEx3Rows pairs: its rows
-// gathered as fp16, H = relu2(X up^T) on cuBLAS, Y = H down^T, each pair's row scattered to `out`. A chunk reads each
-// expert's trellis once. Every expert of the layer is on the card while it runs (up_ptrs_ holds the staged blobs).
+// EXL3 experts (upstream's #3710): the pairs sorted by expert, then kEx3Batch experts at a time: their ups decoded straight
+// to MXFP8 (exl3_dequant_*_mxfp8_batch, from the device's own table and bounds, an expert with no pair skipped), the up
+// product into the squared ReLU's MXFP8 rows, the downs over the same buffer, the down product to each pair's row of `out`.
+// Nothing is read back, so the layer runs ahead on the stream like an MXFP4 one.
 void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const int64_t max_pairs = (int64_t) rows * g.n_used;
     const bk::NativeExpertLayout& L = m_.expert_layout(l);
     bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
-    if (cudaMemcpyAsync(x3_bounds_h_, eb_.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess)
-        throw std::runtime_error("mistral5 prompt experts: reading the bounds failed");
-    // the blobs' device addresses, as the staging laid them out (read back once a layer: 4 KiB)
-    std::vector<const void*> blob((size_t) NE);
-    if (cudaMemcpyAsync(blob.data(), up_ptrs_ + (size_t) l * NE, (size_t) NE * sizeof(void*), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess)
-        throw std::runtime_error("mistral5 prompt experts: reading the expert table failed");
-    const int32_t* B = x3_bounds_h_;
-    std::vector<int> live;
-    for (int e = 0; e < NE; ++e)
-        if (B[e + 1] > B[e]) live.push_back(e);
-    const cublasHandle_t h = (cublasHandle_t) blas_;
-    cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
-    const float one = 1.f, zero = 0.f;
-    const size_t W = (size_t) F * LT;
-    for (size_t i0 = 0; i0 < live.size(); i0 += kEx3Batch) {
-        const int nb = (int) std::min<size_t>(kEx3Batch, live.size() - i0);
-        const void* bl[kEx3Batch];
-        uint16_t* wu[kEx3Batch];
-        uint16_t* wd[kEx3Batch];
-        for (int b = 0; b < nb; ++b) {
-            bl[b] = blob[(size_t) live[i0 + b]];
-            wu[b] = x3_w_ + (size_t) b * W;
-            wd[b] = x3_w_ + (size_t) (kEx3Batch + b) * W;
-        }
-        bk::exl3_dequant_gu_f16_multi(L, bl, wu, nb, st);     // up: [F][LT]
-        bk::exl3_dequant_down_f16_multi(L, bl, wd, nb, st);   // down: [LT][F]
-        for (int b = 0; b < nb; ++b) {
-            const int e = live[i0 + b];
-            for (int64_t o = B[e]; o < B[e + 1]; o += kEx3Rows) {
-                const int n = (int) std::min<int64_t>(kEx3Rows, B[e + 1] - o);
-                bk::gather_rows((const uint8_t*) lat_f32_, (int64_t) LT * 4, eb_.tok + o, n, (uint8_t*) x3_xf_, st);
-                bk::f32_to_f16_bulk(x3_xf_, x3_x16_, (int64_t) n * LT, st);
-                // H^T [F][n] = up [F][LT] . X^T [LT][n] (column-major: up as stored is LT x F, transposed)
-                if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, F, n, LT, &one, wu[b], CUDA_R_16F, LT, x3_x16_, CUDA_R_16F, LT,
-                                 &zero, x3_hf_, CUDA_R_32F, F, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
-                    throw std::runtime_error("mistral5 prompt experts: the EXL3 up product failed");
-                relu2(x3_hf_, x3_hf_, (int64_t) n * F, g.clamp, st);
-                bk::f32_to_f16_bulk(x3_hf_, x3_h16_, (int64_t) n * F, st);
-                // Y^T [LT][n] = down [LT][F] . H^T [F][n]
-                if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, LT, n, F, &one, wd[b], CUDA_R_16F, F, x3_h16_, CUDA_R_16F, F,
-                                 &zero, x3_yf_, CUDA_R_32F, LT, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
-                    throw std::runtime_error("mistral5 prompt experts: the EXL3 down product failed");
-                bk::scatter_rows_f32(x3_yf_, out, eb_.dst + o, n, LT, st);
-            }
-        }
+    for (int e0 = 0; e0 < NE; e0 += kEx3Batch) {
+        const int nb = std::min(kEx3Batch, NE - e0);
+        const void* const* blobs = up_ptrs_ + (size_t) l * NE + e0;
+        mx::plan_blocks(eb_.bounds + e0, nb, eb_.blk, st);
+        bk::exl3_dequant_gu_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
+        mx::Product up;
+        up.base = x3_w_;
+        up.stride = bk::exl3_mxfp8_matrix_bytes(F, LT);
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = nb;
+        up.act = route_act_;
+        up.act_rows = rows;
+        up.bounds = eb_.bounds + e0;
+        up.blk_off = eb_.blk;
+        up.blocks = mx::max_blocks(max_pairs, nb);
+        up.ids = eb_.tok;
+        up.relu2_act = eb_.xq_h;
+        up.relu2_rows = max_pairs;
+        up.relu2_cap = g.clamp;
+        mx::run(up, st);
+        bk::exl3_dequant_down_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
+        mx::Product dn;
+        dn.base = x3_w_;
+        dn.stride = bk::exl3_mxfp8_matrix_bytes(LT, F);
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.n = nb;
+        dn.act = eb_.xq_h;
+        dn.act_rows = max_pairs;
+        dn.bounds = eb_.bounds + e0;
+        dn.blk_off = eb_.blk;
+        dn.blocks = up.blocks;
+        dn.dst_ids = eb_.dst;
+        dn.dst = out;
+        dn.ld_dst = LT;
+        mx::run(dn, st);
     }
 }
 
@@ -1018,11 +994,11 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
-    lat_f32_ = lat;   // anaelith: EXL3 and MMQ layers read the float rows they gather
+    lat_f32_ = lat;   // anaelith: MMQ layers read the float rows they gather
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    // anaelith: EXL3 and MMQ layers wait on the host while they run (bounds and tables read back), so the next layer's
-    // copies go out before them, into the other half of the staging, or they would start only once this layer is done
-    const bool host_paced = exl3_layer(l) || m_.expert_layout(l).up_type != kTypeMxfp4;
+    // anaelith: MMQ layers wait on the host while they run (bounds and tables read back), so the next layer's copies go
+    // out before them, into the other half of the staging, or they would start only once this layer is done
+    const bool host_paced = !exl3_layer(l) && m_.expert_layout(l).up_type != kTypeMxfp4;
     if (staging_ && !hold_ && host_paced && l + 1 < g.n_moe) issue(l + 1, rows);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
     if (exl3_layer(l))

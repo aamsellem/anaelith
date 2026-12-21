@@ -203,18 +203,12 @@ private:
     bool exl3_layers() const;
     void experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
-    // EXL3: kEx3Batch experts' up and down decoded to fp16 at once, and a piece of at most kEx3Rows pairs through them
-    static constexpr int kEx3Rows = 4096;
-    static constexpr int kEx3Batch = 4;
-    uint16_t* x3_w_ = nullptr;          // [2 kEx3Batch][n_ff][n_latent]: ups, then downs
-    float* x3_xf_ = nullptr;            // [kEx3Rows][n_latent] the piece's rows, gathered
-    uint16_t* x3_x16_ = nullptr;        // the same as fp16
-    float* x3_hf_ = nullptr;            // [kEx3Rows][n_ff] the up's products, then relu2
-    uint16_t* x3_h16_ = nullptr;        // the same as fp16
-    float* x3_yf_ = nullptr;            // [kEx3Rows][n_latent] the down's products, scattered to the pairs' rows
-    int32_t* x3_bounds_h_ = nullptr;    // pinned
+    // EXL3: kEx3Batch experts' ups, then their downs, decoded to block_mxfp8 for the W8A8 products
+    static constexpr int kEx3Batch = 32;
+    uint8_t* x3_w_ = nullptr;           // kEx3Batch matrices and a tail pad
     static uint64_t ex3_bytes(int64_t LT, int64_t F) {
-        return 2 * (uint64_t) kEx3Batch * F * LT * 2 + (uint64_t) kEx3Rows * (LT * 4 + LT * 2 + F * 4 + F * 2 + LT * 4) + 6 * 256;
+        const uint64_t up = (uint64_t) F * (uint64_t) (LT / 128) * 132, dn = (uint64_t) LT * (uint64_t) (F / 128) * 132;
+        return (uint64_t) kEx3Batch * std::max(up, dn) + 256;
     }
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;

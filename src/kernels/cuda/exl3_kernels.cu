@@ -363,4 +363,59 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }
 
+void exl3_dequant_gu_mxfp8_batch(const NativeExpertLayout& L, const void* const* blobs, const int32_t* bounds,
+                                 uint8_t* dst, int n, void* stream) {
+    if (n <= 0) return;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const int nkb = ne / kHad, tiles_per_mat = nkb * (nf / kHad);
+    const size_t vec_base = L.bytes - cpu::exl3_vec_bytes(ne, nf);
+    const size_t single_mat_bytes = exl3_mxfp8_matrix_bytes(nf, ne);
+    DqMxfp8Args a{};
+    a.blobs = blobs;
+    a.bounds = bounds;
+    a.dst = dst;
+    a.single_mat_bytes = single_mat_bytes;
+    a.n_in = ne;
+    a.n_out = nf;
+    a.nkb = nkb;
+    a.tiles_per_mat = tiles_per_mat;
+    if (L.relu2_cap > 0.f) {   // gateless: the up alone, [n_ff][n_embd], its vectors in the gate's place
+        a.n_mats = 1;
+        a.mat_stride = single_mat_bytes;
+        a.w_off0 = L.up_off;
+        a.vec_off0 = vec_base;
+    } else {                   // gated: concatenated [gate | up] (matching Product::swiglu = true)
+        a.n_mats = 2;
+        a.mat_stride = 2 * single_mat_bytes;
+        a.w_off0 = 0;
+        a.w_off1 = L.up_off;
+        a.vec_off0 = vec_base;
+        a.vec_off1 = vec_base + 2u * (size_t) (ne + nf);
+    }
+    dequant_matrices_mxfp8(L.gu_type, a, n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_down_mxfp8_batch(const NativeExpertLayout& L, const void* const* blobs, const int32_t* bounds,
+                                   uint8_t* dst, int n, void* stream) {
+    if (n <= 0) return;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const int nkb = nf / kHad, tiles_per_mat = nkb * (ne / kHad);
+    const size_t vec_base = L.bytes - cpu::exl3_vec_bytes(ne, nf);
+    const size_t single_mat_bytes = exl3_mxfp8_matrix_bytes(ne, nf);
+    DqMxfp8Args a{};
+    a.blobs = blobs;
+    a.bounds = bounds;
+    a.dst = dst;
+    a.mat_stride = single_mat_bytes;
+    a.single_mat_bytes = single_mat_bytes;
+    a.w_off0 = L.down_off;
+    a.vec_off0 = vec_base + 4u * (size_t) (ne + nf);
+    a.n_in = nf;
+    a.n_out = ne;
+    a.nkb = nkb;
+    a.tiles_per_mat = tiles_per_mat;
+    a.n_mats = 1;
+    dequant_matrices_mxfp8(L.d_type, a, n, (cudaStream_t) stream);
+}
+
 }  // namespace basalt::kernels
