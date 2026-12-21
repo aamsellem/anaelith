@@ -536,8 +536,9 @@ void bench_sparse_down(int H, int FF, int threads) {
     if constexpr (basalt::platform::kArm64) {
         (void) H, (void) FF, (void) threads;
     } else {
-    if (!cpu::cpu_avx512_ok()) return;
-    constexpr int n_exp = 128, T = 4;
+    const bool avx512 = cpu::cpu_avx512_ok();
+    if (!avx512 && !cpu::cpu_avx2_ok()) return;
+    constexpr int n_exp = 256, T = 8;
     const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
     const size_t dn_bytes = dn_row * H;
     std::mt19937 rng(7);
@@ -547,7 +548,7 @@ void bench_sparse_down(int H, int FF, int threads) {
     for (int e = 0; e < n_exp; ++e) cpu::mxfp4_permute_down_colmajor(dn_perm.data() + (size_t) e * dn_bytes, H, FF);
     std::vector<std::vector<uint8_t>> h_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, FF)));
     std::vector<std::vector<float>> h_f(T, std::vector<float>(FF, 0.f));
-    const auto* q = ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0);
+    const auto* q = avx512 ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0) : ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q8_0);
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::uniform_real_distribution<float> ud(0.f, 1.f);
     const void* hp[T];
@@ -579,9 +580,11 @@ void bench_sparse_down(int H, int FF, int threads) {
                 for (int rep = 0; rep < reps && r0 < r1; ++rep)
                     for (int e = 0; e < n_exp; ++e) {
                         if (mode == 0) {
-                            cpu::mxfp4_512_down_rows(dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
+                            (avx512 ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows)(
+                                dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
                         } else {
-                            cpu::mxfp4_512_sparse_down_rows(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
+                            (avx512 ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(
+                                dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
                         }
                     }
                 secs[tid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -594,11 +597,11 @@ void bench_sparse_down(int H, int FF, int threads) {
         std::printf("  %dx%d %-16s nt=%d %2dT: %7.1f us/expert  %6.2f GB/s (dense bytes)\n", H, FF, label, nt, nthr,
                     mx * 1e6 / ((double) n_exp * reps), (double) bytes * n_exp * reps / mx / 1e9);
     };
-    const int nthr = std::min(10, threads);
-    for (int nt : {1, 2, 4}) {
-        one("down dense q8", 0, nt, nthr);
-        one("down sparse f32", 1, nt, nthr);
-    }
+    for (int nthr : {1, std::min(6, threads)})
+        for (int nt : {1, 2, 3, 4, 8}) {
+            one("down dense q8", 0, nt, nthr);
+            one("down sparse f32", 1, nt, nthr);
+        }
     }
 }
 
