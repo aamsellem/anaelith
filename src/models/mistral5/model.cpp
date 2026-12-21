@@ -67,11 +67,18 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 
 }  // namespace
 
+int mtp_draft_count(int spec, int depth) {
+    const char* v = std::getenv("BASALT_MTP_DRAFTS");
+    const int asked = v != nullptr && *v ? std::atoi(v) : 0;
+    const int most = asked > 0 && depth > 0 ? std::min(asked, kMaxDrafts) : std::min(depth, kMtpDrafts);
+    return std::min(spec - 1, most);
+}
+
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
     Sizing z;
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
-    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+    if (z.slots == 1 && drafts >= kMtpDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
@@ -435,7 +442,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the MTP block: drafts with --spec 2 or more (the worker's on two nodes: the master drafts through it, its windows
     // the same shape)
     if (node_role_ == 1 && g.mtp_layers > 0 && req.spec >= 2) {
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = mtp_draft_count(req.spec, g.mtp_depth);
         lookup_rows_ = std::min(req.spec, kRows);
     } else if (g.mtp_layers > 0 && req.spec >= 2) {
         MtpWeights& m = mtp_w_;
@@ -447,7 +454,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = mtp_draft_count(req.spec, g.mtp_depth);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;

@@ -30,7 +30,8 @@ static_assert(kSoloRows <= 32);
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+constexpr int kMtpDrafts = 3;   // the MTP block's trained depth: the drafts of a window by default
+constexpr int kMaxDrafts = 6;   // anaelith: the chain's longest (BASALT_MTP_DRAFTS: the block run on its own state past its depth)
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
@@ -267,6 +268,9 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+/// The MTP drafts of a window: --spec less the anchor, at most the pack's depth; anaelith: BASALT_MTP_DRAFTS=N (1..kMaxDrafts)
+/// in place of the depth, the same on both nodes of a two-node run.
+int mtp_draft_count(int spec, int depth);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context);
 

@@ -149,7 +149,7 @@ public:
         // anaelith: a two-node master settles a window by its last kRows block (node_decode), so its windows stay within
         // one block, as the --spec copies did before upstream's 32-row lookups
         if (master()) return std::max(max_window(), std::min(kRows, m_.lookup_rows()));
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        return m_.slots() == 1 && m_.drafts() >= kMtpDrafts ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
