@@ -463,7 +463,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const char* e = std::getenv("BASALT_PROMPT_PROF");
         return e != nullptr && *e == '1';
     }();
-    const bool prof = (prof_on && prompt_rows(rows)) || (window && window_prof());
+    const bool prof = (prof_on && w.prompt_rows(rows)) || (window && window_prof());
     if (prof) {
         prof_mark(-1);
         if (only_block <= 0) prof_rows_ += rows;

@@ -111,7 +111,7 @@ void Session::feat_capture(Work& w, int feat, const float* x, int row0, int rows
     const int E = g_.n_embd;
     const float* src = x;
     if (fd_.proj) {
-        bf16(fd_.proj + (size_t) feat * fd_.dim * E, fd_.dim, E, x, rows, w.upd, fd_.dim);
+        bf16(w, fd_.proj + (size_t) feat * fd_.dim * E, fd_.dim, E, x, rows, w.upd, fd_.dim);
         src = w.upd;
     }
     cudaMemcpyAsync(fd_.host + ((size_t) feat * fd_.cap + row0) * fd_.dim, src, (size_t) rows * fd_.dim * 4, cudaMemcpyDeviceToHost, stream_);
