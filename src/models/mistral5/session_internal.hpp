@@ -146,6 +146,9 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
+        // anaelith: a two-node master settles a window by its last kRows block (node_decode), so its windows stay within
+        // one block, as the --spec copies did before upstream's 32-row lookups
+        if (master()) return std::max(max_window(), std::min(kRows, m_.lookup_rows()));
         return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
