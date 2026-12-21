@@ -285,7 +285,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::kv_resident: o.kv_resident = v.number; break;
     case Flag::kv_select: o.kv_select = (int) v.number; break;                    // anaelith: the dense stack's sparse K/V reads
     case Flag::kv_select_prefetch: o.kv_select_prefetch = (int) v.number; break;
-    case Flag::ple_io: o.ple_io = text; break;
+    case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
