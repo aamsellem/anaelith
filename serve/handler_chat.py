@@ -14,7 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling, template_switches
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
@@ -32,7 +32,7 @@ class ChatRoutes:
 
     def _openai(self, req):
         template_switches(req)                            # uncensored / control_vector, also in chat_template_kwargs
-        messages, tools, kw = openai_to_messages(req, self.svc.dialect.late_system)
+        messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))

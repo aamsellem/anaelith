@@ -188,7 +188,8 @@ private:
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
     bool issue_next(std::string& err);
-    bool routed_ahead(int il, int T, const float* x, bool has_pre_ev, const float* w, float* out, cudaStream_t st, std::string& err);
+    bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
+                      std::string& err, cudaEvent_t input_ready);
     void stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp

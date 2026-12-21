@@ -493,8 +493,8 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 // The routed experts of one layer for a long chunk: every group of experts is staged ahead of its products, across
 // layer boundaries, so the bus copies overlap the attention and the products of the layers before. The second card
 // computes its share beside them.
-bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, bool has_pre_ev, const float* w, float* out, cudaStream_t st,
-                                 std::string& err) {
+bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
+                                  std::string& err, cudaEvent_t input_ready) {
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, NE = g_.n_expert;
     const int G = (NE + kStageExperts - 1) / kStageExperts;
@@ -534,8 +534,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, bool has_pre_ev
     int64_t end = 0;
     const float* peer_acc = nullptr;
     if (!peer.empty() &&
-        !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err,
-                    has_pre_ev ? (void*) ids_ev_in_ : nullptr))
+        !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err, input_ready))
         return false;
     if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
 

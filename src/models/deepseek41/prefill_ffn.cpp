@@ -264,10 +264,9 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
 bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     const int next = il + 1 - tier_lo_;
     if (!tier_ || (size_t) next >= recent_.size()) return true;
-    const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next]);
-    if (!count) return true;
     const ExpertLayer& layer = m_.pack().experts[(size_t) (il + 1)];
-    if (!direct_weights(layer, g_)) return true;
+    const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next], layer.has_per_expert());
+    if (!count || !direct_weights(layer, g_)) return true;
     // The current layer has consumed both groups, including any slots exchanged between the two buffers.
     if (!stage_ok(cudaStreamWaitEvent(copy_, h_done_[il & 1], 0), err)) return false;
     const size_t stride = staged_stride(layer);
@@ -334,8 +333,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
-    if (ahead_) return routed_ahead(il, T, x, staged, w, out, st, err);
-    const bool has_pre_ev = staged;   // the ids came over on the staging stream: shared() may start on its event
+    const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
+    if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready);
     int32_t* const map_h = h_map_[buf];
     std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
     for (int e = 0; e < T * K; ++e) {
@@ -349,13 +348,11 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, has_pre_ev ? (void*) ids_ev_in_ : nullptr))
-        return false;
+    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
 
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
     early_layer_ = -1;
-    if (early) early_.match(used);
     const int tl = il - tier_lo_;
     if ((size_t) tl < recent_.size())
         recent_[(size_t) tl].assign(used.begin(),
@@ -379,6 +376,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             ++nb;
         }
         const uint64_t group = launch_ - first;
+        if (early && group == 0) early_.match(used, nb);
         Stage& B = stage_[launch_++ & 1];
         // Reuse the pinned arrays once copied, and the same set of device slots once consumed.
         if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err))
