@@ -295,7 +295,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // follow the text where homes stay the profile's
     bool least_homes = false;
     if (s_.homes_least && any_per_expert && peers_.empty() && main_homes > 0 && s_.resident_budget == 0 && s_.diag_tier_ram < 0) {
-        const uint64_t room = core::ram_tier_room(avail, tier_reserve, true);
+        const uint64_t room = core::ram_tier_room(usable, tier_extra, true);
         int lo = 0, hi = main_homes;
         while (lo < hi) {
             const int mid = (lo + hi) / 2;
