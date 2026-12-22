@@ -65,7 +65,10 @@ bool PromptPath::routed_pays(int rows) {
         judged_pool_ = std::max(judged_pool_, (size_t) s.pool_rows);
     }
     // a few rows cost more each than many: a pass's time bounds the reads longer than the routed ones before
-    double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
+    // anaelith: a pass of a short read is nearly all copies, so its time says nothing of the card's work, and a chat of short prompts
+    // alone never took this way: until a routed read is timed, the card's work a row is at most kCardRowMs (an RTX 5090 Laptop: 0.0034)
+    constexpr double kCardRowMs = 0.01;
+    double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? std::min(pass_ms_, kCardRowMs) : -1;
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
     return judged_ = mistral5::routed_pays(split, card, copies);
