@@ -18,6 +18,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include "basalt/log.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/waitpkg.hpp"
@@ -166,9 +167,24 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
             basalt::log::warn("basalt pool", "--exp umwait: this processor has no WAITPKG; parked workers pause");
         }
     }
+    // anaelith: a hybrid CPU's workers on their own cores, P-cores first, so a worker's speed is known; an E-core, about 2.2
+    // times slower on these kernels, leaves a layer's last tasks to the P-cores: the layer ends with its slowest task.
+    // BASALT_POOL_HYBRID=N: N last tasks left (0: only pinned), "off": neither.
+    const char* hy = std::getenv("BASALT_POOL_HYBRID");
+    const bool pin_hybrid = topo_.is_hybrid && hy != nullptr && *hy && std::string(hy) != "off";
+    if (pin_hybrid) {
+        n_fast_ = (std::min)(n_, (std::max)(0, topo_.p_cores - (topo_.host_core >= 0 ? 1 : 0)));
+        slow_leave_ = (uint32_t) (std::max)(0, std::atoi(hy));
+    }
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+    }
+    if (pin_hybrid && (int) topo_.worker_cores.size() >= n_) {
+        bool ok = true;
+        for (int i = 0; i < n_; ++i) ok = basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], {topo_.worker_cores[(size_t) i]}) && ok;
+        basalt::log::info("basalt pool", "hybrid CPU: %d workers on P-cores, %d on E-cores%s, which leave a layer's last %u tasks", n_fast_,
+                          n_ - n_fast_, ok ? "" : " (some not pinned)", slow_leave_);
     }
     if (!topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
@@ -290,12 +306,12 @@ void ExpertPool::worker(int id) {
     }
 }
 
-int ExpertPool::claim(uint32_t epoch) {
+int ExpertPool::claim(uint32_t epoch, uint32_t leave) {
     uint64_t h = head_.load(std::memory_order_acquire);
     for (;;) {
         if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
-        if (i >= n) return -1;                                       // exhausted
+        if (i + leave >= n) return -1;                               // exhausted, or the rest is the faster cores'
         if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
     }
@@ -547,7 +563,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         return;
     }
     for (;;) {
-        const int ci = claim(epoch);
+        const int ci = claim(epoch, id >= n_fast_ && n_fast_ > 0 ? slow_leave_ : 0u);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
@@ -707,6 +723,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
             for (int t0 = 0; ra < rb && t0 < j.nt; t0 += kExl3MaxTokens)
                 exl3_rows(isa, jf.gu_type, j.blob + jf.up_off, (int) jf.n_embd, ga + t0, (std::min)(j.nt - t0, kExl3MaxTokens),
                           gp + t0, ra, rb);
+            if (gu_finish_parts_ && ra < rb) exl3_u_finish_relu2(isa, jf, j.blob, j.nt, gp, ra, rb);
             return;
         }
         if (stq_pair_supported(jf.gu_type))
@@ -743,6 +760,13 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
         const Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
+        if (down_split_ > 0) {
+            exl3_down_rows_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+            const int b = r0 / kExl3Had;   // a part lies in one block; its last one finishes it
+            if (r0 < r1 && fused_[(size_t) e].d_left[b].fetch_sub(1, std::memory_order_acq_rel) == 1)
+                exl3_down_finish(isa, jf, j.blob, j.nt, j.out, b * kExl3Had, (b + 1) * kExl3Had);
+            return;
+        }
         if (stq_pair_supported(jf.d_type))
             stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
         else exl3_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
@@ -762,7 +786,9 @@ void ExpertPool::native_quantize(int e) {
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
-        if (jf.relu2_cap > 0.f && exl3_supported(jf.gu_type)) exl3_u_finish_relu2(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp);
+        if (jf.relu2_cap > 0.f && exl3_supported(jf.gu_type)) {
+            if (!gu_finish_parts_) exl3_u_finish_relu2(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp);
+        }
         else if (stq_pair_supported(jf.gu_type))
             stq_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
         else exl3_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
@@ -906,6 +932,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
+    gu_finish_parts_ = false;
+    down_split_ = 0;
     if (f.sparse_down) {   // column-major sparse down runs in 64- or 128-row blocks
         gu_share = 0.78;
         fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
@@ -914,12 +942,24 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     }
     if (any_exl3) {
         fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
+        // anaelith: gateless EXL3 (Mistral 5): up parts of whole Hadamard blocks, each finished where it was made, so the squared
+        // ReLU of thousands of rows is no single thread's work between the two products
+        gu_finish_parts_ = f.relu2_cap > 0.f && exl3_supported(f.gu_type) && f.n_ff % kExl3Had == 0 && n_groups_ <= 0;
+        for (int e = 0; gu_finish_parts_ && e < nb; ++e)
+            gu_finish_parts_ = !jobs[e].fmt || (jobs[e].fmt->relu2_cap > 0.f && exl3_supported(jobs[e].fmt->gu_type) && jobs[e].fmt->n_ff == f.n_ff);
+        if (gu_finish_parts_) fused_gu_gran_ = kExl3Had;
         fused_d_gran_ = kExl3Had;
         const int gu_blks = (std::max)(1, (int) f.n_ff / fused_gu_gran_);
         const int d_blks = (std::max)(1, (int) f.n_embd / fused_d_gran_);
         fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
+        // ... and down parts of a quarter block: 12 whole blocks are too few for 24 cores, and an E-core's last one is long
+        if (gu_finish_parts_ && exl3_supported(f.d_type) && d_blks <= FusedExpert::kDownBlocks && f.n_embd % kExl3Had == 0) {
+            down_split_ = kExl3Had / 4;
+            fused_d_gran_ = down_split_;
+            fused_d_parts_ = (int) f.n_embd / down_split_;
+        }
     }
     if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
         const int cap = (std::max)(2, 0xffff / nb);
@@ -943,6 +983,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+        for (int b = 0; down_split_ > 0 && b < (int) f.n_embd / kExl3Had; ++b)
+            fused_[(size_t) e].d_left[b].store(kExl3Had / down_split_, std::memory_order_relaxed);
     }
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }

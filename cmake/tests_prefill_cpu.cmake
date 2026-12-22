@@ -389,6 +389,8 @@ if(BUILD_TESTING)
   target_link_libraries(pool_shared_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_shared_test COMMAND pool_shared_test)
   # the multi-token native path against a serial reference, bitwise, at several worker counts
+  add_executable(pool_exl3_bench tests/kernels/cpu/pool_exl3_bench.cpp)   # anaelith: a bench, not a test
+  target_link_libraries(pool_exl3_bench PRIVATE kernels_cpu platform)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)

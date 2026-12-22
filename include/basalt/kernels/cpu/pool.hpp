@@ -225,7 +225,13 @@ private:
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
     void native_down_range(int e, int r0, int r1);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
-    int claim(uint32_t epoch);
+    /// The next task of batch `epoch`, -1 when it has none left (or, for a thread that leaves the batch's last `leave`
+    /// tasks to faster cores, when only those are).
+    int claim(uint32_t epoch, uint32_t leave = 0);
+    int down_split_ = 0;             ///< ... and its down parts are this many rows of a Hadamard block (0: whole blocks)
+    bool gu_finish_parts_ = false;   ///< a gateless EXL3 batch: each up part finishes its own rows (Hadamard blocks, squared ReLU)
+    int n_fast_ = 0;              ///< hybrid CPU: the workers [0, n_fast_) are pinned to P-cores, the rest to E-cores
+    uint32_t slow_leave_ = 0;     ///< ... and those leave a batch's last tasks to the P-cores (0: they take any)
     /// claim() on `head`, and only an index below `limit`.
     static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t limit);
     /// The grouped native batch (mode 9): `id` >= 0 a worker, -1 the host thread.
@@ -315,6 +321,8 @@ private:
     struct alignas(64) FusedExpert {
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
+        static constexpr int kDownBlocks = 48;
+        std::atomic<int32_t> d_left[kDownBlocks] = {};   // down_split_ rows a part: the parts each Hadamard block waits for
     };
     std::unique_ptr<FusedExpert[]> fused_;
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
