@@ -8,6 +8,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -61,7 +62,7 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (fd_.on) feat_row0_ = (int) (pos0 - fd_.pos0);
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
@@ -79,21 +80,21 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds && !worker()) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (window_prof() || fd_.on || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed();
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, -1, vhead);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed();
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
                 }
@@ -105,7 +106,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     graphs_.clear();
                     nocapture_.insert(key);
                     embed();
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, vhead);
                     ok = true;
                 }
             }
@@ -117,6 +118,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     if (master()) cut_rows(w_, rows, pos0, true);
     ex->issue_copies();
     ex->end_window(rows, stream_);
+    head_exact_ = head == 0 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
@@ -478,7 +480,7 @@ void Session::prof_mark(int part) {
     std::swap(prof_ev_[0], prof_ev_[1]);
 }
 
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead) {
     static const bool prof_on = [] {
         const char* e = std::getenv("BASALT_PROMPT_PROF");
         return e != nullptr && *e == '1';
@@ -603,11 +605,32 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
-    if (head > 0) mx8(w, m_.head(), hn + (size_t) (rows - head) * E, head, logits_);
+    if (head > 0) {
+        const float* x = hn + (size_t) (rows - head) * E;
+        if (!vhead) {
+            mx8(w, m_.head(), x, head, logits_);
+        } else {
+            bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
+            bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_, nullptr, 0,
+                         vhead == kVheadFloor ? std::log(kVheadMinP) : 0.0f);
+        }
+    }
     if (prof && window) {
         prof_mark(5);   // the readout and the head
         window_prof_log();
     }
+}
+
+bool Session::ensure_exact_logits(std::string& err) {
+    if (head_exact_ || head_rows_ <= 0) return true;
+    if (win_rows_ < head_rows_) {
+        err = "the window's states are gone";
+        return false;
+    }
+    mx8(w_, m_.head(), tap_ + (size_t) (win_rows_ - head_rows_) * g_.n_embd, head_rows_, logits_);
+    head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    if (!head_exact_ && err.empty()) err = "the head failed";
+    return head_exact_;
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,

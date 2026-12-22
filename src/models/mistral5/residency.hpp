@@ -43,8 +43,9 @@ struct ResidencyState {
     }
 };
 
-inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows) {
-    return ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+/// `vhead`: the head runs in its two stages (mx_vhead), 0-2 (kVhead*). `head` is at most 64, so bit 15 is free for its low bit; bit 17 holds the high one.
+inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0) {
+    return ((uint64_t) keys << 18) | ((uint64_t) (vhead >> 1) << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead & 1) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 }
 
 inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {

@@ -253,13 +253,19 @@ private:
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    /// `vhead`: the head in its two stages, exact on the rows a list of at most kSamplerNarrowMax reads (kVheadTop), or on
+    /// those a greedy pick or a min_p of kVheadMinP or more keeps (kVheadFloor); kVheadNone: the whole head.
+    static constexpr int kVheadNone = 0, kVheadTop = 1, kVheadFloor = 2;
+    static constexpr float kVheadMinP = 0.005f;
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = kVheadNone);
+    /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
+    bool ensure_exact_logits(std::string& err);
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = kVheadNone);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -399,6 +405,7 @@ private:
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [w_.R][V]
+    bool head_exact_ = true;                 // false when mx_vhead ran: the exact head runs when the logits are read
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_

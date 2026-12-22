@@ -159,6 +159,12 @@ int main() {
                 const uint64_t b = single_window_graph_key(keys, true, head, rows);
                 check(a != b && ((a >> 16) & 1u) == 0 && ((b >> 16) & 1u) == 1,
                       "single-window bit 16 distinguishes residency without collision");
+                const uint64_t v = single_window_graph_key(keys, false, head, rows, 1);
+                check(v != a && v != b && v != single_window_graph_key(keys, true, head, rows, 1),
+                      "single-window bit 15 distinguishes the two-stage head without collision");
+                const uint64_t f = single_window_graph_key(keys, false, head, rows, 2);
+                check(f != v && f != a && f != b && f != single_window_graph_key(keys, true, head, rows, 2),
+                      "single-window bit 17 distinguishes the head's floor without collision");
             }
         }
     }

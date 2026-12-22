@@ -25,6 +25,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A greedy reply can depend on expert placement because the CPU and GPU products round differently.
+- **Output head in decode:** on one card a greedy pick, a draw under a `min_p` of 0.005 or more with no `top_k` and no `top_p`
+  (the default sampling), or a list of at most 64 tokens reads two stages. Every row is scored from a 2-bit copy, then the
+  rows the pick can read are scored exactly, with the whole head's bits: those within 10 logits of the lowest score `min_p`
+  keeps, or within 7 of the position's 64th best. The other rows keep their approximate logits. The margins are measured, not
+  a proven bound: over 18,781 positions of Nano's replies every kept row and every pick was the whole head's, where a margin
+  of 4 left seven rows of the top 64 approximate. Log probabilities, grammar redraws, copied logits and one-card batch windows
+  read the whole head, so the scores below do too.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. In a routed
   read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
