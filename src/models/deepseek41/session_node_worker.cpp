@@ -286,7 +286,7 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
     std::string le;
     if (!link.recv_body(node_tok_.data(), T * sizeof(int32_t), le) || (h.has_sampling && !link.recv_body(&sp, sizeof sp, le)) ||
         (!node_hist_.empty() && !link.recv_body(node_hist_.data(), node_hist_.size() * sizeof(int32_t), le)) ||
-        !link.recv_body(h_handoff_, T * kHcMult * n * sizeof(float), le) || !link.recv_body(h_coef_, T * kHcCoef * sizeof(float), le)) {
+        !link.recv_body(hand_x_, T * kHcMult * n * sizeof(float), le) || !link.recv_body(hand_coef_, T * kHcCoef * sizeof(float), le)) {
         err = "node link: " + le;
         return false;
     }
@@ -601,7 +601,7 @@ bool Session::node_stage1_batch(platform::NodeLink& link, const NodeBatch& hb, c
             err = "node link: " + le;
             return false;
         }
-    if (!link.recv_body(h_handoff_, rows * kHcMult * n * sizeof(float), le) || !link.recv_body(h_coef_, rows * kHcCoef * sizeof(float), le)) {
+    if (!link.recv_body(hand_x_, rows * kHcMult * n * sizeof(float), le) || !link.recv_body(hand_coef_, rows * kHcCoef * sizeof(float), le)) {
         err = "node link: " + le;
         return false;
     }

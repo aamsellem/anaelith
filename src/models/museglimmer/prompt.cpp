@@ -42,7 +42,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     io_ = c.take<int32_t>(2 * C);
     // The two projection outputs are dead during attention. Size their storage
     // for one pair of expanded key and value planes, shared by every layer.
-    const size_t plane = std::max(C * E, (size_t) stage_cells * kd / 2);
+    const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
@@ -167,7 +167,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq;
     Carve c;
-    const int64_t cells = !m_->cut().split() && m_->kv_type() == KvType::I8 ? m_->context() : 0;
+    const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
@@ -267,7 +267,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type == KvType::I8 && !m.cut().split()) {
+        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;

@@ -17,6 +17,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/mtp_experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include "basalt/log.hpp"
 
@@ -80,7 +81,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
@@ -136,9 +137,14 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     if (m.paired) {
         if (rows > 32) throw std::runtime_error("mistral5 decode: paired MXFP8 weight exceeds 32 rows");
         bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
-    } else {
-        bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
     }
+    if (rows > kRows && w.xp) {   // a batch window of more than one tile of columns: one pass over the activations, then the product reads them packed
+        bk::native_mxfp8_pack_act(w.xq, w.xp, (int) m.K, rows, stream_);
+        bk::native_mxfp8_mmvq_packed(m.w, w.xp, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
+    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
 void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -391,7 +397,10 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
         bk::moe_plan(ids, rows, k, g_.n_expert, m_.expert_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
-    if (mx4) L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+    if (mx4) {
+        L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+        L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
+    }
     (void) ex;
     const int pairs = rows * k;
     if (bk::cpu::exl3_supported(L.gu_type))   // EXL3: the floats, each expert transforms them itself
@@ -529,19 +538,22 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             feat();
-            if (fork) {   // the card's own experts beside the mixer
-                // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
-                // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
-                // the doorbell when experts are off the card, otherwise with the latent projection, a
-                // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
-                // still covers everything before it
-                const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true);
+            if (fork) {
+                const bool route_first = !m_.experts()->all_on_card();
+                // When any expert is off the card, the router, the latent projection and what leaves the card go first,
+                // on this stream: the mixer's first product fills every SM for a while, and a kernel forked behind it waits
+                // for that. The route ends with the doorbell when experts are off the card, otherwise with the latent
+                // projection, a kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait
+                // therefore still covers everything before it. When every expert is on the card there is no hand-off to
+                // start early, so the whole routed branch runs beside the mixer instead of delaying it.
+                const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true) : nullptr;
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    decode_own(w, b.moe, rows, ids);
+                    if (route_first) decode_own(w, b.moe, rows, ids);
+                    else moe_start(w, b.moe, w.xr, rows, true);
                     if (overlap) finish();
                 }
                 std::swap(stream_, side_);

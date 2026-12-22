@@ -135,8 +135,8 @@ bool Session::node_send(const model::BatchView& v, std::string& err) {
                                          {r.tokens, T * sizeof(int32_t)},
                                          {r.sampling, r.sampling ? sizeof(kernels::SamplerParams) : 0},
                                          {r.history, T * (size_t) h.hist_len * sizeof(int32_t)},
-                                         {h_handoff_, T * kHcMult * n * sizeof(float)},
-                                         {h_coef_, T * kHcCoef * sizeof(float)},
+                                         {hand_x_, T * kHcMult * n * sizeof(float)},
+                                         {hand_coef_, T * kHcCoef * sizeof(float)},
                                          {&drawn, h.n_drawn > 0 ? sizeof drawn : 0}};
     node_t0_ = std::chrono::steady_clock::now();
     if (link->send_parts(kNodeWindow, parts, 7, err)) return true;
@@ -202,8 +202,8 @@ bool Session::node_send_batch(const model::BatchView& v, std::string& err) {
         if (h.hist_len > 0) parts.push_back({r.history, (size_t) h.T * (size_t) h.hist_len * sizeof(int32_t)});
         if (h.n_drawn > 0) parts.push_back({&dr[(size_t) i], sizeof(DrawnPack)});
     }
-    parts.push_back({h_handoff_, R * kHcMult * n * sizeof(float)});
-    parts.push_back({h_coef_, R * kHcCoef * sizeof(float)});
+    parts.push_back({hand_x_, R * kHcMult * n * sizeof(float)});
+    parts.push_back({hand_coef_, R * kHcCoef * sizeof(float)});
     node_t0_ = std::chrono::steady_clock::now();
     if (link->send_parts(kNodeBatch, parts.data(), parts.size(), err)) return true;
     err = "node link: " + err;

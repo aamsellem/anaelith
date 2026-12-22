@@ -53,6 +53,7 @@ struct Work {
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
+    void* xp = nullptr;                                         // xq repacked for a batch window's products (a batch window of more than kRows rows)
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
     int32_t* ids = nullptr;
     void* exq = nullptr;
@@ -155,8 +156,14 @@ public:
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
+    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
+    int prompt_fold_window() const override { return kRows; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    bool prompt_fold_headless() const override { return true; }
     bool copy_drafts() const override { return true; }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }

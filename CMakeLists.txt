@@ -12,17 +12,6 @@ basalt_check_build_tools()
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 project(basalt VERSION 0.10.0 LANGUAGES C CXX CUDA)
 
-# The widest solo verify window (basalt::kernels::kVerifySegMaxT, qwen4exp): the rows one sequence's window verifies at
-# once. Default 8, the width every measurement and precision claim in docs/ was made at. Compile-time on purpose: the
-# constant sizes CUDA graphs, register tiles and device buffers. The default build does not define it.
-set(BASALT_VERIFY_MAX_T "" CACHE STRING "Widest solo verify window, 8..16 (default 8, the measured width)")
-if(BASALT_VERIFY_MAX_T)
-  if(BASALT_VERIFY_MAX_T LESS 8 OR BASALT_VERIFY_MAX_T GREATER 16)
-    message(FATAL_ERROR "BASALT_VERIFY_MAX_T must be 8..16 (the GDN window kernels take at most 16 rows)")
-  endif()
-  add_compile_definitions(BASALT_VERIFY_MAX_T=${BASALT_VERIFY_MAX_T})
-  message(STATUS "solo verify window widened to ${BASALT_VERIFY_MAX_T} rows (8 is the only measured width)")
-endif()
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
@@ -158,6 +147,8 @@ endfunction()
 # without it a file compiles down its no-VNNI path and runs slower than the same build on Linux. __BMI2__ is left
 # alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
 if(MSVC)
+  # /arch:AVX512 also permits conflict detection instructions in the dispatched objects.
+  set_property(SOURCE src/kernels/cpu/expert_layout.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_REQUIRE_AVX512CD)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")

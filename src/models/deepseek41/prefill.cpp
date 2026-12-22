@@ -155,7 +155,7 @@ public:
             // Other buffers with disjoint layer lifetimes:
             // - kv_dev [5*C*n] is live only in Engram (before attention); x2 [4*C*n] and attn/moe [C*n] live strictly after it.
             // - attn dies at attention hc_post before moe is written by routed FFN.
-            // - cur dies at ffn hc_pre_rms_norm before sh is written by shared FFN.
+            // - cur holds only the first attention input, consumed before the shared FFN writes sh.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
             bool ok = buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
@@ -1060,6 +1060,7 @@ private:
                 cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
                 continue;
             }
+            if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
             // (a two-node worker's first layer: the rows before `fc` came collapsed, see node_send_chunk; they take the
             // norm alone and reach the compressor only)
             const int fc = node_.role == 2 && il == xcut_ ? std::min(node_far_, T) : 0;
@@ -1076,7 +1077,7 @@ private:
             if (pre_prev) {
                 if (Tw > 0)
                     hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Tw, (int) n, g_.rms_eps,
-                                    cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+                                    nullptr, cd.normed + (size_t) r0 * n, st);
             } else {
                 hc_pre_first(cd, T, n, st);
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
@@ -1095,7 +1096,7 @@ private:
                 hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
                                 wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
                 hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                                cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+                                nullptr, cd.normed + (size_t) r1 * n, st);
                 // picture rows select experts with the image bias
                 const float* bias = pic ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
