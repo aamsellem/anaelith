@@ -500,7 +500,7 @@ class RequiredMultiTool(unittest.TestCase):
         svc.grammar_engine = True
         svc.answer_room = 0
         force = d.forced_opening(None)
-        self.assertEqual(force, " to=")
+        self.assertEqual(force, " to")
         prompt = d.template(TEMPLATE).render(
             [{"role": "user", "content": "hi"}], tools=self.TWO_TOOLS, add_generation_prompt=True,
             current_date="2026-01-02", reasoning_effort="high")
@@ -518,36 +518,44 @@ class RequiredMultiTool(unittest.TestCase):
                 done = x
         return tok, eng.calls, events, done, GPROMPT_KEY, REQUEST_KEY
 
-    def test_nothink_required_multi_tool_sets_think_false_and_gprompt(self):
-        call = ("get_weather" + MESSAGE + "<atem:function_calls>\n"
-                "<atem:invoke name=\"get_weather\">\n"
+    def test_nothink_required_multi_tool_lets_a_comment_come_first(self):
+        # Without reasoning the model likes to open on a commentary message: the call's grammar waits for the call, and
+        # only a reply that ends without one is reopened on the tool header with the names enforced.
+        call = ("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
                 "</atem:invoke>\n</atem:function_calls>" + EOT)
-        tok, calls, events, done, gpk, rk = self._run([call], thinking=False)
+        first = "=commentary" + MESSAGE + "Checking." + EOM + START + "assistant to=get_weather" + MESSAGE + call
+        tok, calls, events, done, gpk, rk = self._run([first], thinking=False)
         self.assertEqual(len(calls), 1)
-        ids0, s0 = calls[0]
-        self.assertIs(s0[rk].get("think"), False)
-        self.assertEqual(tok.decode(ids0[s0[gpk]:]), " to=")
+        self.assertNotIn("think", calls[0][1][rk])
+        self.assertTrue(tok.decode(calls[0][0]).endswith("assistant to"))
+        self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
+        tok, calls, events, done, gpk, rk = self._run(["=user" + MESSAGE + "Hello!" + EOT, "=get_weather" + MESSAGE + call],
+                                                      thinking=False)
+        self.assertEqual(len(calls), 2)
+        ids1, s1 = calls[1]
+        self.assertIs(s1[rk].get("think"), False)
+        self.assertEqual(tok.decode(ids1[s1[gpk]:]), " to")
         self.assertEqual(done["finish"], "stop")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
 
     def test_thinking_required_multi_tool_recovers_from_header_eot_and_commentary(self):
-        call = ("get_weather" + MESSAGE + "<atem:function_calls>\n"
+        call = ("=get_weather" + MESSAGE + "<atem:function_calls>\n"
                 "<atem:invoke name=\"get_weather\">\n"
                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
                 "</atem:invoke>\n</atem:function_calls>" + EOT)
         cases = (
-            ("empty header", EOT, " to="),
-            ("partial recipient", " to=" + EOT, MESSAGE + EOM + START + "assistant to="),
-            ("recipient", " to=user" + EOT, MESSAGE + EOM + START + "assistant to="),
-            ("commentary header", " to=commentary" + EOT, MESSAGE + EOM + START + "assistant to="),
+            ("empty header", EOT, " to"),
+            ("partial recipient", " to=" + EOT, MESSAGE + EOM + START + "assistant to"),
+            ("recipient", " to=user" + EOT, MESSAGE + EOM + START + "assistant to"),
+            ("commentary header", " to=commentary" + EOT, MESSAGE + EOM + START + "assistant to"),
             ("after reasoning", " to=self" + MESSAGE + "plan" + EOM + START + "assistant to=" + EOT,
-             MESSAGE + EOM + START + "assistant to="),
-            ("after eom", " to=self" + MESSAGE + "plan" + EOM + EOT, START + "assistant to="),
-            ("after eom start", " to=self" + MESSAGE + "plan" + EOM + START + EOT, "assistant to="),
-            ("partial assistant", " to=self" + MESSAGE + "plan" + EOM + START + "assi" + EOT, "assistant to="),
-            ("after eom start assistant", " to=self" + MESSAGE + "plan" + EOM + START + "assistant" + EOT, " to="),
-            ("commentary", " to=commentary" + MESSAGE + "Checking." + EOT, " to="),
+             MESSAGE + EOM + START + "assistant to"),
+            ("after eom", " to=self" + MESSAGE + "plan" + EOM + EOT, START + "assistant to"),
+            ("after eom start", " to=self" + MESSAGE + "plan" + EOM + START + EOT, "assistant to"),
+            ("partial assistant", " to=self" + MESSAGE + "plan" + EOM + START + "assi" + EOT, "assistant to"),
+            ("after eom start assistant", " to=self" + MESSAGE + "plan" + EOM + START + "assistant" + EOT, " to"),
+            ("commentary", " to=commentary" + MESSAGE + "Checking." + EOT, " to"),
         )
         for label, first, expect_tail in cases:
             with self.subTest(case=label):
@@ -556,13 +564,13 @@ class RequiredMultiTool(unittest.TestCase):
                 self.assertNotIn("think", calls[0][1][rk])
                 ids1, s1 = calls[1]
                 self.assertIs(s1[rk].get("think"), False)
-                self.assertEqual(tok.decode(ids1[s1[gpk]:]), " to=")
+                self.assertEqual(tok.decode(ids1[s1[gpk]:]), " to")
                 self.assertTrue(tok.decode(ids1).endswith(expect_tail))
                 self.assertEqual(done["finish"], "stop")
                 self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
 
     def test_thinking_required_multi_tool_budget_and_ended_thinking(self):
-        call = ("get_weather" + MESSAGE + "<atem:function_calls>\n"
+        call = ("=get_weather" + MESSAGE + "<atem:function_calls>\n"
                 "<atem:invoke name=\"get_weather\">\n"
                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
                 "</atem:invoke>\n</atem:function_calls>" + EOT)
@@ -570,7 +578,7 @@ class RequiredMultiTool(unittest.TestCase):
         tok, calls, events, done, gpk, rk = self._run([" to=self" + MESSAGE + "hmm" + EOT, call], thinking=True)
         self.assertEqual(len(calls), 2)
         self.assertIs(calls[1][1][rk].get("think"), False)
-        self.assertEqual(tok.decode(calls[1][0][calls[1][1][gpk]:]), " to=")
+        self.assertEqual(tok.decode(calls[1][0][calls[1][1][gpk]:]), " to")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
         # budget wrap (header is 9 bytes, so 2 passes before wrap; the wrap-up cue needs room before the call)
         tok_b, calls_b, events_b, done_b, gpk_b, rk_b = self._run(
@@ -578,7 +586,7 @@ class RequiredMultiTool(unittest.TestCase):
         self.assertEqual(len(calls_b), 3)
         self.assertNotIn("think", calls_b[0][1][rk_b])
         self.assertIs(calls_b[2][1][rk_b].get("think"), False)
-        self.assertEqual(tok_b.decode(calls_b[2][0][calls_b[2][1][gpk_b]:]), " to=")
+        self.assertEqual(tok_b.decode(calls_b[2][0][calls_b[2][1][gpk_b]:]), " to")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events_b))
 
 

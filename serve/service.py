@@ -59,8 +59,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
         if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
-                (self.dialect.grammar_bans_thinking or (force and self.dialect.closes_message_for_call))
-                and isinstance(spec, dict))):
+                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
             # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
             # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
             # thinking
@@ -121,7 +120,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         forced_now = bool(force and not thinking)
         opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
-            opening, force = parser.feed(self.as_written(opening_text)), None
+            # a tool header alone does not make the reply a call (the model may write a comment, or an answer, first): a
+            # dialect of messages keeps the opening for a reply that ends without one
+            again = force if has_grammar and self.dialect.closes_message_for_call and not force.rstrip().endswith(">") else None
+            opening, force = parser.feed(self.as_written(opening_text)), again
+        late = forced_now and force is not None         # that opening comes only once the reply has ended
         reopen_force = None                             # the opening that forces a call when thinking reopens (force_call_on_reopen)
         left_thinking = False                           # a thinking block closed with no answer or call after it
         was_thinking = False                            # the model has thought in this reply
@@ -431,7 +434,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif ((parser.state == "content"
+                                    elif not late and ((parser.state == "content"
                                            or (self.dialect.thinks_in_blocks and state0 == "reasoning"
                                                and parser.state == "between"))
                                           and not parser.buf and not detok.pending()):

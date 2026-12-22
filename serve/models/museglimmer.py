@@ -599,7 +599,10 @@ class MuseGlimmer(Dialect):
     def forced_opening(self, name):
         """After the prompt's (or a closed reasoning's) `<|start|>assistant`: the header of a message to the tool."""
         if name is None:
-            return " to="
+            # not " to=": the model writes "=get" of to=get_weather as one token, which an "=" already there rules out, and
+            # under a grammar that holds the reply to the tools' names another tool then came first. The grammar asks for
+            # the "=".
+            return " to"
         return " to=" + name + MESSAGE + CALLS + '\n<atem:invoke name="' + name + '">\n'
 
     def answer_lead_for(self, tools) -> str:
