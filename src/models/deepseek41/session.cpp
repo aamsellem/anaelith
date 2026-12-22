@@ -187,7 +187,7 @@ bool Session::init(std::string& err) {
     }
     if (split_) {
         const size_t xn = (size_t) m_.batch_rows() * kHcMult * g_.n_embd, cn = (size_t) m_.batch_rows() * kHcCoef;
-        const bool on_dev = node_ == nullptr && (peer_ || cs_[0].dev == cs_[(size_t) head_].dev);
+        const bool on_dev = node_ == 0 && (peer_ || cs_[0].dev == cs_[(size_t) head_].dev);
         bool ok = !drafter_ || wr.h_feat || wr.host(wr.h_feat, feat_layers_.size() * m_.batch_rows() * g_.n_embd);
         for (int k = 0; ok && k < 2; ++k) {
             if (!wr.hand_x[k]) ok = on_dev ? wr.buf(wr.hand_x[k], xn) : wr.host(wr.hand_x[k], xn);
@@ -402,7 +402,7 @@ bool Session::hand_off_out(int R) {
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (xcut_ - 1) & 1;
     WindowRows& wr = *rows_[(size_t) clo_];
-    const bool on_dev = node_ == nullptr && (peer_ || cs_[0].dev == cs_[(size_t) head_].dev);
+    const bool on_dev = node_ == 0 && (peer_ || cs_[0].dev == cs_[(size_t) head_].dev);
     const cudaMemcpyKind kind = on_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
     // (a two-node run keeps the first slot: it is what crosses the link)
     if (!node_) {
