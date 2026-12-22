@@ -283,6 +283,8 @@ cudaError_t PromptPath::alloc_all() {
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
+    ahead_.stop();
+    from_pack_.clear();
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
     bufs_.base = nullptr;
@@ -488,6 +490,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
+    std::vector<core::AheadReads::Blob> filed;
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
@@ -502,6 +505,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                if (const int64_t off = x.host ? tier->file_offset(l, e) : -1; off >= 0) {
+                    x.file = (int) filed.size();
+                    filed.push_back({(uint64_t) off, x.bytes});
+                }
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -545,6 +552,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
     }
+    static const bool ahead_on = [] { const char* v = std::getenv("BASALT_PROMPT_AHEAD"); return !v || *v != '0'; }();
+    if (ahead_on && !filed.empty() && ahead_.start(tier->file_fd(), filed))
+        basalt::log::info("basalt mistral5", "prompt path: %zu experts a pass read ahead from the pack", filed.size());
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
@@ -635,6 +645,8 @@ void PromptPath::issue(int l, int rows) {
         if (!x.host) continue;
         if (x.ready) {
             x.ready = false;
+        } else if (x.file >= 0 && ahead_.running()) {
+            from_pack_.push_back(&x);
         } else if (x.batch) {
             queue(b, x);
         } else {
@@ -654,6 +666,13 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    for (const Staged* x : from_pack_) {   // after the RAM's: those cross while the drive's last ones land
+        const uint8_t* from = ahead_.take((size_t) x->file);
+        if (!from || cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x->k) * slot, from, x->bytes, cudaMemcpyHostToDevice, copy_) != cudaSuccess ||
+            !ahead_.release_after(copy_))
+            throw std::runtime_error("mistral5 prompt: an expert could not be read from the pack");
+    }
+    from_pack_.clear();
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;

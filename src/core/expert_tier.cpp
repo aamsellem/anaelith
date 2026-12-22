@@ -44,6 +44,7 @@ ExpertTier::~ExpertTier() {
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
     wait_stage_all();
+    file_keeper_.reset();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
@@ -541,6 +542,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (!mf) return false;
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
+        // anaelith: in a pod the kubelet counts the pages these experts leave in the file cache and evicts the app
+        const char* keep = std::getenv("BASALT_KEEP_FREE_MIB");
+        if (keep && std::atoll(keep) > 0)
+            file_keeper_ = std::make_unique<platform::FileViewKeeper>(s_.fd, file_.data(), s_.range.offset, s_.range.size(),
+                                                                      (uint64_t) std::atoll(keep) << 20);
     }
     // The adapters using this tier apply the NVFP4 scale tail to all three projections during prefill.
     auto uniform_scales = [&](int gu, int down) {

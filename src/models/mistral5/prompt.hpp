@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/ahead_reads.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -172,6 +173,7 @@ private:
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
+        int file = -1;            // anaelith: only the pack holds it: its place in ahead_'s order
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
@@ -185,6 +187,7 @@ private:
     } bounce_;
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
+    core::AheadReads ahead_;                         // the pack's experts, read ahead of issue() pass after pass
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // experts in a GGUF's types (expert_layout's not MXFP4): MMQ products on q8_1 rows. The latent rows as FP32 (latent()),
     // their q8_1 copies gathered by pair, the hidden rows FP32 then q8_1, the pairs' identity for the up product's rows.
@@ -220,6 +223,7 @@ private:
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
     std::vector<size_t> batch_len_;
+    std::vector<const Staged*> from_pack_;           // a layer's, for the issue in hand
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);

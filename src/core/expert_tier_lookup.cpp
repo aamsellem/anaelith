@@ -266,6 +266,11 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
+int64_t ExpertTier::file_offset(int layer, int e) const {
+    if (homes_.file <= 0 || ram_idx_[(size_t) layer * n_expert_ + e] >= 0) return -1;
+    return (int64_t) blob_off_at(layer, e);
+}
+
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
     return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }

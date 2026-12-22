@@ -7,11 +7,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace basalt::platform {
 
@@ -492,6 +495,27 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes);
 /// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
 /// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
 void ram_guard_reclaim_now();
+
+/// Free memory as a Kubernetes node counts it (the kubelet's memory.available), from /proc/meminfo's text: MemFree and the
+/// inactive file pages. MemAvailable also counts the active ones, which a file read twice fills. 0 without a MemFree line.
+uint64_t node_free_memory(const std::string& meminfo);
+
+/// Linux: a thread that hands the cached pages of a mapped file's bytes [off, off + bytes) back to the system whenever
+/// node_free_memory is below `keep`; they are read again when needed. For an engine in a pod, which the kubelet evicts by
+/// that count. `base` maps the file from offset 0. The destructor joins the thread: destroy it before unmapping.
+class FileViewKeeper {
+public:
+    FileViewKeeper(int fd, const uint8_t* base, uint64_t off, uint64_t bytes, uint64_t keep);
+    ~FileViewKeeper();
+    FileViewKeeper(const FileViewKeeper&) = delete;
+    FileViewKeeper& operator=(const FileViewKeeper&) = delete;
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

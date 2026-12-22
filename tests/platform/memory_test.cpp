@@ -872,6 +872,55 @@ int memlock_limit_cases() {
 
 using namespace memory_test;
 
+// anaelith: free memory as the kubelet counts it, and the keeper that gives a mapped file's cached pages back
+int file_view_cases() {
+    using namespace basalt::platform;
+    const uint64_t a = node_free_memory("MemTotal: 1000 kB\nMemFree:  100 kB\nMemAvailable: 900 kB\nActive(file): 500 kB\nInactive(file): 20 kB\n");
+    int fail = a != 120 * 1024 || node_free_memory("") != 0;
+    std::printf("node free memory: %llu B%s\n", (unsigned long long) a, fail ? "   <-- WRONG" : "");
+#if !defined(_WIN32)
+    const std::string path = "file_view_test.tmp";   // beside the test: /tmp may be memory
+    const size_t n = 64u << 20;
+    {
+        std::vector<char> v(n, 7);
+        std::ofstream(path, std::ios::binary).write(v.data(), (std::streamsize) n);
+    }
+    const int fd = open(path.c_str(), O_RDONLY);
+    (void) fsync(fd);
+    uint8_t* m = (uint8_t*) mmap(nullptr, n, PROT_READ, MAP_SHARED, fd, 0);
+    const auto cached = [&] {
+        std::vector<unsigned char> in(n / 4096);
+        (void) mincore(m, n, in.data());
+        size_t k = 0;
+        for (unsigned char c : in) k += c & 1;
+        return k;
+    };
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; i += 4096) sum += m[i];
+    const size_t before = cached();
+    size_t idle = 0, after = 0;
+    {
+        FileViewKeeper k(fd, m, 0, n, 1);   // never that short: nothing given back
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        idle = cached();
+    }
+    {
+        FileViewKeeper k(fd, m, 0, n, UINT64_MAX);   // always short
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        after = cached();
+    }
+    uint64_t again = 0;
+    for (size_t i = 0; i < n; i += 4096) again += m[i];
+    const bool ok = before == n / 4096 && idle == before && after < before / 10 && again == sum;
+    std::printf("file view keeper: %zu pages cached, %zu with room, %zu once short, the same bytes read again: %s%s\n", before, idle,
+                after, again == sum ? "yes" : "no", ok ? "" : "   <-- WRONG");
+    fail |= !ok;
+    munmap(m, n);
+    close(fd);
+    std::filesystem::remove(path);
+#endif
+    return fail;
+}
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | cgroup_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
@@ -879,7 +928,7 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
+                    file_view_cases() | hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
