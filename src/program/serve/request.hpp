@@ -163,15 +163,17 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
     /// The strides of a long part (--prompt-cache-every), ascending.
     std::vector<int64_t> stride_at;
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn,
-    /// a stride.
+    /// a stride, or a shared document's end.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at || stride_checkpoint(to);
+        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+               stride_checkpoint(to);
     }
     int64_t at{};
     int64_t fold_p0{};
