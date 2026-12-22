@@ -407,7 +407,8 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     }
     if (mx4) {
         L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
-        L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
+        // (a drafter whose experts are kept apart from the tier has no layer in it)
+        L.down_sectors = m_.tier() && mw.layer < m_.tier()->layers() && m_.tier()->fmt(mw.layer).down_sectors;
     }
     (void) ex;
     const int pairs = rows * k;
