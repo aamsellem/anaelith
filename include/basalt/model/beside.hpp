@@ -2,9 +2,11 @@
 // share these (session_engine.cpp read_beside, a model's paced prefill_chunk).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <thread>
 
 namespace basalt::model {
@@ -22,8 +24,17 @@ inline std::atomic<bool>& beside_yield() {
 /// card of this class). After each round of `rows` rows the chunk may read step_tokens(rows) prompt tokens, then the next
 /// round runs, so no decoder waits longer than one step. A chunk reading beside spends a slice of its layers' share of its
 /// rows from the credit and waits while it is spent.
+/// anaelith: BASALT_STEP_TOKENS=N sets the budget (64 .. 65536). The chunk keeps a quarter of it however many rows a round has.
 constexpr int64_t kStepTokens = 2048;
-inline int64_t step_tokens(int rows) { return kStepTokens > rows ? kStepTokens - rows : 0; }
+inline int64_t step_budget() {
+    static const int64_t budget = [] {
+        const char* e = std::getenv("BASALT_STEP_TOKENS");
+        const long long v = e != nullptr && *e ? std::atoll(e) : 0;
+        return v >= 64 && v <= 65536 ? (int64_t) v : kStepTokens;
+    }();
+    return budget;
+}
+inline int64_t step_tokens(int rows) { return std::max(step_budget() - rows, step_budget() / 4); }
 inline std::atomic<int64_t>& beside_credit() {
     static std::atomic<int64_t> credit{0};
     return credit;
