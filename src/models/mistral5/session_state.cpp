@@ -147,7 +147,11 @@ void Session::kv_trim(int64_t positions) {
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0) {
+        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+    }
 }
 
 void Session::kv_room_take() {
@@ -257,6 +261,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
     stale_ = false;
+    ds_.drawn_active = false;
+    ds_.drawn_n = 0;
     return {};
 }
 

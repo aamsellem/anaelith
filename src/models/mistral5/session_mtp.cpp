@@ -86,6 +86,11 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     int most = 0;
     for (int i = 0; i < count; ++i) {
         Session* s = static_cast<Session*>(peers[i]);
+        s->ds_.drawn_active = false;
+        s->ds_.drawn_n = 0;
+    }
+    for (int i = 0; i < count; ++i) {
+        Session* s = static_cast<Session*>(peers[i]);
         int k = n[i];
         if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
         if (k == 0) continue;
@@ -189,7 +194,8 @@ void Session::draft_chain(int n, int64_t keys) {
         if (m_.head_screen()) {
             bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
             bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, pick,
-                               m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+                               m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_, ds_.draw_meta, j,
+                               ds_.q_ids + (size_t) j * bk::kMxScreenQMax, ds_.q_p + (size_t) j * bk::kMxScreenQMax);
         } else {   // a width the 2-bit copy has no kernel for (Flash's 5632): the whole draft head, its best row
             mx8(w, head, w.hn, 1, ds_.logits);
             if (!m_.draft_map() || !bk::sample_greedy_top_prob(ds_.logits, 1, (int) head.rows, m_.draft_map(), pick, lp, stream_))
@@ -218,12 +224,25 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         chain_drop();
     }
     if (master()) return node_draft_begin(anchor, pos, n);
+    ds_.drawn_active = false;
+    ds_.drawn_n = 0;
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
+    *ds_.draw_meta_h = bk::MxScreenDraw{};
+    if (has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
+        ds_.draw_meta_h->top_k = sampling_.top_k;
+        ds_.draw_meta_h->min_keep = sampling_.min_keep;
+        ds_.draw_meta_h->temperature = sampling_.temperature;
+        ds_.draw_meta_h->top_p = sampling_.top_p;
+        ds_.draw_meta_h->min_p = sampling_.min_p;
+        ds_.draw_meta_h->pos = pos;
+        ds_.draw_meta_h->seed = sampling_.seed;
+    }
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(ds_.draw_meta, ds_.draw_meta_h, sizeof(bk::MxScreenDraw), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     if (MtpExperts* mx = m_.mtp_experts()) mx->apply(stream_);   // the experts read in since the last chain take their slots
@@ -249,6 +268,9 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
+    ds_.drawn_active = ds_.draw_meta_h->temperature > 0.0f;
+    ds_.drawn_pos = pos;
+    ds_.drawn_anchor = anchor;
     return {};
 }
 
@@ -261,15 +283,27 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+        return {model::Status::Error, "mistral5: the drafter failed"};
+    }
     std::string err;
-    if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (m_.experts()->failed(err)) {
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+        return {model::Status::Error, "mistral5: the drafter: " + err};
+    }
     if (MtpExperts* mx = m_.mtp_experts()) mx->after_chain(stream_);
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
         const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
         conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
+    }
+    if (ds_.drawn_active) {
+        ds_.drawn_n = n;
+        for (int i = 0; i < n; ++i) ds_.drawn_ids[i] = ids[i];
     }
     ds_.pending = 0;
     return {};
