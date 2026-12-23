@@ -118,7 +118,8 @@ Flow Request::read_prompt() {
     // leaves kStrideTail tokens for the question, and one every stride before it, where a read that was cut short resumes. Counted from where the read begins, so they fall on the model's chunks. Text only (a picture's
     // rows are read as one block), and none close to another stop.
     stride_at.clear();
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    user_at = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? user_turn_at() : -1;
+    std::vector<int64_t> stops{root_at, document_at, user_at, media_prefix_at, media_at, turn_at, n - 1};
     if (const int64_t stride = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? runtime_.o.prompt_cache_stride : 0; stride > 0) {
         constexpr int64_t kStrideChunk = 4096, kStrideTail = 512, kStrideLeast = 32768;
         const auto add = [&](int64_t p, int64_t clear) {

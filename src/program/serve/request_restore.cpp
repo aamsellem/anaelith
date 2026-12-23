@@ -383,6 +383,8 @@ Flow Request::restore() {
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
+    // the same conversation changed in its middle: joined in place, so nothing is parked (a park would take its checkpoints along)
+    if (!from_live && !incoming && slot_source < 0 && runtime_.live_ok && !runtime_.live.empty()) (void) splice_live();
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);

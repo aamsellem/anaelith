@@ -185,6 +185,10 @@ public:
     size_t running_bytes() const override;
     // anaelith graft (an experiment, tools only): the kept DeltaProduct states [layers][heads][V][K] and their size, the cells of
     // [pos, pos + n) between the card and the host, and a probe that carries two more states through every prompt scan
+    int32_t user_turn_token() const override { return 3; }   // [INST]
+    bool splices_cells() const override { return m_.node_role() == 0; }
+    model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
+    model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
     size_t graft_state_floats() const { return gs_floats_; }
     bool graft_state(float* host, bool to_host);
     bool graft_cells(uint8_t* host, int64_t pos, int64_t n, bool to_host);

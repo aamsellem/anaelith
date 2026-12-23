@@ -441,6 +441,13 @@ public:
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
+    /// Whether the cells of a stretch of positions may move to other positions (a long memory without positions): the cells of
+    /// [pos, pos + n) to the host (cells_bytes(n)), and back at any position the session backs.
+    virtual bool splices_cells() const { return false; }
+    /// The token that opens a user's turn in this model's chat format (-1: none named).
+    virtual int32_t user_turn_token() const { return -1; }
+    virtual Result cells_out(int64_t pos, int64_t n, uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }
+    virtual Result cells_in(int64_t pos, int64_t n, const uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }
     virtual size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse*) const {
         return cells_bytes(positions);
     }

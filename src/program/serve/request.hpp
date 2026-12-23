@@ -164,6 +164,7 @@ protected:
     bool turn_anchor{};
     int64_t root_at{};
     int64_t document_at{-1};
+    int64_t user_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
     /// The strides of a long part (--prompt-cache-every), ascending.
@@ -172,7 +173,7 @@ protected:
     /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn,
     /// a stride, or a shared document's end.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+        return to == turn_at || to == root_at || to == document_at || to == user_at || to == media_at || to == media_prefix_at ||
                stride_checkpoint(to);
     }
     int64_t at{};
@@ -238,6 +239,11 @@ protected:
     virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
+    /// A prompt that left the live conversation in its middle and holds what followed again: true when the live cells now are the
+    /// prompt's up to `resume` (set, with from_live), nothing changed otherwise.
+    virtual bool splice_live() { return false; }
+    /// Where the last user's turn opens past `resume`, for a checkpoint there (-1: none): what a client changes most is what comes after.
+    virtual int64_t user_turn_at() const { return -1; }
     virtual bool restore_begin() { return true; }
     virtual void slot_draft_out() {}
     virtual Flow slot_bind() { return Flow::proceed; }

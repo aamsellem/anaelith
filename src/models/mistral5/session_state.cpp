@@ -350,6 +350,21 @@ bool Session::graft_cells(uint8_t* host, int64_t pos, int64_t n, bool to_host) {
     return true;
 }
 
+model::Result Session::cells_out(int64_t pos, int64_t n, uint8_t* host) {
+    std::string err;
+    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (pos < 0 || pos + n > backed_ || !graft_cells(host, pos, n, true)) return {model::Status::Error, "mistral5: cannot copy the cells out"};
+    return {};
+}
+
+model::Result Session::cells_in(int64_t pos, int64_t n, const uint8_t* host) {
+    std::string err;
+    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (model::Result r = ensured(pos + n); !r.ok()) return r;
+    if (!graft_cells(const_cast<uint8_t*>(host), pos, n, false)) return {model::Status::Error, "mistral5: cannot copy the cells in"};
+    return {};
+}
+
 bool Session::graft_probe(const float* p0, const float* p1) {
     const float* const p[2] = {p0, p1};
     cudaStreamSynchronize(stream_);

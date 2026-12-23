@@ -366,6 +366,8 @@ private:
     Flow make_room() override;
     bool release_room() override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
+    bool splice_live() override;
+    int64_t user_turn_at() const override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
