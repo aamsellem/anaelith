@@ -60,7 +60,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->start(stream_);
         if (fd_.on) feat_row0_ = (int) (pos0 - fd_.pos0);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, kVheadNone, pos0 + rows);
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
@@ -77,7 +77,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
                 if (fd_.on) feat_row0_ = (int) (at(s) - fd_.pos0);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, kVheadNone, at(s) + n_of(s));
             }
         }
         prompt_->hold(false);
