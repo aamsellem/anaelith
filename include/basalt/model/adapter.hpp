@@ -446,7 +446,17 @@ public:
     virtual bool splices_cells() const { return false; }
     /// The token that opens a user's turn in this model's chat format (-1: none named).
     virtual int32_t user_turn_token() const { return -1; }
+    /// Whether a token opens a message of the chat format (a system prompt, a user's turn, a reply, a tool's result).
+    virtual bool opens_message(int32_t token) const { (void) token; return false; }
     virtual Result cells_out(int64_t pos, int64_t n, uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }
+    /// Moves stretches of cells to their new positions on the card, all at once (`moves`: from, to and length, in order in both; the
+    /// session backs the last one's end first).
+    struct CellMove {
+        int64_t from = 0, to = 0, n = 0;
+    };
+    virtual Result move_cells(const std::vector<CellMove>& moves) { (void) moves; return {Status::NotImplemented, "this model's cells do not move"}; }
+    /// While on, the prompt path stays open between short reads (its buffers and what the expert tier lent it).
+    virtual void hold_prompt(bool on) { (void) on; }
     virtual Result cells_in(int64_t pos, int64_t n, const uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }
     virtual size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse*) const {
         return cells_bytes(positions);

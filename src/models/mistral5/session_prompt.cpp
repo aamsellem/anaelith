@@ -136,13 +136,13 @@ bool Session::prompt_end(std::string& err) {
         const char* e = std::getenv("BASALT_PROMPT_KEEP");
         return e != nullptr && *e == '1';
     }();
-    return keep || prompt_->end(stream_, err);
+    return keep || hold_prompt_ || prompt_->end(stream_, err);
 }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
+    static const int kCopiedFrom = [] { const char* e = std::getenv("BASALT_CHUNK_FROM"); return e ? std::max(2 * kRows, std::atoi(e)) : 320; }();
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 

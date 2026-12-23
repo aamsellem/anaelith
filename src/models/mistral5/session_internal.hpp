@@ -186,8 +186,12 @@ public:
     // anaelith graft (an experiment, tools only): the kept DeltaProduct states [layers][heads][V][K] and their size, the cells of
     // [pos, pos + n) between the card and the host, and a probe that carries two more states through every prompt scan
     int32_t user_turn_token() const override { return 3; }   // [INST]
+    // [INST] [/INST] [AVAILABLE_TOOLS] [TOOL_RESULTS] [TOOL_CALLS] [SYSTEM_PROMPT]
+    bool opens_message(int32_t t) const override { return t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 17; }
     bool splices_cells() const override { return m_.node_role() == 0; }
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
+    model::Result move_cells(const std::vector<CellMove>& moves) override;
+    void hold_prompt(bool on) override { hold_prompt_ = on; }
     model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
     size_t graft_state_floats() const { return gs_floats_; }
     bool graft_state(float* host, bool to_host);
@@ -417,6 +421,7 @@ private:
     size_t gs_floats_ = 0;
     float* graft_p_[2] = {};   // device: the probe's states (graft_probe)
     std::vector<float>* graft_q_ = nullptr;
+    bool hold_prompt_ = false;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
