@@ -183,6 +183,15 @@ public:
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;
+    // anaelith graft (an experiment, tools only): the kept DeltaProduct states [layers][heads][V][K] and their size, the cells of
+    // [pos, pos + n) between the card and the host, and a probe that carries two more states through every prompt scan
+    size_t graft_state_floats() const { return gs_floats_; }
+    bool graft_state(float* host, bool to_host);
+    bool graft_cells(uint8_t* host, int64_t pos, int64_t n, bool to_host);
+    size_t graft_cell_bytes() const { return (size_t) cs_; }
+    bool graft_probe(const float* p0, const float* p1);   // null: off
+    bool graft_probe_read(float* p0, float* p1);
+    void graft_capture(std::vector<float>* q) { graft_q_ = q; }   // null: off; [layer, rows, rows x (heads x dim)] a layer and window
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
     // two nodes: the worker holds about as many cells again
@@ -402,6 +411,8 @@ private:
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
+    float* graft_p_[2] = {};   // device: the probe's states (graft_probe)
+    std::vector<float>* graft_q_ = nullptr;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct

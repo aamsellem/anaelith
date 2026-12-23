@@ -329,4 +329,46 @@ model::Result Session::restore_local(const core::ConversationKv& k, int64_t posi
     return {};
 }
 
+// anaelith graft (tools only): the kept states, the cells and the scan probe, in and out.
+bool Session::graft_state(float* host, bool to_host) {
+    std::string err;
+    if (!settle(win_pos_ + win_rows_, err)) return false;
+    cudaStreamSynchronize(stream_);
+    return cudaMemcpy(to_host ? host : gs_, to_host ? gs_ : host, gs_floats_ * 4, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+bool Session::graft_cells(uint8_t* host, int64_t pos, int64_t n, bool to_host) {
+    if (!to_host && !ensured(pos + n).ok()) return false;
+    cudaStreamSynchronize(stream_);
+    uint8_t* const d = cells_ + (size_t) pos * (size_t) cs_;
+    // a granule at a time: the range is mapped in pieces, which one copy may not cross
+    const size_t total = (size_t) n * (size_t) cs_, step = 2u << 20;
+    const size_t first = (size_t) d % step ? step - (size_t) d % step : step;
+    for (size_t at = 0, k = std::min(first, total); at < total; at += k, k = std::min(step, total - at))
+        if (cudaMemcpy(to_host ? host + at : d + at, to_host ? d + at : host + at, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+    return true;
+}
+
+bool Session::graft_probe(const float* p0, const float* p1) {
+    const float* const p[2] = {p0, p1};
+    cudaStreamSynchronize(stream_);
+    for (int i = 0; i < 2; ++i) {
+        if (!p[i]) {
+            if (graft_p_[i]) cudaFree(graft_p_[i]);
+            graft_p_[i] = nullptr;
+            continue;
+        }
+        if (!graft_p_[i] && cudaMalloc((void**) &graft_p_[i], gs_floats_ * 4) != cudaSuccess) return false;
+        if (cudaMemcpy(graft_p_[i], p[i], gs_floats_ * 4, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+    return true;
+}
+
+bool Session::graft_probe_read(float* p0, float* p1) {
+    cudaStreamSynchronize(stream_);
+    return graft_p_[0] && graft_p_[1] && cudaMemcpy(p0, graft_p_[0], gs_floats_ * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+           cudaMemcpy(p1, graft_p_[1], gs_floats_ * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 }  // namespace basalt::models::mistral5

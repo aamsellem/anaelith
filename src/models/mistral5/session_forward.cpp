@@ -84,9 +84,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
             auto it = graphs_.find(key);
-            if (it != graphs_.end()) {
+            if (it != graphs_.end() && !graft_q_) {
                 ok = it->second.launch(stream_, err);
-            } else if (window_prof() || fd_.on || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            } else if (graft_q_ || window_prof() || fd_.on || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed();
                 body(w_, rows, head, keys, true, -1, vhead);
             } else {
@@ -198,6 +198,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        for (float* p : graft_p_)   // anaelith graft: the probe's states through the same rows
+            if (p) gdp_scan_prompt(w.proj, P, ab, lab, p + (size_t) b.state * sf, p + (size_t) b.state * sf, rows, s, w.upd, stream_);
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     if (wp) prof_mark(6);
@@ -244,6 +246,13 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                    int64_t keys, float* out, bool xq, int state) {
     sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
+    if (graft_q_ && state >= 0 && !w.prompt_rows(rows)) {   // anaelith graft: the rows' queries to the host
+        cudaStreamSynchronize(stream_);
+        const size_t at = graft_q_->size();
+        graft_q_->resize(at + 2 + (size_t) rows * qd);
+        (*graft_q_)[at] = (float) state, (*graft_q_)[at + 1] = (float) rows;
+        cudaMemcpy2D(graft_q_->data() + at + 2, (size_t) qd * 4, w.proj, (size_t) ld * 4, (size_t) qd * 4, (size_t) rows, cudaMemcpyDeviceToHost);
+    }
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !w.prompt_rows(rows);
