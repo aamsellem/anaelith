@@ -318,6 +318,10 @@ public:
     virtual bool has_cvec() const { return false; }
     virtual bool cvec_default() const { return true; }
     virtual Result set_cvec(bool on) { (void) on; return {}; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors, or how the running state
+    /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
+    /// Returns false when a configured external input cannot be identified and disk caching must stay off.
+    virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
