@@ -1,4 +1,5 @@
 // tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
+#include "basalt/spec/json_escape.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
@@ -582,6 +583,11 @@ void unit_tests() {
         int32_t out[4] = {};
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
+    }
+    {   // the text of a call's arguments
+        std::string out = "a";
+        basalt::spec::json_escape("say \"hi\"\n\tC:\\x\r\b\f\x01\x1f \xc3\xa9/", out);
+        check(out == "asay \\\"hi\\\"\\n\\tC:\\\\x\\r\\b\\f\\u0001\\u001f \xc3\xa9/", "json_escape spells what json.dumps does, UTF-8 as it is");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

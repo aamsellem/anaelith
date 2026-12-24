@@ -230,7 +230,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         cnt_[(size_t) e] = 0;   // the card's
     }
     flush_copies(cudaMemcpyHostToDevice, st);
-    const bool wait_ahead = hits > 0;
+    const bool wait_ahead = !next_.empty();   // chosen or not: their slots go to the next layer
     next_until_ = std::max(next_until_, now_ms()) + copies * copy_ms_;
     if (wait_ahead) cudaStreamWaitEvent(st, next_in_, 0);   // before the next ones are recorded on it
     send_ahead(l + 1, rows, st);

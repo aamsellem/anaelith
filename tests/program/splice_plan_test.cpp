@@ -135,6 +135,12 @@ int run_splice_plan_test() {
         const auto one = splice_decide(h2, n2, {}, 0, r, opens), two = splice_decide(h2, n2, {{(int64_t) (sys.size() + day1.size() + 1 + stubs.size() - 20), 1}}, 0, f, opens);
         check(one.ok && one.plan.size() == 1 && two.ok && two.plan.size() == 2, "a short stretch stays where a state at its end makes two short reads beat one over it");
         check(two.cost < one.cost - 0.1, "and the turn costs less");
+        const int64_t stubs_end = (int64_t) (sys.size() + day1.size() + 1 + stubs.size());
+        const auto far = splice_decide(h2, n2, {{stubs_end - 1300, 1}}, 0, f, opens), seam = splice_decide(h2, n2, {{stubs_end - 1300, 1, true}}, 0, f, opens);
+        check(far.ok && far.plan.size() == 1, "a state far back in the short stretch is read on from at its own price, so the stretch goes");
+        check(seam.ok && seam.plan.size() == 2, "a seam that far back does not serve: the run-up does");
+        check(f.serves(4096, false, false) && !f.serves(4097, false, true) && f.serves(192, true, false) && !f.serves(193, true, false) && f.serves(4096, true, true),
+              "how far before a change a state serves");
     }
     {   // a window layer's ring holds the tokens before it as they were
         SpliceRules w = r;

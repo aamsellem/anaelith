@@ -22,48 +22,56 @@ namespace basalt::program::serve {
 
 int32_t Runtime::json_call_token() {
     if (json_call_ != -2) return json_call_;
-    json_call_ = -1;
     static const bool on = [] { const char* e = std::getenv("BASALT_JSON_COPIES"); return !e || *e != '0'; }();
     const auto& form = basalt::program::grammar::tool_form();
-    if (!on || !form.json_args || form.call_open.empty() || !text_tokenizer_note.empty()) return json_call_;
+    if (!on || !form.json_args || form.call_open.empty() || !text_tokenizer_note.empty()) return json_call_ = -1;
+    std::unique_lock<std::mutex> lk(text_tokenizer_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return -2;
     std::vector<int32_t> ids;
     std::string err;
-    std::lock_guard<std::mutex> lk(text_tokenizer_mu);
-    if (text_tokenizer.encode(form.call_open, true, {}, {}, ids, err) && ids.size() == 1 && text_tokenizer.is_special(ids[0])) json_call_ = ids[0];
-    return json_call_;
+    const bool one = text_tokenizer.encode(form.call_open, true, {}, {}, ids, err) && ids.size() == 1 && text_tokenizer.is_special(ids[0]);
+    return json_call_ = one ? ids[0] : -1;
 }
 
-// The first call of a reply: the last kEscaped tokens of the conversation are spelled again as a JSON string would hold them.
-void Runtime::escaped_feed(BSlot& sl, int32_t y) {
+// The first call of a reply: the last kEscaped tokens of the conversation are spelled again as a JSON string would hold them. Only
+// where a window can be wider than the drafts, in a round of its own; while the reader has the tokenizer a later token asks again.
+void Runtime::escaped_feed(int b, BSlot& sl, int32_t y) {
     constexpr size_t kEscaped = 49152;
+    if (sl.esc) {
+        sl.esc->append(y);
+        return;
+    }
+    const basalt::model::ModelSession& s = slot_session(b);
+    if (s.max_lookup_window() <= s.max_window() || !basalt::spec::SuffixDrafter::wide_copies()) return;
     const int32_t opener = json_call_token();
     if (opener < 0) return;
-    bool opens = y == opener;
-    if (!sl.call_looked) {
+    if (y == opener) sl.in_call = true;
+    if (!sl.call_looked) {   // a forced call opens in the prompt; one that ended there is another turn's
         sl.call_looked = true;
-        for (size_t i = sl.ids.size(), k = 0; !opens && i-- > 0 && k < 48; ++k) opens = sl.ids[i] == opener;
-    }
-    if (opens && !sl.esc) {
-        const auto t0 = Clock::now();
-        std::string text;
-        for (size_t i = sl.ids.size() > kEscaped ? sl.ids.size() - kEscaped : 0; i < sl.ids.size(); ++i) {
-            const std::string_view b = token_bytes(sl.ids[i]);
-            if (b.empty()) text += ' ';   // a control token: the texts around it are apart
-            else basalt::spec::json_escape(b, text);
+        for (size_t i = sl.ids.size(), k = 0; !sl.in_call && i-- > 0 && k < 48; ++k) {
+            if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) sl.ids[i]) != o.eos_ids.end()) break;
+            sl.in_call = sl.ids[i] == opener;
         }
-        std::vector<int32_t> ids;
-        std::string err;
-        {
-            std::lock_guard<std::mutex> lk(text_tokenizer_mu);
-            if (!text_tokenizer.encode(text, false, {}, {}, ids, err)) ids.clear();
-        }
-        sl.esc = std::make_unique<basalt::spec::SuffixDrafter>(4, 64, ids.size() + 65536);
-        sl.esc->append(ids.data(), ids.size());
-        sl.in_call = true;
-        basalt::log::info("basalt serve", "copies into a call: %zu tokens of the conversation as JSON spells them in %.1f ms", ids.size(),
-                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     }
-    if (sl.in_call) sl.esc->append(y);
+    if (!sl.in_call || !lone_round) return;
+    std::unique_lock<std::mutex> lk(text_tokenizer_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return;
+    const auto t0 = Clock::now();
+    std::string text;
+    for (size_t i = sl.ids.size() > kEscaped ? sl.ids.size() - kEscaped : 0; i < sl.ids.size(); ++i) {
+        const std::string_view t = token_bytes(sl.ids[i]);
+        if (t.empty()) text += ' ';   // a control token: the texts around it are apart
+        else basalt::spec::json_escape(t, text);
+    }
+    std::vector<int32_t> ids;
+    std::string err;
+    if (!text_tokenizer.encode(text, false, {}, {}, ids, err)) ids.clear();
+    lk.unlock();
+    sl.esc = std::make_unique<basalt::spec::SuffixDrafter>(4, 64, ids.size() + 65536);
+    sl.esc->append(ids.data(), ids.size());
+    sl.esc->append(y);
+    basalt::log::info("basalt serve", "copies into a call: %zu tokens of the conversation as JSON spells them in %.1f ms", ids.size(),
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
 }
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
@@ -115,7 +123,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
             w.match = sl.sfx->last_match();
             k = basalt::spec::SuffixDrafter::trusted(k, w.match, most, plain);
-            if (sl.in_call && lookup > most) {   // the same text as JSON spells it, where it matches further back
+            if (sl.esc && lookup > most) {   // the same text as JSON spells it, where it matches further back
                 std::vector<int32_t> esc((size_t) lookup);
                 const int ke = sl.esc->propose(lookup - 1, esc.data()), me = sl.esc->last_match();
                 if (ke > 0 && me > w.match) {
@@ -347,7 +355,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
-        if (sl.sfx) sl.sfx->append(y), escaped_feed(sl, y);
+        if (sl.sfx) sl.sfx->append(y), escaped_feed(b, sl, y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;

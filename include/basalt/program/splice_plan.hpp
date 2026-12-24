@@ -103,6 +103,10 @@ struct SpliceRules {
     double gain = 1.0;         ///< seconds a splice saves at least
     int64_t head = 512;        ///< tokens read again from the start for a state, where the conversation has none before a change
     double stale = 0.5;        ///< the replaced tokens the state may have read, over the prompt's: past it the prompt is read whole
+    int64_t near = 4096;       ///< a change is read on from a state of the held conversation at most this far before it
+    /// Whether a state `gap` tokens before a change serves it. A seam's read only the text close before its own change: outside the
+    /// shared start (`own`) it serves no further than the run-up does.
+    bool serves(int64_t gap, bool seam, bool own) const { return gap <= (seam && !own ? std::min(run_up, near) : near); }
     /// Seconds a read of `n` tokens takes, about.
     double read(int64_t n) const { return n <= 0 ? 0 : n <= few ? few_read + few_row * (double) n : a_read + (double) n / rate; }
 };
@@ -111,6 +115,7 @@ struct SpliceRules {
 struct SpliceState {
     int64_t at = 0;
     int64_t stale = 0;
+    bool seam = false;   ///< made behind a change (ConvCheckpoint::seam)
 };
 
 /// A changed place: held[a, b) became next[c, d).
@@ -153,13 +158,13 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     // read over it.
     const int64_t small = r.few > 0 && r.window == 0 ? std::min<int64_t>(r.least, 384) : r.least;
     plan = splice_plan(held, next, d.prefix, small);
-    // the tokens read again before a change at the end of the stretch [from, from + len) of the held conversation: from a state inside it
-    // that is close, else the run-up
+    // the tokens read again before a change at the end of the stretch [from, from + len) of the held conversation: from the latest state
+    // inside it that serves, as the serving side takes it, else the run-up
     const auto lead = [&](int64_t from, int64_t len) {
-        int64_t n = r.run_up;
+        int64_t n = -1;
         for (const SpliceState& s : states)
-            if (s.at > from + r.window && s.at <= from + len) n = std::min(n, from + len - s.at);
-        return n;
+            if (const int64_t gap = from + len - s.at; s.at > from + r.window && gap >= 0 && r.serves(gap, s.seam, false) && (n < 0 || gap < n)) n = gap;
+        return n < 0 ? r.run_up : n;
     };
     for (size_t i = 0; i < plan.size();) {
         const SpliceKeep& k = plan[i];

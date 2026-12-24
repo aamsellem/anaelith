@@ -24,7 +24,7 @@ SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const
     if (!can_splice()) return {};
     std::vector<SpliceState> states{{(int64_t) held.size(), held_stale}};
     for (const ConvCheckpoint& c : chain)
-        if (c.imgs.empty() && c.ids.size() <= held.size()) states.push_back({(int64_t) c.ids.size(), c.stale});
+        if (c.imgs.empty() && c.ids.size() <= held.size()) states.push_back({(int64_t) c.ids.size(), c.stale, c.seam});
     const basalt::model::ModelSession& s = *sessions_[0];
     SpliceDecision d = splice_decide(held, prompt, states, resume, splice_rules_of(), [&](int32_t t) { return s.opens_message(t); });
     // What follows a system prompt was read under it: a clock or an identifier may change there, an instruction or a tool may not.
@@ -77,7 +77,6 @@ bool SessionRequest::splice_live(bool parked_one) {
     }
     const std::vector<SpliceKeep>& plan = d.plan;
     const SpliceRules rules = rt_.splice_rules_of();
-    constexpr int64_t kNear = 4096;
     // a conversation of which this prompt takes a part goes on elsewhere: it is parked first
     // and so is one whose joining takes long: a stop on the way leaves its cells half moved
     const bool part = d.takes_part(L, runtime_.conversations->enabled()), lengthy = d.cost > 3.0;
@@ -196,8 +195,11 @@ bool SessionRequest::splice_live(bool parked_one) {
                 const SpliceKeep& b = plan[i - 1];
                 const bool own = i == 1 && d.in_place;   // the shared start: every state in it is this prompt's
                 stop = b.to + b.len;
-                const ConvCheckpoint* c = zero ? nullptr : check_at(b.from + (own ? 0 : std::max<int64_t>(rules.window, 1)), b.from + b.len);
-                if (c && b.from + b.len - (int64_t) c->ids.size() > (c->seam ? (int64_t) rules.run_up : kNear)) c = nullptr;
+                const ConvCheckpoint* c = nullptr;
+                const int64_t lo = b.from + (own ? 0 : std::max<int64_t>(rules.window, 1)), hi = b.from + b.len;
+                for (const ConvCheckpoint& x : checks)
+                    if (const int64_t at = (int64_t) x.ids.size(); !zero && x.imgs.empty() && at >= lo && at <= hi && rules.serves(hi - at, x.seam, own) &&
+                                                                   (!c || at > (int64_t) c->ids.size() || (at == (int64_t) c->ids.size() && c->seam))) c = &x;
                 p = zero ? 0 : c ? b.to + ((int64_t) c->ids.size() - b.from) : std::max<int64_t>(b.to, stop - rules.run_up);
                 if (!zero && !c && own && p < prev_at) p = prev_at;   // the state from the start is this prompt's own at its place
                 if (!zero)   // from 0 the first read clears the state
