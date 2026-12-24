@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string_view>
 #include <vector>
@@ -35,6 +36,22 @@ public:
     static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
         if (!greedy || constrained || room <= neural) return neural;
         return room < lookup ? (int) room : lookup;
+    }
+
+    /// The proposals of a wide window to keep: all of them where the request is `plain` (greedy, no grammar) or behind a match so long that the
+    /// text is being copied; else as many as the drafter's window takes. A sampled copy still ends where the text is no longer the
+    /// source's, and the policy learns from what it kept.
+    static constexpr int kSureMatch = 2 * LONG_ORDER;
+    static constexpr int trusted(int k, int match, int neural, bool plain) {
+        return plain || match >= kSureMatch || k < neural ? k : neural - 1;
+    }
+    /// BASALT_WIDE_COPIES=0: sampled requests and those with a grammar keep the drafter's window.
+    static bool wide_copies() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_WIDE_COPIES");
+            return e == nullptr || *e != '0';
+        }();
+        return on;
     }
 
     /// The proposals that let a lookup window replace a drafter's launch: the window's own room (window - 1 tokens) up

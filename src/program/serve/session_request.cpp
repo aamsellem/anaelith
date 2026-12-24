@@ -51,10 +51,10 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
-    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
-        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
+    const bool plain = req_sp.greedy && !(gguard && gguard->on()), wide = plain || basalt::spec::SuffixDrafter::wide_copies();
+    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(), std::min<int64_t>(room, max_new - produced_n), wide, ppl != nullptr);
     if (most < 2) return;
-    if (most > neural) {
+    if (most > neural && plain) {
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
         if (series > 0) {
             T = series + 1;
@@ -62,8 +62,9 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             return;
         }
     }
-    const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+    int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
+    k = basalt::spec::SuffixDrafter::trusted(k, sfx_match, neural, plain);
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;

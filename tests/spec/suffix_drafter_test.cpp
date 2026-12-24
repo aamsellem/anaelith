@@ -555,6 +555,8 @@ void unit_tests() {
         check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
         check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
         check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
+        check(S::trusted(15, 15, 4, false) == 3 && S::trusted(15, 16, 4, false) == 15, "a sampled copy is wide behind a match of 16 tokens only");
+        check(S::trusted(15, 3, 4, true) == 15 && S::trusted(2, 3, 4, false) == 2, "a plain greedy one always, a short one as it is");
         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
         check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
