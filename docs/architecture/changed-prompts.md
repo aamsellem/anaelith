@@ -47,7 +47,7 @@ until step 5 has finished. The engine bounds this:
 - with the disk tier on, nothing is spliced (its files do not carry the mark).
 
 `BASALT_SPLICE_REST=S` waits S seconds after a request before step 5 (2; 0 turns it off). `BASALT_SPLICE_GAIN` is the least number of seconds
-a splice must save (1).
+a splice must save (1). `BASALT_SPLICE_OPEN=S` sets, for measurements, the seconds opening a read costs in place of the model's own figure.
 
 ## Prior work
 

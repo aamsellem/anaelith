@@ -378,7 +378,8 @@ inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate, int
     if (r.run_up <= 0) r.run_up = run_up;
     r.end_up = std::max<int64_t>(r.run_up, 512);
     r.window = window, r.rate = rate, r.few = few;
-    r.a_read = open, r.few_read = few_open, r.few_row = few_row;
+    static const double open_set = num("BASALT_SPLICE_OPEN", 0);   // for measurements: seconds to open a read, in place of the model's
+    r.a_read = open_set > 0 ? open_set : open, r.few_read = few_open, r.few_row = few_row;
     // where opening a read is dear, the ones made only for a state stay short enough to go row by row
     if (r.dear() && few > 0) r.head = std::min(r.head, few), r.end_up = std::max(r.run_up, std::min(r.end_up, few)), r.near = std::max(r.run_up, few);
     return r;
