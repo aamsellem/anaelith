@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <immintrin.h>
 
 #define BASALT_EXL3_VNNI 1

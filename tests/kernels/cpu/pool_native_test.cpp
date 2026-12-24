@@ -432,6 +432,62 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // Gateless EXL3 experts (3 bits): the pool's quarter-block up parts and split down against one thread's whole rows.
+        {
+            constexpr int kH = 1536, kF = 7168, kE = 9;
+            cpu::NativeFmt mf;
+            if (!cpu::native_fmt(cpu::kExl3TypeBase + 6, cpu::kExl3TypeBase + 6, kH, kF, mf, ferr)) {
+                std::printf("FAIL: native_fmt gateless exl3: %s\n", ferr.c_str());
+                ++bad;
+            } else {
+                cpu::native_fmt_gateless(mf, 16.f);
+                std::mt19937 rng(0x6a7eu);
+                std::normal_distribution<float> nd(0.f, 1.f);
+                std::uniform_real_distribution<float> vecd(0.5f, 1.5f);
+                std::vector<uint8_t> blobs(mf.bytes * kE);
+                for (uint8_t& v : blobs) v = (uint8_t) rng();
+                for (int e = 0; e < kE; ++e)
+                    for (size_t i = 0; i < mf.tail / 2; ++i) {
+                        const uint16_t h16 = basalt::kernels::f16_from_f32(rng() & 1 ? vecd(rng) : -vecd(rng));
+                        std::memcpy(blobs.data() + (size_t) (e + 1) * mf.bytes - mf.tail + 2 * i, &h16, 2);
+                    }
+                std::vector<std::vector<float>> x(4, std::vector<float>(kH)), ff(4, std::vector<float>(kF));
+                std::vector<std::vector<uint8_t>> act(4, std::vector<uint8_t>(mf.act_bytes)), hq(4, std::vector<uint8_t>(mf.h_bytes));
+                for (int t = 0; t < 4; ++t) {
+                    for (float& v : x[(size_t) t]) v = nd(rng);
+                    cpu::native_quant_act(mf, x[(size_t) t].data(), act[(size_t) t].data());
+                }
+                std::vector<std::vector<float>> want(kE * 4, std::vector<float>(kH)), got = want;
+                std::vector<cpu::ExpertJobMulti> ej(kE);
+                for (int e = 0; e < kE; ++e) {
+                    cpu::ExpertJobMulti& j = ej[(size_t) e];
+                    j.blob = blobs.data() + (size_t) e * mf.bytes;
+                    j.nt = 1 + e % 4;
+                    const void *ap[4], *hp[4];
+                    float *fp[4], *wp[4];
+                    for (int t = 0; t < j.nt; ++t) {
+                        j.nact[t] = ap[t] = act[(size_t) t].data();
+                        j.out[t] = got[(size_t) (4 * e + t)].data();
+                        fp[t] = ff[(size_t) t].data(), hp[t] = hq[(size_t) t].data(), wp[t] = want[(size_t) (4 * e + t)].data();
+                    }
+                    cpu::native_gu_rows(mf, j.blob, ap, j.nt, fp, 0, kF);
+                    for (int t = 0; t < j.nt; ++t) cpu::native_quant_h(mf, fp[t], hq[(size_t) t].data());
+                    cpu::native_down_rows(mf, j.blob, hp, j.nt, wp, 0, kH);
+                }
+                for (int first = 0; first < kE; ++first)
+                    for (int nb : {1, 2, kE}) {
+                        if (first + nb > kE) continue;
+                        for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
+                        pool.run_split_multi_native(mf, ej.data() + first, nb);
+                        for (int e = first; e < first + nb; ++e)
+                            for (int t = 0; t < ej[(size_t) e].nt; ++t)
+                                if (std::memcmp(got[(size_t) (4 * e + t)].data(), want[(size_t) (4 * e + t)].data(), kH * sizeof(float)) != 0) {
+                                    std::printf("FAIL: gateless exl3, %d experts from %d: expert %d token %d\n", nb, first, e, t);
+                                    ++bad;
+                                }
+                    }
+            }
+        }
         // Non-64B-aligned byte slices in warm_work and prefetch_until_ready (Q2_0 tails with bytes % 64 in 1..7).
         {
             cpu::ExpertPool tail_pool(std::max(3, std::min(7, W)));

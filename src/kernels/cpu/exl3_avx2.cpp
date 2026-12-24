@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <immintrin.h>
 
 #define BASALT_EXL3_VNNI 0
@@ -64,6 +65,7 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
     alignas(32) int32_t idx[2][8];
     for (int j = 0; j < 16; ++j) idx[j / 8][j % 8] = kPackedAt[kExl3Slot[2 * j] / 2];
     const __m256i ix0 = _mm256_load_si256((const __m256i*) idx[0]), ix1 = _mm256_load_si256((const __m256i*) idx[1]);
+    const __m256i evens = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15));
     const __m256 sign = _mm256_set1_ps(-0.0f);
     float sum = 0.0f;
     for (int b = 0; b < n / kExl3Had; ++b) {
@@ -87,7 +89,9 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
             _mm256_store_si256((__m256i*) qp, _mm256_permutevar8x32_epi32(q16, ix0));
             _mm256_store_si256((__m256i*) (qp + 16), _mm256_permutevar8x32_epi32(q16, ix1));
             // the PAIR1 kernels read the tile's inputs in order: packs_epi32 leaves qwords [0..3, 8..11, 4..7, 12..15]
-            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), _mm256_permute4x64_epi64(q16, 0xD8));
+            const __m256i qi = _mm256_permute4x64_epi64(q16, 0xD8);
+            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), qi);
+            _mm256_store_si256((__m256i*) a.q4[8 * b + kt], _mm256_shuffle_epi8(qi, evens));
         }
         const int32_t qsum = sum4(_mm_add_epi32(_mm256_castsi256_si128(qs), _mm256_extracti128_si256(qs, 1)));
         a.qs[b] = qsum;
