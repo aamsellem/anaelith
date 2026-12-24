@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -125,8 +126,9 @@ struct SpliceDecision {
     std::vector<SpliceChange> changes;   ///< up to `end`
     std::string why;                ///< why not
     bool ok = false;
-    /// Whether the prompt takes a part of a conversation that goes on elsewhere, rather than being that conversation changed.
-    bool takes_part(int64_t held) const { return dropped > std::max<int64_t>(16384, held / 4); }
+    /// Whether the prompt takes a part of a conversation that goes on elsewhere, rather than being that conversation changed. `keeps`: it
+    /// can be parked in RAM, so what the prompt does not take is worth a copy sooner.
+    bool takes_part(int64_t held, bool keeps) const { return dropped > (keeps ? 16384 : std::max<int64_t>(16384, held / 4)); }
 };
 
 /// Whether and how `next` is joined from `held`, read from `resume` on otherwise. `states` are the held conversation's checkpoints,
@@ -252,32 +254,73 @@ inline bool splice_runs(const int32_t* a, int64_t na, const int32_t* b, int64_t 
     return true;
 }
 
-/// Whether a changed place in a system prompt is a clock's or an identifier's: digits, what stands between them, the words of a date, and
-/// words that hold digits or only hexadecimal letters. Anything else is an instruction, which everything after it was read under.
-inline bool splice_clock_text(std::string_view text) {
-    static constexpr std::string_view kWords[] = {
-        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december", "jan", "feb", "mar",
-        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-        "mon", "tue", "wed", "thu", "fri", "sat", "sun", "am", "pm", "utc", "gmt", "z", "t", "st", "nd", "rd", "th", "h", "min", "s", "ms"};
-    // a cut inside a word ("Wednes|day") leaves a piece of one: a piece of a listed word is as good
-    for (size_t i = 0; i < text.size();) {
-        const auto word = [&](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (unsigned char) ch >= 0x80; };
-        if (!word(text[i])) {
+/// Whether what changed at line[at, end) of a system prompt is a clock's or an identifier's, judged by the whole words it touches and those
+/// beside them: a time or a date, a day or a year near a month's or a weekday's name, eight hexadecimal digits or more. Anything else, a
+/// lone number too, is an instruction, which everything after it was read under.
+inline bool splice_clock_text(std::string_view line, size_t at, size_t end) {
+    static constexpr std::string_view kDates[] = {"january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+        "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "monday", "tuesday", "wednesday",
+        "thursday", "friday", "saturday", "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun"};
+    static constexpr std::string_view kClock[] = {"am", "pm", "utc", "gmt"};
+    struct Word {
+        size_t a, b;
+        std::string s;
+    };
+    std::vector<Word> w;
+    const auto cut = [](char c) { return (unsigned char) c <= ' ' || std::string_view("\"'`,;=()[]{}<>|").find(c) != std::string_view::npos; };
+    for (size_t i = 0; i < line.size();) {
+        if (cut(line[i])) {
             ++i;
             continue;
         }
-        std::string w;
-        bool digit = false, hex = true;
-        for (; i < text.size() && word(text[i]); ++i) {
-            const char ch = text[i] >= 'A' && text[i] <= 'Z' ? (char) (text[i] + 32) : text[i];
-            digit = digit || (ch >= '0' && ch <= '9');
-            hex = hex && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
-            w += ch;
+        Word x{i, i, {}};
+        for (; i < line.size() && !cut(line[i]); ++i) x.s += line[i] >= 'A' && line[i] <= 'Z' ? (char) (line[i] + 32) : line[i];
+        x.b = i;
+        while (!x.s.empty() && (x.s.back() == '.' || x.s.back() == ':' || x.s.back() == '!' || x.s.back() == '?')) x.s.pop_back();
+        w.push_back(x);
+    }
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const auto in = [](const auto& list, const std::string& s) { return std::find(std::begin(list), std::end(list), s) != std::end(list); };
+    const auto number = [&](const std::string& s) {   // 24, 24th, 2026
+        size_t n = 0;
+        while (n < s.size() && digit(s[n])) ++n;
+        const std::string rest = s.substr(n);
+        return n > 0 && n <= 4 && (rest.empty() || rest == "st" || rest == "nd" || rest == "rd" || rest == "th");
+    };
+    const auto stamp = [&](const std::string& s) {   // 08:03, 08:03:41.120z, 2026-12-24, 24/12/2026, 2026-12-24t08:03:41+01:00
+        if (s.empty() || !digit(s[0])) return false;
+        int colon = 0, dash = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (digit(s[i])) continue;
+            if (s[i] == ':' && i + 2 < s.size() && digit(s[i + 1]) && digit(s[i + 2])) ++colon;
+            else if (s[i] == '-' || s[i] == '/') ++dash;
+            else if (std::string_view("tz.+apm").find(s[i]) == std::string_view::npos) return false;
         }
-        if (digit || (hex && w.size() >= 2)) continue;
-        bool listed = false;
-        for (const std::string_view k : kWords) listed = listed || k == w || (w.size() >= 3 && k.find(w) != std::string_view::npos);
-        if (!listed) return false;
+        return colon > 0 || dash == 2;
+    };
+    const auto id = [&](const std::string& s) {   // eight or more digits and hexadecimal letters, in groups or not
+        size_t n = 0, d = 0;
+        for (const char c : s) {
+            if (digit(c)) ++n, ++d;
+            else if (c >= 'a' && c <= 'f') ++n;
+            else if (c != '-') return false;
+        }
+        return n >= 8 && d > 0;
+    };
+    for (size_t i = 0; i < w.size(); ++i) {
+        if (w[i].b < at || w[i].a > end || (at == end && (w[i].b == at || w[i].a == end))) continue;   // a word that touches the change is its
+        if (at < end && ((w[i].b == at && cut(line[at])) || (w[i].a == end && cut(line[end - 1])))) continue;
+        const std::string& s = w[i].s;
+        if (s.empty() || stamp(s) || id(s) || (w[i].a >= 4 && line.substr(w[i].a - 4, 4) == "cch=")) continue;
+        bool near_date = false, near_number = false;
+        for (size_t j = i > 3 ? i - 3 : 0; j < w.size() && j <= i + 3; ++j) {
+            if (j == i) continue;
+            near_date = near_date || in(kDates, w[j].s);
+            near_number = near_number || number(w[j].s) || stamp(w[j].s);
+        }
+        if (number(s) && near_date) continue;
+        if ((in(kDates, s) || in(kClock, s)) && near_number) continue;
+        return false;
     }
     return true;
 }

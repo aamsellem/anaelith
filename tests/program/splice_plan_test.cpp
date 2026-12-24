@@ -135,7 +135,7 @@ int run_splice_plan_test() {
     {
         const auto d = splice_decide(held, join({sys, day2, tools, m, hist, m, q2}), {{turn, 0}}, 0, r, opens);
         check(d.changes.size() == 1 && d.changes[0].a == 200 && d.changes[0].b == 212 && d.changes[0].c == 200 && d.changes[0].d == 212, "the changed place is named");
-        check(!d.takes_part((int64_t) held.size()), "the same conversation, changed");
+        check(!d.takes_part((int64_t) held.size(), false), "the same conversation, changed");
     }
     {
         std::vector<SpliceChange> c;
@@ -150,8 +150,38 @@ int run_splice_plan_test() {
     }
     check(basalt::program::conv_cache::rung_victim({50, 100, 110, 160}) == 1 && basalt::program::conv_cache::rung_victim({10, 100, 200}) == 0,
           "too many rungs: the one between the closest neighbours goes");
-    for (const char* t : {"2026-12-24 08:03:41", "Wednesday, December 24th 2026, 8:03 AM UTC", "sday, 23", "cch=9f2c1; 7b1e-44aa-beef", ""})
-        check(splice_clock_text(t) || std::string_view(t).starts_with("cch"), t);
-    for (const char* t : {"Always end every reply with PINEAPPLE.", "never", "Answer in French", "3 rules: be brief"}) check(!splice_clock_text(t), t);
+    struct Case {
+        const char *before, *change, *after;
+        bool clock;
+    };
+    for (const Case& c : std::initializer_list<Case>{
+             {"Today is Wednesday, December ", "24", "th 2026, 8:03 AM UTC", true},
+             {"Today is ", "Wednes", "day, December 24th 2026", true},
+             {"Now: 2026-12-24 08:03:", "41", "", true},
+             {"Date: 2026-12-", "24", "", true},
+             {"{\"date\":\"2026-12-", "24", "\",\"n\":3}", true},
+             {"ver; cch=", "9f2c1", ";", true},
+             {"ver; cch=", "abcde", ";", true},
+             {"session 7b1e", "44aa-beef", "", true},
+             {"at 8:0", "3", " AM", true},
+             {"at 8:03", " AM", " UTC", true},
+             {"Date: Dec ", "24", ", 2026", true},
+             {"ts 17665", "62", "1234", true},
+             {"Date: Thu ", "", "Dec 24 2026", true},
+             {"Always answer in ", "3", " sentences", false},
+             {"Always answer in", " 3", " sentences", false},
+             {"\"limit\": 10", "0", ",", false},
+             {"temperature ", "0.7", "", false},
+             {"Please", " add", " tests", false},
+             {"You", " may", " browse", false},
+             {"it is", " bad", " to", false},
+             {"must", " be", " brief", false},
+             {"max ", "10", " min", false},
+             {"Answer in ", "French", "", false},
+             {"use 3-", "5", " words", false},
+             {"limit ", "20000", " tokens", false},
+         })
+        check(splice_clock_text(std::string(c.before) + c.change + c.after, std::string(c.before).size(), std::string(c.before).size() + std::string(c.change).size()) == c.clock,
+              c.change);
     return g_fail ? 1 : 0;
 }

@@ -465,8 +465,8 @@ void Runtime::promote_rungs(std::vector<ConvCheckpoint>& chain) {
     for (size_t k = 0; k + 2 < on.size(); ++k) {   // the two latest are turns still
         ConvCheckpoint& c = chain[on[k]];
         const int64_t p = (int64_t) c.ids.size();
-        if (k > 0 && !c.rung && !c.settle && c.imgs.empty() && p - last >= basalt::program::conv_cache::kRungEvery / 2) c.rung = true;
-        if (c.rung || k == 0) last = p;
+        if (k > 0 && !c.rung && !c.anchor && !c.settle && c.imgs.empty() && p - last >= basalt::program::conv_cache::kRungEvery / 2) c.rung = true;
+        if (c.rung || c.anchor || k == 0) last = p;
     }
     thin_rungs(chain);
 }
@@ -475,7 +475,7 @@ void Runtime::thin_rungs(std::vector<ConvCheckpoint>& chain) {
     for (;;) {
         std::vector<std::pair<int64_t, size_t>> on;
         for (size_t i = 0; i < chain.size(); ++i)
-            if (chain[i].rung) on.push_back({(int64_t) chain[i].ids.size(), i});
+            if (chain[i].rung && !chain[i].anchor) on.push_back({(int64_t) chain[i].ids.size(), i});
         if ((int) on.size() <= rungs()) return;
         std::sort(on.begin(), on.end());
         std::vector<int64_t> at;
@@ -664,7 +664,12 @@ void Runtime::trim_check_pool() {
         }
         const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache + rungs(), o.batch);
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
-        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        // a rung only shortens a read: the least recently used one of any chain goes before a turn's end
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < chains.size(); ++i)
+            for (size_t k = 1; k < chains[i]->size(); ++k)
+                if (const ConvCheckpoint& c = (*chains[i])[k]; c.rung && !c.anchor && c.used < oldest) oldest = c.used, chain = i, at = k;
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again

@@ -39,7 +39,7 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         if (!media && idle_imgs((int) b).empty() && can_splice()) {   // the same conversation changed in its middle
             const SpliceDecision d = splice_of(*h, cks, prompt, match, idle_stale((int) b));
             // one this prompt takes a part of is parked first: with nowhere to park it the prompt goes to another slot
-            if (d.ok && (!d.takes_part((int64_t) h->size()) || conversations->enabled())) out[b].match = std::min(d.end, n - 1), out[b].turn = true;
+            if (d.ok && (conversations->enabled() || !d.takes_part((int64_t) h->size(), false))) out[b].match = std::min(d.end, n - 1), out[b].turn = true;
         }
     }
     return out;
