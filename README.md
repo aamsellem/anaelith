@@ -1,222 +1,216 @@
 # anaelith
 
-anaelith is a local inference engine for large mixture-of-experts models on NVIDIA Blackwell GPUs. It is a fork of
-[Basalt](https://github.com/jesdga95/basalt), worked on and measured on the Olares One: a mini PC with an RTX 5090 Laptop
-GPU (24 GB), a Core Ultra 9 275HX and 96 GB of DDR5.
+**Frontier-scale models on a laptop GPU. And on two of them, models no single machine can hold.**
 
-The fork follows upstream closely and adds what a machine of that size needs: more context on a 24 GB card, faster drafts,
-and one model split over two machines joined by a Thunderbolt cable.
+anaelith is a local inference engine for large mixture-of-experts models on NVIDIA Blackwell. It was built and tuned,
+benchmark after benchmark, on one machine: the Olares One, a mini PC with an RTX 5090 Laptop GPU (24 GB), a Core Ultra 9
+275HX and 96 GB of DDR5. A 95-billion-parameter model writes code there at 212 tokens/s, and takes a 199,000-token
+conversation up again in 0.2 s when the clock in its system prompt has moved. Two such machines joined by a single
+Thunderbolt cable run a 299 GB model at 51 to 69 tokens/s.
 
 | On the Olares One | Speed |
 |---|---|
-| Qwen4-35B-A3B, code | 453 tokens/s |
-| Qwen4-35B-A3B, 200,000 tokens into a conversation | 185 tokens/s |
-| Qwen3.8-27B, 242,000 tokens into a conversation | 77 tokens/s (8 before `--kv-select`) |
-| DeepSeek-V4.1-Flash on **two** Ones, chat | 51 to 69 tokens/s depending on the pack (11 on one One) |
-| DeepSeek-V4.1-Flash on two Ones, a conversation of one million tokens | set aside and resumed in 1.4 s |
+| **Qwen4-35B-A3B**, code | **453 tokens/s** |
+| Qwen4-35B-A3B, 200,000 tokens into a conversation | 163 to 190 tokens/s |
+| **Mistral 5 Nano** (NemoChonk, 95B), long code answer | **212 tokens/s** |
+| Mistral 5 Nano, rewriting a file | 720 tokens/s |
+| Mistral 5 Nano, reading a 193,000-token prompt | 25 s |
+| **The clock moves in a 199,000-token conversation** (Mistral 5 Nano) | **0.2 s to the first word** (26 s reading it again) |
+| **Muse Glimmer 1.5** (30B), long code answer | **287 tokens/s** |
+| Muse Glimmer 1.5, the clock moves in a 196,000-token conversation | 0.2 s to the first word (77 s reading it again) |
+| Qwen3.8-27B, 242,000 tokens into a conversation | 77 tokens/s (8.2 reading the whole cache) |
+| **DeepSeek-V4.1-Flash** (299 GB) on **two** Ones, chat | **51 to 69 tokens/s** (11 on one) |
+| DeepSeek-V4.1-Flash on two Ones, a one-million-token conversation | set aside and resumed in 1.4 s |
 
-Every figure on this page was measured on that hardware. The method is at the [end](#how-things-are-measured).
+Every number on this page was measured on that hardware, through the API a client sees. How: [at the end](#how-we-measure).
 
 ## Contents
 
-- [What the fork adds](#what-the-fork-adds)
+- [Why anaelith](#why-anaelith)
+- [Change the middle, keep the rest](#change-the-middle-keep-the-rest)
+- [Mistral 5, from day one](#mistral-5-from-day-one)
 - [Two machines, one model](#two-machines-one-model)
-- [Build and run](#build-and-run)
-- [On an Olares One](#on-an-olares-one)
-- [How things are measured](#how-things-are-measured)
-- [Tried and not kept](#tried-and-not-kept)
-- [Branches and releases](#branches-and-releases)
+- [Long conversations on a 24 GB card](#long-conversations-on-a-24-gb-card)
+- [Speed that comes from the text itself](#speed-that-comes-from-the-text-itself)
+- [One click on an Olares One](#one-click-on-an-olares-one)
+- [Build from source](#build-from-source)
+- [How we measure](#how-we-measure)
 
-## What the fork adds
+## Why anaelith
 
-Everything else is Basalt as upstream wrote it: the models, the `.basalt` packs, the server with its OpenAI and Anthropic
-APIs, the flags, and the documentation under [docs](docs). The binaries keep the name `basalt`.
+- **Big models, small card.** Experts live where they fit: the most used on the GPU, the rest in RAM, computed by the CPU
+  in their stored format. Nothing streams from the SSD while a model runs. A 24 GB card with 96 GB of RAM serves 35- to
+  95-billion-parameter models at more than 150 tokens/s.
+- **Two machines, one model.** A model too big for one box is split by layers over two, joined by Thunderbolt. Each
+  machine holds its own half in its own VRAM and RAM, and the server behaves exactly as on one machine.
+- **Context that holds.** Up to a million tokens, with a speed that stays high deep into the conversation, and a long
+  conversation that is not read again because something changed in its middle.
+- **Speculative decoding everywhere.** The models' own MTP drafters, DFlash 2 block drafters, and drafts copied straight
+  from the conversation in windows of up to 16 tokens.
+- **Drop-in API.** OpenAI and Anthropic endpoints, streaming, tool calls, reasoning effort, images on the models that
+  read them.
+- **Measured, not promised.** Each change ships with its numbers on the target machine, and what did not pay off is
+  written down too ([docs/one-notes.md](docs/one-notes.md)).
 
-### One model on two machines
+## Change the middle, keep the rest
 
-A model whose weights do not fit one machine runs on two, each holding half of the layers and their experts in its own VRAM
-and RAM. DeepSeek-V4.1-Flash (a 299 GB pack) goes from 11 tokens/s on one One to 51 to 54 on two. See
-[below](#two-machines-one-model) and [docs/architecture/two-node.md](docs/architecture/two-node.md).
+Agents change the past of a conversation all the time: the clock in the system prompt moves, an old tool result is cleared, a
+file is sent again in its new version. A prefix cache keeps what comes before the change, and everything after it is read again.
 
-### Long conversations on a 24 GB card
+anaelith keeps what follows too. The long memory of Mistral 5 Nano and of Muse Glimmer 1.5 holds no position, so the unchanged
+stretches move to their new place on the card in about 20 ms, only the changed messages are read, and the small part of the state that
+does depend on the place is brought there.
 
-- **`--kv-select N`** (Qwen3.6 and Qwen3.8 dense models). The card keeps the recent tokens of each attention layer, the rest
-  of the cache stays in RAM, and each window reads only the N blocks its queries score highest. Qwen3.8-27B at 242,000
-  tokens: 8.2 tokens/s reading the whole cache, 77 with `--kv-select 32`, the prompt read at the same speed. A known limit:
-  on free text continuation, a small budget can make the model copy a passage it read earlier, so the Olares app pairs the
-  selection with a large resident window. Notes: [docs/precision/qwen38-27b.md](docs/precision/qwen38-27b.md).
-- **Qwen4 keeps its speed deep into a conversation.** Once the conversation's cache pushes experts out of VRAM, the engine
-  switches to its device-planned path. After 64,000 tokens: 181 to 221 tokens/s. After 200,000: 163 to 190.
-- **A checkpoint inside a long message** (`--prompt-cache-every`). The server used to keep a prompt's state only at message
-  boundaries, so a document pasted in one message was read again for every new question. A second question on the same
-  61,000-token document now starts after 4.2 s where it took 27 s.
+| Time to the first word | Nano, 199K tokens | read again | Muse, 196K tokens | read again |
+|---|---:|---:|---:|---:|
+| The clock moved | **0.2 s** | 26 s | **0.2 s** | 77 s |
+| Three old tool results cleared | **1.5 s** | 24 s | **2.3 s** | 69 s |
+| 60 values changed in six files | **3.3 s** | 26 s | **4.4 s** | 77 s |
+| 16 files replaced | 15 s | 24 s | 26 s | 69 s |
+| A 45-turn agent session, all the waiting together | **68 s** | 366 s | **77 s** | 715 s |
 
-### Faster drafts
+The answers hold. On the 60 changed values, Nano gets 60 of 60 right and Muse 59, against 59 for each when the whole conversation is read
+again, and none is answered with the old value. After 60 edits one after the other, 20 of 20 questions on changed values and 20 of 20 on
+untouched ones are right on both models.
 
-The DFlash 2 drafter of Qwen4 was profiled and its draft pass cut from 2.35 ms to 1.2 ms (FP8 matrices rounded once at
-load, a lighter head). Greedy code went from 460 to 518 tokens/s with the same text. Upstream has since moved the same way,
-and the fork tracks it.
+What to know:
 
-### A control vector a request can switch
+- Right after a change the memory is close to a whole read's, not identical. While no request waits, the engine reads the conversation
+  again in place, and at the end nothing of the old text is left in it.
+- A changed instruction or tool in the system prompt is always read whole. Only clocks and identifiers may move there.
+- It is on in the Nano and Muse apps, and with `BASALT_SPLICE=2048` from the sources (branch `one-116`).
 
-`--control-vector-scaled FILE:SCALE` adds a control vector (llama.cpp's GGUF format) to the residual stream. A request turns
-it off with `"uncensored": false` or `"control_vector": false`, also accepted inside `chat_template_kwargs`, so one running
-model serves both behaviours.
+Composing such states has been studied for other models. How it works here, its limits and the papers:
+[changed-prompts.md](https://github.com/aamsellem/anaelith/blob/one-116/docs/architecture/changed-prompts.md).
 
-### Fixes for this kind of machine
+## Mistral 5, from day one
 
-- **Hybrid Intel processors on Linux.** x86 kernels do not publish `cpu_capacity`, so upstream counted a 275HX as one class
-  of cores and started 23 workers. The fork reads the kernel's two hybrid PMUs and gets 15. Measured on upstream 0.3.3:
-  149 to 164 tokens/s greedy.
-- **Tool calls that quote tool-call markup.** A model that edits a chat template writes tags as argument text. The parser
-  and the grammar now follow the quoted tags. On 40 two-turn edit sequences: 15 right with upstream's parser, 30 with the
-  fork's parser and grammar.
-- **Waiting threads that sleep lightly** (`--exp umwait=2`, `--exp host_tpause=1`). The processor draws 11 W less during
-  decode, and the GPU, which shares its cooler, takes part of it back.
+Mistral 5 Nano and Mistral 5 Flash (NemoChonk) came out on December 17, 2026. anaelith ran Nano on the Olares One that
+evening, and Flash, 422 billion parameters, on two Ones two days later.
 
-The measurements behind these three are in [docs/one-notes.md](docs/one-notes.md).
+**Mistral 5 Nano** (95B, 7B active) on one Olares One:
+
+| | |
+|---|---:|
+| Long code answer | **212 tokens/s** |
+| Rewriting a file (drafts copied from the context) | **720 tokens/s** |
+| Reading a 193,000-token prompt | 25 s |
+| Reading a 386,000-token prompt | 56 s |
+| Context | 1M |
+| Images, tool calls, reasoning effort | yes |
+
+On two Ones (preview): 178 to 197 tokens/s, file edits at 551 to 631, the 239,000-token prompt in 34 s.
+
+**Mistral 5 Flash** (422B, 24B active) on two Ones: 3-bit experts split over the two machines, answers at 49 tokens/s, file
+edits at 226 to 284, a 60,000-token prompt read in 41 s, images included.
+
+Mistral 5 Nano Uncensored is one click away on the [Olares One market](#one-click-on-an-olares-one).
 
 ## Two machines, one model
 
-Two Olares Ones joined by a Thunderbolt 5 cable hold 48 GB of VRAM and 192 GB of RAM.
+Two Olares Ones joined by a Thunderbolt 5 cable: 48 GB of VRAM and 192 GB of RAM.
 
 ```
         first One (master)                           second One (worker)
-  API, embeddings, drafter, layers 0-19  <-------->  layers 20-39, head, sampling
+  API, embeddings, first half of the layers <----->  second half, head, sampling, drafter
         24 GB VRAM, 96 GB RAM            Thunderbolt       24 GB VRAM, 96 GB RAM
 ```
 
-The master runs the server and the first half of the layers. The worker runs the second half and picks the tokens. Each
-machine loads only the experts of its own layers, so nothing is read from the SSD while the model runs.
-
-DeepSeek-V4.1-Flash, pack `STQ-FullLoopCoda` (299 GB) on both machines, exact routing:
+**DeepSeek-V4.1-Flash**, a 299 GB pack, exact routing:
 
 | | One One | Two Ones |
 |---|---:|---:|
-| Chat | 10.9 tokens/s | 51 to 54 |
-| Structured output | 12.3 | 82 to 84 |
+| Chat | 10.9 tokens/s | **51 to 54** |
+| Structured output | 12.3 | **82 to 84** |
 | Prose | 10.5 | 45 to 47 |
-| Returning a file with one small change | | 128 to 132 |
+| Returning a file with one small change | | **128 to 132** |
 | Reading an 8,000-token prompt | 25.6 s | 6 to 7 s |
 
-With the lighter `STQ-1.75bpw-Q8Trunk` pack on the worker only (the first 24 layers of the two packs are the same): chat
-63 to 69, structured output 110 to 112, prose 55 to 57, the file edit 184 to 191.
+With a lighter pack on the worker: chat 63 to 69, structured output 110 to 112, the file edit 184 to 191 tokens/s.
 
-A long conversation stays usable:
+A conversation of a million tokens stays usable: read in 602 s, decoded at 40 to 49 tokens/s, and resumed in 1.4 s
+after another conversation took the slot.
 
-| | |
-|---|---|
-| Reading 253,000 tokens | 110 s |
-| Reading 1,014,260 tokens | 602 s |
-| Decoding at that depth | 40 to 49 tokens/s |
-| The same conversation after another one took the slot | resumes in 1.4 s |
+**Mistral 5 Nano** on two Ones (preview): 178 to 197 tokens/s on the same long code answer, file edits at 551 to 631, a
+239,000-token prompt read in 34 s, with the same text as on one machine.
 
-What makes it work:
+**Mistral 5 Flash**, 422 billion parameters, on two Ones: answers at 49 tokens/s and file edits at 226 to 284, with 3-bit
+experts.
 
-- **Both cards busy at once.** While the worker finishes a window, the master already runs the next one when the text
-  repeats something the conversation holds (`--node-chain`, on by default). That takes the file edit from 85 to 130
-  tokens/s.
-- **A prompt read in chunks that cross the link once.** The rows far from the prompt's end cross collapsed, since the
-  worker's layers only read them through one compressed cache.
-- **State kept whole on the master.** A checkpoint or a conversation set aside carries the worker's half, fetched over
-  the link, so the server's prompt cache works as on one machine.
+What makes it fast:
 
-Start the worker, then the master:
+- **Both cards busy at once.** When the text repeats something the conversation holds, the master starts the next
+  window while the worker finishes the current one. The file edit goes from 85 to 130 tokens/s.
+- **Prompts that cross the link once**, in chunks, with the rows far from the end collapsed before they travel.
+- **State kept whole on the master.** Checkpoints and parked conversations carry the worker's half, so the prompt cache
+  works as on one machine.
 
-```sh
-# second machine
-bin/basalt --serve --model PACK --max-context 1048576 --max-running 1 \
-    --node-role worker --node-listen 0.0.0.0:8092
+Details: [docs/architecture/two-node.md](docs/architecture/two-node.md).
 
-# first machine
-bin/basalt serve PACK --port 8080 --max-context 1048576 --max-running 1 \
-    --node-role master --node-peer 10.0.0.2:8092
+## Long conversations on a 24 GB card
+
+- **`--kv-select N`.** The card keeps the recent tokens of each attention layer, the rest of the cache stays in RAM, and
+  each window reads only the blocks its queries score highest. Qwen3.8-27B at 242,000 tokens: from 8.2 to 77 tokens/s.
+- **Qwen4 keeps its speed.** When the conversation's cache pushes experts out of VRAM, the engine switches to its
+  device-planned path: 181 to 221 tokens/s after 64,000 tokens, 163 to 190 after 200,000.
+- **Checkpoints inside a long message** (`--prompt-cache-every`). A second question on the same 61,000-token document
+  starts after 4.2 s instead of 27 s.
+
+## Speed that comes from the text itself
+
+- **Drafts copied from the conversation.** Code edits and rewrites mostly repeat what is already there. anaelith proposes
+  the rest of the passage as a draft and verifies up to 16 tokens in one pass on Mistral 5 Nano, which rewrites a file at
+  720 tokens/s, and up to 64 on Muse Glimmer, at 630.
+- **A faster DFlash 2 drafter for Qwen4.** Its draft pass went from 2.35 ms to 1.2 ms: greedy code from 460 to 518
+  tokens/s, same text.
+- **A control vector a request can switch.** `--control-vector-scaled FILE:SCALE` steers the model, and a request turns
+  it off with `"uncensored": false`: one running model, both behaviours.
+- **Tuned for hybrid Intel CPUs.** The engine reads the 275HX's performance and efficiency cores and sizes its CPU pool to
+  match, and its waiting threads sleep lightly so the GPU keeps more of the shared power budget.
+- **Tool calls that survive quoted markup.** A model editing a chat template writes tool-call tags as text: the parser and
+  the grammar follow them. 30 of 40 multi-turn edits right, against 15 before.
+
+## One click on an Olares One
+
+anaelith ships as ready-made Olares apps in its own market source,
+[olares-one-market](https://github.com/aamsellem/olares-one-market). In Olares, open Market, Settings, Add source, and
+paste:
+
+```
+https://orales-one-market.aamsellem.workers.dev
 ```
 
-Both must name the same context and the same number of conversations. When the two machines run two packs that differ
-only in the worker's layers, set `BASALT_NODE_PACK_ID` to the same value on both.
+Each app downloads its model, starts the engine with settings measured on the One, and registers the model with Olares
+Router so that every other app (agents, chat, coding tools) can call it. Qwen4-35B-A3B, Qwen4 Uncensored, Mistral 5 Nano
+Uncensored, Muse Glimmer 1.5, Qwen3.8-27B, and, on two Ones, DeepSeek-V4.1-Flash and Mistral 5 Flash are all there.
 
-## Build and run
+## Build from source
 
-The requirements are upstream's ([building](docs/building.md), [platforms](docs/platforms.md)): Linux x86-64 with AVX2 or
-Windows x64, a Blackwell GPU with CUDA 13, CMake 3.24+, GCC 13+, Python 3.10+.
+Linux x86-64 with AVX2 or Windows x64, a Blackwell GPU with CUDA 13, CMake 3.24+, GCC 13+, Python 3.10+.
 
 ```sh
 git clone https://github.com/aamsellem/anaelith && cd anaelith
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # one model only: -DBASALT_MODELS=qwen4exp, deepseek41 or qwen35
+cmake --build build -j
 pip install -r requirements.txt
 ```
 
-The fork publishes no release archives. Upstream's packs are on [Hugging Face](https://huggingface.co/jesdga); the model
-guides under [docs/models](docs/models/index.md) say which pack each model takes.
+The server speaks the OpenAI and Anthropic APIs on 127.0.0.1. Running a model, the two-machine mode and every setting:
+[docs/building.md](docs/building.md), [docs/models](docs/models/index.md),
+[docs/configuration](docs/configuration/index.md), [docs/architecture/two-node.md](docs/architecture/two-node.md).
 
-On a 24 GB card with 96 GB of RAM:
+Branches: `one` is the default; each `one-NNN` branch is a release of the Olares apps.
 
-```sh
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ3_XXS.basalt --local-dir models
-bin/basalt serve models/Qwen3.8-FN-UD-IQ3_XXS.basalt --port 8080 --max-context 65536 --kv int8 \
-    --resident-budget-gib 48 --ram-reserve-mib 12288
-```
+## How we measure
 
-The server listens on 127.0.0.1 and speaks the OpenAI and Anthropic APIs. Every setting is in
-[docs/configuration](docs/configuration/index.md).
+Decode speed with the engine's benchmark tool on fixed fixtures (`conv` and `prose` sampled, `struct` greedy), and
+requests against the running server for everything that involves a prompt, a conversation or two machines. Speeds count
+what the client sees.
 
-## On an Olares One
-
-The engine is packaged as Olares apps in a separate market source,
-[olares-one-market](https://github.com/aamsellem/olares-one-market). Add
-`https://orales-one-market.aamsellem.workers.dev` under Market, Settings, Add source. Each app downloads its pack, starts
-the engine with settings measured on the One, and registers the model with Olares Router so that the other apps can call
-it. The image is `aamsellem/basalt:<version>-cuda13` on Docker Hub.
-
-## How things are measured
-
-`bin/basalt-bench --model PACK -t conv,struct,prose -r N -o json --logs DIR -- FLAGS --decode-timing` for the engine alone,
-and requests against the running server for everything that involves a prompt, a conversation or two machines. `conv` and
-`prose` are sampled and differ from run to run. `struct` is greedy and gives the same tokens every time, so a small
-difference can be read on it.
-
-The GPU of a One sits at its thermal limit under load. Between a card that has cooled for a minute and a warm one, the
-same request loses 15 to 25 % of its speed. Two settings are therefore compared in one session in a balanced order
-(A B B A), on cards in the same state. The two-machine figures above were taken on cool cards; warm, the file edit gives
-135 to 150 tokens/s.
-
-Speeds on prompts and conversations go through the server and count what the client sees.
-
-## Tried and not kept
-
-Each of these was built and measured before it was dropped.
-
-- **A lighter trunk for DeepSeek.** The layers' 8-bit matrices requantized to 4 bits: half the bytes, the same speed. A
-  window's fixed cost is compute, and the bytes do not set it.
-- **Windows of 16 rows** in place of 8 on two machines: the same text, no gain.
-- **A window sent in two parts**, so that the worker starts on the first row while the master runs the others: a quarter
-  of the windows get shorter, and each part pays the window's fixed cost again.
-- **Guessing the experts a layer will route**, to bring them to the card early. The best of three predictors finds 43 % of
-  them.
-- **A locked GPU clock, fewer workers, the pool on the efficient cores, huge pages under the experts, the VRAM tier ranked
-  across layers.** The details and the numbers are in [docs/one-notes.md](docs/one-notes.md#tried-and-not-kept).
-
-More on the two-machine trials: [docs/architecture/two-node.md](docs/architecture/two-node.md).
-
-## Branches and releases
-
-- `one`: the default branch.
-- `one-0NN`: one branch a release of the Olares apps. Each starts from the one before it with upstream's `main` merged
-  in.
-- `main`: upstream's `main` as it was when the fork was made, unchanged.
-- Changes that make sense for every Basalt user go upstream as pull requests.
-
-## Credits
-
-- [Basalt](https://github.com/jesdga95/basalt) (MIT): the engine this repository forks. Its own credits are in
-  [its README](https://github.com/jesdga95/basalt#credits) and in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- [Strata](https://github.com/Niko1221/Strata) (MIT): the project Basalt forks.
-- [BasinKV](https://github.com/zellige-ai/basinkv) (Apache 2.0): the block selection `--kv-select` is ported from.
-- The model authors, and the authors of the packs the figures above use. Their packs carry the models' own licences.
+The One's GPU runs at its thermal limit under load: a warm card loses 15 to 25 % against a cool one. Two settings are
+therefore compared in one session, in a balanced order (A B B A), on cards in the same state.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). Third-party notices: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Models and packs keep
+their own licences.
