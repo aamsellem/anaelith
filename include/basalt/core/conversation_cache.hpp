@@ -277,6 +277,7 @@ struct ConversationCheckpoint {
     /// Tokens this state has read that its conversation no longer holds (a splice, program/splice_plan.hpp); > 0 also names a state that
     /// is not the one a whole read gives.
     int64_t stale = 0;
+    bool seam = false;     ///< right behind a changed passage (a splice): the next change of an agent's history is its neighbour
     bool rung = false;     ///< one of the states kept along a long read, where a prompt changed in its middle is read on from
     bool settle = false;   ///< where a read at rest stands (session_settle.cpp), gone once it is past
     // Ordinary layer-split checkpoints retain each device's running state.
@@ -296,7 +297,7 @@ struct ConversationCheckpoint {
 inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
     int64_t root = 0, turn = 0;
     for (const auto& c : checkpoints) {
-        if (c.settle) continue;   // where a read at rest stands
+        if (c.settle || c.seam) continue;   // where a read at rest stands, or a change was
         const int64_t pos = (int64_t) c.ids.size();
         if (pos > kept) return false;
         if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, pos);
@@ -692,7 +693,7 @@ public:
     bool shares_start_only(const Match& m) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size()) return false;
         for (const auto& c : entries_[m.index].checkpoints)
-            if (!c.settle && (int64_t) c.ids.size() > m.tokens) return true;
+            if (!c.settle && !c.seam && (int64_t) c.ids.size() > m.tokens) return true;
         return false;
     }
 
@@ -852,7 +853,7 @@ public:
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
-                if (!c.settle && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
+                if (!c.settle && !c.seam && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
             if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest)) {
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);

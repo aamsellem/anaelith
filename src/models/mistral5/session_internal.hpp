@@ -194,6 +194,8 @@ public:
     // [INST] [/INST] [AVAILABLE_TOOLS] [TOOL_RESULTS] [TOOL_CALLS] [SYSTEM_PROMPT]
     bool opens_message(int32_t t) const override { return t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 17; }
     bool splices_cells() const override { return m_.node_role() == 0; }
+    int splice_few() const override { return 320; }   // chunk_from()
+    int splice_run_up() const override { return 192; }
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
     void hold_prompt(bool on) override { hold_prompt_ = on; }

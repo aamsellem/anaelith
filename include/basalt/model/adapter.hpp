@@ -458,6 +458,8 @@ public:
     virtual int splice_window() const { return 0; }
     /// The running state just restored at position `to` was made at `from`: what it holds of positions follows.
     virtual Result shift_state(int64_t from, int64_t to) { (void) from; (void) to; return {}; }
+    /// A read of at most this many tokens goes row by row, with nothing to open for it (0: every read costs the same to open).
+    virtual int splice_few() const { return 0; }
     /// Prompt tokens a millisecond, about: what a read costs.
     virtual double splice_read_rate() const { return 7.0; }
     /// Whether a token opens a message of the chat format (a system prompt, a user's turn, a reply, a tool's result).

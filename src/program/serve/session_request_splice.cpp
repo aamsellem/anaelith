@@ -16,7 +16,7 @@ bool SessionRuntime::can_splice() const { return sessions_[0]->splices_cells() &
 
 SpliceRules SessionRuntime::splice_rules_of() const {
     const basalt::model::ModelSession& s = *sessions_[0];
-    return splice_rules(s.splice_run_up(), s.splice_window(), 1000.0 * s.splice_read_rate());
+    return splice_rules(s.splice_run_up(), s.splice_window(), 1000.0 * s.splice_read_rate(), s.splice_few());
 }
 
 SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
@@ -197,7 +197,7 @@ bool SessionRequest::splice_live(bool parked_one) {
                 const bool own = i == 1 && d.in_place;   // the shared start: every state in it is this prompt's
                 stop = b.to + b.len;
                 const ConvCheckpoint* c = zero ? nullptr : check_at(b.from + (own ? 0 : std::max<int64_t>(rules.window, 1)), b.from + b.len);
-                if (c && b.from + b.len - (int64_t) c->ids.size() > kNear) c = nullptr;
+                if (c && b.from + b.len - (int64_t) c->ids.size() > (c->seam ? (int64_t) rules.run_up : kNear)) c = nullptr;
                 p = zero ? 0 : c ? b.to + ((int64_t) c->ids.size() - b.from) : std::max<int64_t>(b.to, stop - rules.run_up);
                 if (!zero && !c && own && p < prev_at) p = prev_at;   // the state from the start is this prompt's own at its place
                 if (!zero)   // from 0 the first read clears the state
@@ -212,24 +212,22 @@ bool SessionRequest::splice_live(bool parked_one) {
             if (!own_cells.empty())
                 if (const auto r = s.cells_out(keep_from, stop - keep_from, own_cells.data()); !r.ok()) return fail(r.message);
             if (const auto r = read_at(p, k.to); !r.ok()) return fail(r.message);
-            if (i + 1 < plan.size() || d.made) {
-                if (const auto r = rt_.save_running_now(prev, k.to); !r.ok()) return fail(r.message);
-                prev_at = k.to;
-            }
+            if (const auto r = rt_.save_running_now(prev, k.to); !r.ok()) return fail(r.message);
+            prev_at = k.to;
             if (!own_cells.empty())
                 if (const auto r = s.cells_in(keep_from, stop - keep_from, own_cells.data()); !r.ok()) return fail(r.message);
             again += stop - p, read += k.to - stop;
         }
     }
     if (d.made) {   // from the latest state that has read this prompt alone, over the last tokens before the end
-        const int64_t p = d.end - rules.run_up;
-        std::vector<uint8_t> own_cells(s.splice_bytes(rules.run_up + 1));
-        if (const auto r = s.cells_out(p - 1, rules.run_up + 1, own_cells.data()); !r.ok()) return fail(r.message);
+        const int64_t p = d.end - rules.end_up;
+        std::vector<uint8_t> own_cells(s.splice_bytes(rules.end_up + 1));
+        if (const auto r = s.cells_out(p - 1, rules.end_up + 1, own_cells.data()); !r.ok()) return fail(r.message);
         if (const auto r = set_state(prev, prev_at, p); !r.ok()) return fail(r.message);
         if (const auto r = read_at(p, d.end); !r.ok()) return fail(r.message);
         if (const auto r = rt_.save_running_now(last, d.end); !r.ok()) return fail(r.message);
-        if (const auto r = s.cells_in(p - 1, rules.run_up + 1, own_cells.data()); !r.ok()) return fail(r.message);
-        again += rules.run_up;
+        if (const auto r = s.cells_in(p - 1, rules.end_up + 1, own_cells.data()); !r.ok()) return fail(r.message);
+        again += rules.end_up;
     }
     if (const auto r = set_state(last, d.made ? d.end : d.end_from, d.end); !r.ok()) return fail(r.message);
     if (rules.window > 0 && !d.made && d.end_from != d.end)
@@ -237,6 +235,9 @@ bool SessionRequest::splice_live(bool parked_one) {
     // The checkpoints of the shared start stay as they are. One inside a stretch goes along when a user's turn opened before it: one
     // that only holds the system prompt would serve other chats, which read theirs once instead.
     std::vector<ConvCheckpoint> kept_checks;
+    int seams = 0;   // the two latest places a change was behind, and this one's
+    for (size_t i = checks.size(); i-- > 0;)
+        if (checks[i].seam && ++seams > 1) checks.erase(checks.begin() + (std::ptrdiff_t) i);
     for (ConvCheckpoint& c : checks) {
         const int64_t p = (int64_t) c.ids.size();
         int64_t q = p <= d.prefix ? p : -1;
@@ -250,6 +251,13 @@ bool SessionRequest::splice_live(bool parked_one) {
             c.stale = std::max<int64_t>(1, std::max(c.stale, d.stale));
         }
         c.ids.assign(ids32.begin(), ids32.begin() + q);
+        kept_checks.push_back(std::move(c));
+    }
+    if (prev_at > resume && prev_at < d.end && prev_at > d.prefix && s.last_user_turn(ids.data(), prev_at, -1) >= 0 &&
+        std::none_of(kept_checks.begin(), kept_checks.end(), [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == prev_at; })) {
+        ConvCheckpoint c;
+        c.source = ConvCheckpoint::kPeriodic, c.seam = true, c.ids.assign(ids32.begin(), ids32.begin() + prev_at), c.state_a = std::move(prev);
+        c.stale = std::max<int64_t>(1, d.stale), c.used = ++runtime_.check_clock;
         kept_checks.push_back(std::move(c));
     }
     checks = std::move(kept_checks);

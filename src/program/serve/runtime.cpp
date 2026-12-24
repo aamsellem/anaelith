@@ -465,7 +465,7 @@ void Runtime::promote_rungs(std::vector<ConvCheckpoint>& chain) {
     for (size_t k = 0; k + 2 < on.size(); ++k) {   // the two latest are turns still
         ConvCheckpoint& c = chain[on[k]];
         const int64_t p = (int64_t) c.ids.size();
-        if (k > 0 && !c.rung && !c.anchor && !c.settle && c.imgs.empty() && p - last >= basalt::program::conv_cache::kRungEvery / 2) c.rung = true;
+        if (k > 0 && !c.rung && !c.anchor && !c.settle && !c.seam && c.imgs.empty() && p - last >= basalt::program::conv_cache::kRungEvery / 2) c.rung = true;
         if (c.rung || c.anchor || k == 0) last = p;
     }
     thin_rungs(chain);
@@ -499,7 +499,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         std::vector<uint64_t> stamps;   // the rungs have a limit of their own
         std::vector<size_t> at;
         for (size_t i = 0; i < checks.size(); ++i)
-            if (!checks[i].rung) stamps.push_back(checks[i].used), at.push_back(i);
+            if (!checks[i].rung && !checks[i].seam) stamps.push_back(checks[i].used), at.push_back(i);
         if ((int) stamps.size() <= o.prompt_cache) break;
         const size_t victim = at[basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache)];
         if (ckd_inflight(checks[victim].state_a.data())) {
@@ -625,7 +625,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
     promote_rungs(sl.checks);
     const bool has_settle = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.settle; });
     const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_settle ? 1 : 0) +
-                        (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.rung; }) + (has_media_prefix ? 1 : 0) +
+                        (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.rung || k.seam; }) + (has_media_prefix ? 1 : 0) +
                         (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);

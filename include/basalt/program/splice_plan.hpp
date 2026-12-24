@@ -92,14 +92,19 @@ inline std::vector<SpliceKeep> splice_plan(const std::vector<int32_t>& held, con
 struct SpliceRules {
     int64_t least = 0;         ///< tokens a kept stretch has at least; 0: off
     int64_t run_up = 512;      ///< tokens read again before a change, from another place's state
+    int64_t end_up = 512;      ///< and before the end, for a state the rest of the prompt is read from
     int64_t run_out = 128;     ///< tokens read again past a change inside a long message
     int64_t whole = 6144;      ///< a changed message up to this long is read again whole
     int64_t window = 0;        ///< tokens a running state holds as they were (a window layer's ring): a state is good that far past a change
     double rate = 7000.0;      ///< prompt tokens a second
     double a_read = 0.25;      ///< seconds a read of its own costs beside its tokens
+    int64_t few = 0;           ///< a read of at most this many tokens goes row by row instead: few_read seconds and few_row a token
+    double few_read = 0.03, few_row = 0.0011;
     double gain = 1.0;         ///< seconds a splice saves at least
     int64_t head = 512;        ///< tokens read again from the start for a state, where the conversation has none before a change
     double stale = 0.5;        ///< the replaced tokens the state may have read, over the prompt's: past it the prompt is read whole
+    /// Seconds a read of `n` tokens takes, about.
+    double read(int64_t n) const { return n <= 0 ? 0 : n <= few ? few_read + few_row * (double) n : a_read + (double) n / rate; }
 };
 
 /// A running state of the held conversation: after `at` tokens; `stale` tokens it has read since left the conversation.
@@ -144,7 +149,26 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     if (d.prefix >= std::min(L, n - 1)) return d;   // one continues the other
     if ((double) (n - resume) / r.rate < r.gain) return d;
     std::vector<SpliceKeep>& plan = d.plan;
-    plan = splice_plan(held, next, d.prefix, r.least);
+    // Short stretches too, where a state is cheap to bring: a stretch below `least` stays when the two reads around it cost less than one
+    // read over it.
+    const int64_t small = r.few > 0 && r.window == 0 ? std::min<int64_t>(r.least, 384) : r.least;
+    plan = splice_plan(held, next, d.prefix, small);
+    // the tokens read again before a change at the end of the stretch [from, from + len) of the held conversation: from a state inside it
+    // that is close, else the run-up
+    const auto lead = [&](int64_t from, int64_t len) {
+        int64_t n = r.run_up;
+        for (const SpliceState& s : states)
+            if (s.at > from + r.window && s.at <= from + len) n = std::min(n, from + len - s.at);
+        return n;
+    };
+    for (size_t i = 0; i < plan.size();) {
+        const SpliceKeep& k = plan[i];
+        const int64_t at = i > 0 ? plan[i - 1].to + plan[i - 1].len : d.prefix, after = i + 1 < plan.size() ? plan[i + 1].to - k.to - k.len : 0;
+        const int64_t gap = k.to - at + 48;   // a short message's rest
+        const bool keep = k.len >= r.least || (after > 0 && r.read(gap) + r.read(after + 48 + lead(k.from, k.len)) + 0.02 < r.read(gap + k.len + after));
+        if (keep) ++i;
+        else plan.erase(plan.begin() + (std::ptrdiff_t) i);
+    }
     if (plan.empty()) return d;   // a prompt that only leaves the conversation: read from the last state both share
     const std::vector<SpliceKeep> same = plan;   // before what is read again for its surroundings
     // what both start with, past the last checkpoint: its cells are in place, only the running state at its end is missing
@@ -169,8 +193,8 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         }
         k.from += out, k.to += out, k.len -= out;
     }
-    const int64_t small = std::max(2 * r.run_out, r.window);
-    plan.erase(std::remove_if(plan.begin() + (d.in_place ? 1 : 0), plan.end(), [&](const SpliceKeep& k) { return k.len < small; }), plan.end());
+    const int64_t shortest = std::max(2 * r.run_out, r.window);
+    plan.erase(std::remove_if(plan.begin() + (d.in_place ? 1 : 0), plan.end(), [&](const SpliceKeep& k) { return k.len < shortest; }), plan.end());
     // The state at the end: one the held conversation had inside the last stretch, so it has read nothing that followed; its own last
     // state where the stretch reaches its end. What lies past it is read as any prompt is.
     const size_t first = d.in_place ? 1 : 0;
@@ -187,7 +211,7 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         set = at.at >= 0;
         // a change before the stretch and one close behind it: no state inside, or one so far back that reading on from it takes longer
         const double on = set ? (double) (k.from + k.len - at.at) / r.rate : 1e9;
-        if (on > r.a_read + (double) r.run_up / r.rate + 2.0 && k.len >= std::max(r.least, 4 * r.run_up)) {
+        if (on > r.a_read + (double) r.end_up / r.rate + 2.0 && k.len >= std::max(r.least, 4 * r.end_up)) {
             at = {k.from + k.len, 0};
             for (const SpliceState& s : states) at.stale = std::max(at.stale, s.stale);
             set = d.made = true;
@@ -213,12 +237,12 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     d.stale += std::max<int64_t>(0, d.end_from - still);
     // each change costs a read of its own: only where that beats one long read
     d.cost = 0.03 + 0.05 * (double) d.kept / 200000.0;
-    if (d.in_place && resume == 0) d.cost += r.a_read + (double) r.head / r.rate;
+    if (d.in_place && resume == 0) d.cost += r.read(r.head);
     for (size_t i = 0; i < plan.size(); ++i) {
-        const int64_t gap = i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + r.run_up : d.in_place ? 0 : plan[i].to - resume;
-        if (gap > 0) d.cost += r.a_read + (double) gap / r.rate;
+        const int64_t gap = i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + lead(plan[i - 1].from, plan[i - 1].len) : d.in_place ? 0 : plan[i].to - resume;
+        if (gap > 0) d.cost += r.read(gap);
     }
-    if (d.made) d.cost += r.a_read + (double) r.run_up / r.rate;
+    if (d.made) d.cost += r.read(r.end_up);
     d.saved = (double) (d.end - resume) / r.rate - d.cost;
     if (d.saved < r.gain || d.saved < 0.2 * (double) (d.end - resume) / r.rate) d.why = "a read is as quick";
     else if ((double) d.stale > r.stale * (double) n) d.why = "the memory has read too much that is gone";
@@ -329,7 +353,7 @@ inline bool splice_clock_text(std::string_view line, size_t at, size_t end) {
 
 /// The rules as set by the environment: BASALT_SPLICE=N keeps stretches of N tokens or more (0: changed prompts are read again from the
 /// change); the others are for measurements.
-inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate) {
+inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate, int64_t few) {
     static const auto num = [](const char* name, double or_else) {
         const char* e = std::getenv(name);
         return e && *e ? std::atof(e) : or_else;
@@ -343,7 +367,8 @@ inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate) {
     }();
     SpliceRules r = set;
     if (r.run_up <= 0) r.run_up = run_up;
-    r.window = window, r.rate = rate;
+    r.end_up = std::max<int64_t>(r.run_up, 512);
+    r.window = window, r.rate = rate, r.few = few;
     return r;
 }
 

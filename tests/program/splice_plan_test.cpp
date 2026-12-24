@@ -127,6 +127,15 @@ int run_splice_plan_test() {
         check(far.ok && far.made && far.end >= turn - 1, "a state far back in the last stretch: one is made at its end");
         check(near.ok && !near.made && near.end_from == turn - 3000, "a state close to its end: the read goes on from it");
     }
+    {   // an agent's turn: the clock moves, a run of short messages stays, one more old result is cleared behind it
+        SpliceRules f = r;
+        f.few = 320, f.run_up = 192;
+        const V stubs = run(96, 1400), gone = run(97, 3000), stub = run(98, 40);
+        const V h2 = join({sys, day1, m, stubs, m, gone, m, hist, m, q1}), n2 = join({sys, day2, m, stubs, m, stub, m, hist, m, q1, a1});
+        const auto one = splice_decide(h2, n2, {}, 0, r, opens), two = splice_decide(h2, n2, {{(int64_t) (sys.size() + day1.size() + 1 + stubs.size() - 20), 1}}, 0, f, opens);
+        check(one.ok && one.plan.size() == 1 && two.ok && two.plan.size() == 2, "a short stretch stays where a state at its end makes two short reads beat one over it");
+        check(two.cost < one.cost - 0.1, "and the turn costs less");
+    }
     {   // a window layer's ring holds the tokens before it as they were
         SpliceRules w = r;
         w.window = 2048;

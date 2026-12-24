@@ -65,6 +65,7 @@ bool SessionRuntime::settle_piece(int b) {
         auto& twin = bs[0].checks;
         twin.erase(std::remove_if(twin.begin(), twin.end(), [](const ConvCheckpoint& c) { return c.stale > 0; }), twin.end());
     }
+    chain.erase(std::remove_if(chain.begin(), chain.end(), [](const ConvCheckpoint& c) { return c.seam; }), chain.end());   // not worth a stop
     int64_t from = 0, stop = L, due = L + 1;
     const ConvCheckpoint* exact = nullptr;
     for (const ConvCheckpoint& c : chain)

@@ -172,7 +172,7 @@ size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t med
     for (size_t i = 0; i < checks.size(); ++i) {
         if (i == root) continue;
         if (any == checks.size() || checks[i].ids.size() < checks[any].ids.size()) any = i;
-        if ((int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b && !checks[i].anchor && !checks[i].settle && !checks[i].rung &&
+        if ((int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b && !checks[i].anchor && !checks[i].settle && !checks[i].rung && !checks[i].seam &&
             (oldest == checks.size() || checks[i].ids.size() < checks[oldest].ids.size())) oldest = i;
     }
     return oldest < checks.size() ? oldest : any;
@@ -212,7 +212,7 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
     std::vector<size_t> keep{on.front()}, turns;   // the rungs are kept beside them
     for (size_t k = 1; k < on.size(); ++k)
-        if (!checks[on[k]].rung && !checks[on[k]].settle) turns.push_back(on[k]);
+        if (!checks[on[k]].rung && !checks[on[k]].settle && !checks[on[k]].seam) turns.push_back(on[k]);
     for (size_t k = turns.size() > most - 1 ? turns.size() - (most - 1) : 0; k < turns.size(); ++k) keep.push_back(turns[k]);
     // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
     for (const size_t i : on)
@@ -221,7 +221,7 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
             keep.push_back(i);
     // the anchor too: the next user turn resumes from it once the tool calls past it are dropped from the history
     for (const size_t i : on)
-        if ((checks[i].anchor || checks[i].settle || checks[i].rung) && std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i);   // and where a read at rest stands, and the rungs
+        if ((checks[i].anchor || checks[i].settle || checks[i].rung || checks[i].seam) && std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i);   // and where a read at rest stands, and the rungs
     std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     for (const size_t i : keep) out.push_back(std::move(checks[i]));
     std::sort(keep.begin(), keep.end());
