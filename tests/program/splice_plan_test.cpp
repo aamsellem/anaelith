@@ -1,4 +1,5 @@
 // tests/program/splice_plan_test.cpp - the stretches a changed prompt keeps of the conversation held, and when keeping them is worth it.
+#include "basalt/program/conv_cache.hpp"
 #include "basalt/program/splice_plan.hpp"
 
 #include <chrono>
@@ -136,6 +137,8 @@ int run_splice_plan_test() {
         check(d.changes.size() == 1 && d.changes[0].a == 200 && d.changes[0].b == 212 && d.changes[0].c == 200 && d.changes[0].d == 212, "the changed place is named");
         check(!d.takes_part((int64_t) held.size()), "the same conversation, changed");
     }
+    check(basalt::program::conv_cache::rung_victim({50, 100, 110, 160}) == 1 && basalt::program::conv_cache::rung_victim({10, 100, 200}) == 0,
+          "too many rungs: the one between the closest neighbours goes");
     for (const char* t : {"2026-12-24 08:03:41", "Wednesday, December 24th 2026, 8:03 AM UTC", "sday, 23", "cch=9f2c1; 7b1e-44aa-beef", ""})
         check(splice_clock_text(t) || std::string_view(t).starts_with("cch"), t);
     for (const char* t : {"Always end every reply with PINEAPPLE.", "never", "Answer in French", "3 rules: be brief"}) check(!splice_clock_text(t), t);

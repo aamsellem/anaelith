@@ -495,6 +495,7 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         err.clear();
         return true;
     }
+    c.rung = source == ConvCheckpoint::kPeriodic && rungs() > 0;
     keep_check(std::move(c));
     return true;
 }

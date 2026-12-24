@@ -225,6 +225,7 @@ public:
     /// Whether a prompt that changed in its middle keeps what follows the change, and how `prompt` would be joined from `held` with
     /// that conversation's checkpoints, read from `resume` on otherwise (program/splice_plan.hpp).
     virtual bool can_splice() const { return false; }
+    int rungs() const { return can_splice() ? (int) basalt::program::conv_cache::kRungs : 0; }
     /// The read at rest of a spliced conversation (session_settle.cpp): milliseconds until it may go on, -1 when none is due; one piece
     /// of it, false when it cannot.
     virtual int settle_due_ms() { return -1; }
@@ -346,6 +347,8 @@ public:
     bool touch_check(int64_t to, ConvCheckpoint::Source source);
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache, and past the pool
     /// (check_pool) the least recently used one of every chain.
+    void thin_rungs(std::vector<ConvCheckpoint>& chain);
+    void promote_rungs(std::vector<ConvCheckpoint>& chain);
     void keep_check(ConvCheckpoint&& c);
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
     /// the device now, it moves to the host while the work goes on (ckd).
