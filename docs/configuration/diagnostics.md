@@ -92,15 +92,6 @@ as decode windows, their count in parentheses), `commit`, `checkpoint`, `prompt 
 back) and `other`; then `decode setup` and `first window`. A request that waits for room or gives way starts a new
 pass; the server's queue is not counted.
 
-For a final turn without tool calls, keep sending the same `tools` list and set `tool_choice` to
-`"none"`. Basalt keeps the tool declarations in the prompt and adds a short instruction at the end
-of the history. The reply parser treats tool markup as text. Omitting the list instead can change
-the start of the prompt and leave very little to reuse.
-
-For chat completions, send the same `messages` and `tools` to `POST /apply-template` twice, once with
-`"tool_choice": "auto"` and once with `"tool_choice": "none"`. Compare the returned `prompt` strings
-to find the first difference. The engine's prompt read line reports how many tokens it reused.
-
 ## Dumps and speculation tests
 
 <!-- flag rows: engine -->

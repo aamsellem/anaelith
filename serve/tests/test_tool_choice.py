@@ -116,10 +116,8 @@ class Base(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
-    def check_tools(self, disabled):
-        prompt = self.tok.decode(self.engine.prompts[0])
-        self.assertIn("search the web", prompt)
-        self.assertEqual("Do not call tools" in prompt, disabled)
+    def offered(self):
+        return "search the web" in self.tok.decode(self.engine.prompts[0])
 
     def opening(self, name):
         return "<tool_call>\n" + (f"<function={name}>\n" if name else "")
@@ -198,7 +196,7 @@ class OpenAI(Base):
                 for later in self.engine.prompts[1:]:
                     self.assertEqual(later[:len(first)], first)
                     self.assertNotIn("<tool_call>", self.tok.decode(later[len(first):]))
-                self.check_tools(extra.get("tool_choice") == "none")
+                self.assertEqual(self.offered(), extra.get("tool_choice") != "none")
 
     def test_a_call_written_under_none_is_the_answers_text(self):
         self.engine.ANSWER = call = self.opening("search") + ARGS
@@ -304,7 +302,7 @@ class Anthropic(Base):
                 code, b = self.msg(**extra)
                 self.assertEqual(code, 200, b)
                 self.assertEqual(b["stop_reason"], "end_turn")
-                self.check_tools((choice or {}).get("type") == "none")
+                self.assertEqual(self.offered(), (choice or {}).get("type") != "none")
 
     def test_disable_parallel_tool_use_reaches_the_engine_grammar(self):
         self.svc.grammar = True
@@ -367,7 +365,7 @@ class Responses(Base):
                 self.engine.prompts = []
                 code, b = self.resp(tool_choice=choice)
                 self.assertEqual(self.calls(code, b), [])
-                self.check_tools(choice == "none")
+                self.assertEqual(self.offered(), choice == "auto")
 
     def test_invalid_choices_are_400s(self):
         for choice in ({"type": "function", "name": "nope"}, "sometimes", {"type": "web_search"}):

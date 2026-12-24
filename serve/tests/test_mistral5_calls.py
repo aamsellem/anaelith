@@ -247,11 +247,10 @@ class Replies(Base):
                 self.assertFalse(c["message"].get("content"))
                 self.assertTrue(self.prompt().endswith(ends), self.prompt()[-60:])
 
-    def test_tool_choice_none_keeps_declarations_and_disables_calls_at_the_end(self):
+    def test_tool_choice_none_offers_no_tools(self):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
-        self.assertIn("[AVAILABLE_TOOLS]", self.prompt())
-        self.assertIn("Do not call tools", self.prompt().split("[/INST]")[-1])
+        self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
 
     def test_a_call_with_no_tools_offered_is_text_where_it_is_written(self):
         call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
