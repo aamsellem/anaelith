@@ -71,6 +71,10 @@ with the default first, `default` names the default and `experimental` lists the
 field. Each model declares its list once in the engine, and the `kv` row of [the settings table](index.md#context-and-kv-cache) matches
 it. A row of a model not checked yet carries the config's context alone.
 
+A program that starts the server on the models it has and adds others later can name those in a JSON file, `{"NAME": "REASON"}`, and give
+its path in the environment variable `BASALT_COMING`. The file is read at each request: one for such a name gets a 503 with the reason
+(`NAME is not ready: downloading, 43 %`), where the one model configured would have answered it.
+
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.
@@ -172,6 +176,9 @@ size of its file.
   (`unparked ...`). The engines' own RAM guard then never has to act for the parked ones.
 - Ending a parked model drops the conversations it held only in RAM; those on disk (`conversation-cache-disk-mib`) stay. A parked
   model that is stopped with the server writes its disk conversations as an engine does at exit.
-- Parked RAM is not free for the loaded model: engines size their RAM tiers from what is free when they load.
+- Parked RAM is not free for the loaded model: engines size their RAM tiers from what is free when they load. So before a model
+  loads from its file, parked models end, least recently used first, until its file's size is available above the floor
+  (`unparked ...: RAM: NAME needs ...`), and the model it takes over from is ended rather than parked when it would not leave that
+  much. A model that wakes needs no room: its RAM is held already.
 - It needs two or more models. Windows (and any machine whose driver cannot suspend a process) refuses the setting at the start
   (`idle-sleep` only warns there). The start prints `parking`; `/v1/models` shows `parked_mib` for each model when it is on.

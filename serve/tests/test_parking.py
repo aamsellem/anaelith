@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -109,7 +110,7 @@ class ParkEngine(SwapEngine):
         self.up, self.asleep = False, False
 
 
-class Parking(Base):
+class ParkBase(Base):
     NAMES = ("A", "B", "C")
     BUDGET = 10_000
     HELD = {"A": 3000, "B": 3000, "C": 3000}
@@ -141,6 +142,8 @@ class Parking(Base):
     def parked(self):
         return [s.model for s in self.router.cache.keys()]
 
+
+class Parking(ParkBase):
     def test_a_model_swapped_away_from_sleeps_and_wakes_for_its_next_turn(self):
         for name in ("A", "B", "A"):
             self.assertEqual(self.chat(name)[0], 200)
@@ -353,6 +356,78 @@ class Parking(Base):
         self.engines["C"].close.assert_not_called()
         self.assertEqual(self.parked(), [])
         self.assertIs(self.router.current, self.svcs["B"])
+
+
+class RoomForALoad(ParkBase):
+    """A model that loads from its file finds its size free above the floor: parked models that are in the way end first."""
+    FREE = 90_000                                       # available RAM with no model started
+    FILE = {"A": 18_000, "B": 32_000, "C": 56_000}      # what each load may take: C's fits only an empty machine
+    OWN = {"A": 1_000, "B": 6_000, "C": 57_000}         # the RAM of a loaded model
+    HELD = {"A": 24_000, "B": 29_000, "C": 80_000}      # and of a parked one, its GPU state included
+    BUDGET, FLOOR = 48_000, 13_000
+
+    def setUp(self):
+        super().setUp()
+        self.lowest = self.FREE
+        for n, svc in self.svcs.items():
+            svc.load_need_mib = lambda n=n: self.FILE[n]
+            svc.park_refusal = lambda floor, n=n: (
+                RamShort(self.free(), self.HELD[n] - self.OWN[n], floor, floor=True)
+                if self.free() - (self.HELD[n] - self.OWN[n]) < floor else None)
+        patch = mock.patch("serve.router.available_ram_mib", self.free)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def free(self):
+        free = self.FREE - sum((self.HELD if e.asleep else self.OWN)[n] for n, e in self.engines.items() if e.up)
+        self.lowest = min(self.lowest, free)
+        return free
+
+    def steps(self):
+        return [e for e in self.events if e[0] in ("start", "end", "sleep", "wake", "evict")]
+
+    def test_the_parked_model_and_the_one_leaving_end_before_a_large_load(self):
+        for name in ("A", "B", "C"):
+            self.assertEqual(self.chat(name)[0], 200)
+        self.assertEqual(self.steps(), [("start", "A"), ("sleep", "A"), ("start", "B"),
+                                        ("end", "B"), ("evict", "A"), ("start", "C")])
+        self.assertEqual(self.parked(), [])
+        self.assertIn("not parked: B: RAM: C needs 54.7 GiB to load, ended", self.out.getvalue())
+        self.assertIn("unparked A: RAM: C needs 54.7 GiB to load", self.out.getvalue())
+        self.assertGreater(self.free(), self.FLOOR)
+
+    def test_a_model_over_the_budget_is_ended_and_the_others_park_again(self):
+        for name in ("C", "A", "B", "A"):
+            self.assertEqual(self.chat(name)[0], 200)
+        self.assertEqual(self.steps(), [("start", "C"), ("end", "C"), ("start", "A"), ("sleep", "A"), ("start", "B"),
+                                        ("sleep", "B"), ("wake", "A")])
+        self.assertEqual(self.parked(), ["B"])
+
+    def test_only_as_many_as_the_load_needs_end_the_least_recently_used_first(self):
+        self.FREE, self.FILE = 80_000, {**self.FILE, "C": 30_000}
+        self.OWN = {**self.OWN, "C": 10_000}
+        for name in ("A", "B", "C"):
+            self.assertEqual(self.chat(name)[0], 200)
+        self.assertEqual(self.steps()[-3:], [("sleep", "B"), ("evict", "A"), ("start", "C")])
+        self.assertEqual(self.parked(), ["B"])
+
+    def test_waking_a_parked_model_ends_none(self):
+        self.FILE = {**self.FILE, "A": 60_000}
+        for name in ("A", "B", "A"):
+            self.assertEqual(self.chat(name)[0], 200)
+        self.assertNotIn("evict", [e[0] for e in self.events])
+
+
+class LoadNeed(unittest.TestCase):
+    def test_it_is_the_size_of_the_file_and_nothing_when_that_cannot_be_read(self):
+        svc = Service.__new__(Service)
+        with tempfile.NamedTemporaryFile(suffix=".basalt") as f:
+            f.truncate(5 << 20)
+            svc.engine = SimpleNamespace(model_path=f.name)
+            self.assertEqual(svc.load_need_mib(), 5)
+        self.assertEqual(svc.load_need_mib(), 0)
+        svc.engine = SimpleNamespace()
+        self.assertEqual(svc.load_need_mib(), 0)
 
 
 class FloorRefusal(unittest.TestCase):

@@ -22,7 +22,8 @@ place, and its time counts from its arrival.
 
 With a model cache (`model-cache-mib`) a model swapped away from is not ended but put to sleep, its state kept in RAM
 (`park`), and waking it for its next turn takes the place of a load. The cache's budget, the least recently used going
-first, and the RAM floor decide what stays parked; whatever cannot stay is ended and the console says so.
+first, and the RAM floor decide what stays parked; whatever cannot stay is ended and the console says so. A model that
+loads from its file sizes its RAM tiers from what is free then, so parked models that leave it too little end first.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
-from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
+from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING, coming_reason
 from serve.util.console import tagged
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
@@ -241,7 +242,9 @@ class Router(RouterStatus):
 
     def await_model(self, name) -> None:
         """Hold a request for `name` until that model is registered, at most REGISTER_WAIT_S: ServerStarting (a 503
-        with Retry-After) when it is not by then, ModelUnavailable when its checks failed."""
+        with Retry-After) when it is not by then, ModelUnavailable when its checks failed or it is still to come."""
+        if (coming := coming_reason(name)) is not None and self.service_for(name) is None:
+            raise ModelUnavailable(f"{name} is not ready: {coming}")
         if self.registry is None or (self.registry.done and self.registry.slot_for(name) is None):
             return
         outcome, slot = self.registry.wait(name, REGISTER_WAIT_S)
@@ -865,6 +868,7 @@ class Router(RouterStatus):
             if hasattr(replica.engine, "load_status"):
                 replica.engine.load_status = {}
         loaded = []
+        need = sum(r.load_need_mib() for r in replicas if r not in parked) if self.cache is not None else 0
         try:
             old = ", ".join(v.model for v in victims)
             print(f"[server] {f'swap {old} ->' if old else 'loading'} {new.model} ({waiting} waiting)", flush=True)
@@ -872,13 +876,15 @@ class Router(RouterStatus):
                 for replica in (r for v in victims for r in self.replicas_for(v)):
                     if self.cache is not None:
                         if replica.loaded():
-                            self._park(replica)
+                            self._park(replica, need, new.model)
                     else:
                         replica.swap_out()               # at QUIT the engine spills its conversations to disk
                 with self.cv:
                     for v in victims:
                         self.active.pop(v, None)
                     self.swap["phase"] = "loading"
+            if need:
+                self._make_room(need, new.model)
             for replica in replicas:
                 replica.load()
                 loaded.append(replica)
@@ -905,12 +911,16 @@ class Router(RouterStatus):
         print(f"[server] swap: {new.model} {'woke' if len(parked) == len(replicas) else 'ready'} in {time.time() - t:.1f} s", flush=True)
         return None
 
-    def _park(self, svc) -> None:
-        """Leave `svc` asleep in RAM if its state fits the cache and the RAM; else end it, saying why."""
+    def _park(self, svc, coming_mib: int = 0, coming: str = "") -> None:
+        """Leave `svc` asleep in RAM if its state fits the cache and the RAM, `coming_mib` more for the model about to load
+        (`coming`) included once those parked before are ended; else end it, saying why."""
         why = []
 
         def fits():
             reason = svc.park_refusal(self.ram_floor_mib)
+            if reason is None and coming_mib:
+                if svc.park_refusal(self.ram_floor_mib + max(0, coming_mib - self.cache.total_mib())) is not None:
+                    reason = f"RAM: {coming} needs {gib(coming_mib)} to load"
             if reason is None:
                 need = svc.park_need_mib()
                 if need is None:
@@ -946,6 +956,13 @@ class Router(RouterStatus):
                   f"{gib(self.cache.budget_mib)} parked", flush=True)
             for other in self.cache.over_budget():
                 self._evict(other, "over the budget")
+
+    def _make_room(self, need_mib: int, name: str) -> None:
+        """End parked models, least recently used first, until `name` can load `need_mib` from its file above the RAM floor."""
+        with self.park_lock:
+            self.prune()
+            while (key := self.cache.short_of_ram(avail := available_ram_mib(), self.ram_floor_mib + need_mib)) is not None:
+                self._evict(key, f"RAM: {name} needs {gib(need_mib)} to load, {gib(avail)} available")
 
     def _evict(self, svc, why: str) -> None:
         """End a parked model: the books first, then its engine. Caller holds `park_lock`."""

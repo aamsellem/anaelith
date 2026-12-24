@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -152,6 +155,36 @@ class SeveralModels(Base):
         for path in PATHS:
             with self.subTest(path=path):
                 self.assert_name_404(path, "")
+
+
+class ModelToCome(Base):
+    """A model that BASALT_COMING names is answered with its reason, not by the one model served."""
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = Path(folder.name) / "coming.json"
+        env = mock.patch.dict(os.environ, {"BASALT_COMING": str(self.file)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_its_reason_is_a_503_and_other_names_are_served(self):
+        self.file.write_text(json.dumps({"Second": "downloading, 43 %", ALIAS: "never read: it is served"}))
+        for path, body in PATHS.items():
+            with self.subTest(path=path):
+                status, raw = self.post(path, {"model": "Second", **body})
+                self.assertEqual(status, 503, raw)
+                self.assertEqual(json.loads(raw)["error"]["message"], "Second is not ready: downloading, 43 %")
+                for name in (ALIAS, "another-name"):
+                    self.assertEqual(self.post(path, {"model": name, **body})[0], 200)
+
+    def test_without_the_file_or_with_a_broken_one_nothing_changes(self):
+        path = "/v1/chat/completions"
+        for text in (None, "", "[]", '{"Second": 3}'):
+            if text is not None:
+                self.file.write_text(text)
+            self.assertEqual(self.post(path, {"model": "Second", **PATHS[path]})[0], 200, text)
 
 
 if __name__ == "__main__":
