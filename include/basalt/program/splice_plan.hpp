@@ -119,6 +119,7 @@ struct SpliceDecision {
     int64_t end = 0;                ///< the prompt's tokens the session holds once it is done
     int64_t end_from = 0;           ///< the held position whose state goes there
     int64_t kept = 0, dropped = 0;  ///< held tokens kept without a read past `resume`; held tokens the prompt no longer has
+    bool made = false;              ///< no state of the held conversation serves there: one is made from the run_up tokens before `end`
     int64_t stale = 0;              ///< of the state at the end
     double cost = 0, saved = 0;     ///< seconds, about
     std::vector<SpliceChange> changes;   ///< up to `end`
@@ -182,6 +183,11 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         }
         if (k.from + k.len == L && L >= floor) at = {L, d.stale};
         set = at.at >= 0;
+        if (!set && k.len >= std::max(r.least, 4 * r.run_up)) {   // a change before the stretch and one close behind it
+            at = {k.from + k.len, 0};
+            for (const SpliceState& s : states) at.stale = std::max(at.stale, s.stale);
+            set = d.made = true;
+        }
         if (set) k.len = at.at - k.from, d.end = k.to + k.len, d.end_from = at.at, d.stale = at.stale;
         else plan.pop_back();
     }
@@ -208,6 +214,7 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         const int64_t gap = i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + r.run_up : d.in_place ? 0 : plan[i].to - resume;
         if (gap > 0) d.cost += r.a_read + (double) gap / r.rate;
     }
+    if (d.made) d.cost += r.a_read + (double) r.run_up / r.rate;
     d.saved = (double) (d.end - resume) / r.rate - d.cost;
     if (d.saved < r.gain || d.saved < 0.2 * (double) (d.end - resume) / r.rate) d.why = "a read is as quick";
     else if ((double) d.stale > r.stale * (double) n) d.why = "the memory has read too much that is gone";
