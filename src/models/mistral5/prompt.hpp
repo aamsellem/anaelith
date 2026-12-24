@@ -154,7 +154,7 @@ public:
     // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
-    static constexpr int kRoutedStage = 128;    // the experts a staging half holds then: a layer copies in up to two halves
+    static int routed_stage();                  // the experts a staging half holds then: the layer in hand and the copies ahead share the two
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
@@ -271,6 +271,17 @@ private:
     void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     int stage_of(int off) const;
     bool routed_ = false;
+    // While the card works up to a layer's choices the link has nothing to carry: the experts that layer's rows are the likeliest to choose,
+    // from the reads before, cross then (send_ahead). The staging's slots are shared out layer by layer: those of the layer in hand and of
+    // the copies ahead of the next one never meet.
+    void send_ahead(int l, int rows, cudaStream_t st);
+    static int ahead_most();                        // copies ahead of a layer at most (BASALT_ROUTED_AHEAD, 0: none)
+    std::vector<int> next_, next_at_;               // the experts sent ahead for layer next_layer_ and their slots
+    int next_layer_ = -1;
+    double next_until_ = 0;                         // when their copies are expected to end, on the host's clock in ms
+    std::vector<int> free_;                         // the slots neither the layer in hand nor the copies ahead hold
+    cudaEvent_t own_out_ = nullptr, next_in_ = nullptr;   // the layer's own copies are over; the ones ahead are
+    uint64_t r_ahead_ = 0, r_hit_ = 0;
     int cpu_n_ = 0;                                 // pairs the pool computes for the layer in hand
     bool cpu_pending_ = false;
     std::future<double> cpu_fut_;                   // the pool's milliseconds

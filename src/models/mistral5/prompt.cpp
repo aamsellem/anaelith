@@ -297,6 +297,8 @@ cudaError_t PromptPath::alloc_all() {
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
+    next_.clear(), next_at_.clear();
+    next_layer_ = -1;
     ahead_.stop();
     from_pack_.clear();
     for (void* p : bufs_.owned) cudaFree(p);
@@ -660,10 +662,10 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (cpu_pending_) cpu_fut_.wait(), cpu_pending_ = false;
     if (r_layers_)
         basalt::log::info("basalt mistral5", "prompt path: a routed read, %.0f experts a layer copied in, the pool computed %.0f of the %.0f pairs "
-                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back)",
+                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back), %.0f sent ahead, %.0f of them chosen",
                           (double) r_copies_ / r_layers_, (double) r_cpu_ / r_layers_, (double) r_off_ / r_layers_, copy_ms_, job_ms_,
-                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0.);
-    r_layers_ = r_copies_ = r_cpu_ = r_off_ = 0;
+                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0., (double) r_ahead_ / r_layers_, (double) r_hit_ / r_layers_);
+    r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_hit_ = 0;
     routed_ = false;
     cudaStreamSynchronize(st);
     free_all();

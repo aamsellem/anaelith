@@ -16,7 +16,27 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRoutedStage) : off; }
+namespace {
+double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+}  // namespace
+
+int PromptPath::routed_stage() {
+    static const int n = [] {
+        const char* v = std::getenv("BASALT_ROUTED_STAGE");
+        return v && *v ? std::clamp(std::atoi(v), 32, 512) : 192;
+    }();
+    return n;
+}
+
+int PromptPath::ahead_most() {
+    static const int n = [] {
+        const char* v = std::getenv("BASALT_ROUTED_AHEAD");
+        return v && *v ? std::max(0, std::atoi(v)) : 176;
+    }();
+    return n;
+}
+
+int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, routed_stage()) : off; }
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file).
 bool PromptPath::routed_fits() const {
@@ -59,7 +79,8 @@ bool PromptPath::routed_pays(int rows) {
     for (int l = 0; l < g.n_moe; ++l) {
         int n = 0;
         for (int e = 0; e < g.n_expert; ++e) n += off[(size_t) e] = tier->locate(l, e).dev == nullptr;
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, kRoutedStage), bk::cpu::MAXT, copy_ms_, job_ms_);
+        const int ahead = l > 0 && card_rows_ > 0 ? std::min({ahead_most(), (int) (card_ms_ / card_rows_ * rows / copy_ms_), std::min(n, routed_stage())}) : 0;
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, routed_stage()) - ahead, bk::cpu::MAXT, copy_ms_, job_ms_, ahead);
         split += std::max(s.copies * copy_ms_, s.pool_units * job_ms_);
         copies += n * copy_ms_;
         judged_pool_ = std::max(judged_pool_, (size_t) s.pool_rows);
@@ -79,6 +100,9 @@ void PromptPath::routed_close() {
     for (void* p : {(void*) ids_h_, (void*) dst_h_, (void*) lat_h_, (void*) cpu_out_, (void*) tab_h_})
         if (p) cudaFreeHost(p);
     if (ids_d_) cudaFree(ids_d_);
+    if (own_out_) cudaEventDestroy(own_out_);
+    if (next_in_) cudaEventDestroy(next_in_);
+    own_out_ = next_in_ = nullptr;
     if (acts_) platform::free_aligned(acts_);
     ids_h_ = dst_h_ = ids_d_ = nullptr;
     lat_h_ = cpu_out_ = nullptr;
@@ -124,6 +148,7 @@ bool PromptPath::routed_open(cudaStream_t st) {
     const auto pin = [](void* p, size_t n) { return cudaHostAlloc((void**) p, n, cudaHostAllocMapped) == cudaSuccess; };
     if (!pin(&ids_h_, P * 4) || !pin(&dst_h_, P * 4) || !pin(&lat_h_, R * g.n_latent * 4) ||
         !pin(&tab_h_, (size_t) 2 * g.n_expert * sizeof(void*)) || cudaMalloc((void**) &ids_d_, P * 4) != cudaSuccess ||
+        cudaEventCreateWithFlags(&own_out_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&next_in_, cudaEventDisableTiming) != cudaSuccess ||
         !(acts_ = (uint8_t*) platform::alloc_aligned(R * act_stride_, 64))) {
         cudaGetLastError();
         return refuse();
@@ -156,13 +181,27 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     choices_.saw(l, chosen_, rows);
     int off = 0;
     for (int e = 0; e < NE; ++e) off += cnt_[(size_t) e] = host[e] ? chosen_[(size_t) e] : 0;
+    // the experts sent ahead for this layer are the card's; those no row chose only took a slot
+    if (next_layer_ != l && !next_.empty()) {   // a read that stopped on its way left them
+        if (cudaStreamSynchronize(copy_) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the copies sent ahead failed");
+        next_.clear(), next_at_.clear();
+    }
+    int hits = 0;
+    for (const int e : next_)
+        if (cnt_[(size_t) e] > 0) cnt_[(size_t) e] = 0, ++hits;
+    r_ahead_ += next_.size(), r_hit_ += (uint64_t) hits;
+    free_.clear();
+    for (int k = 2 * stage_n_; k-- > 0;)
+        if (std::find(next_at_.begin(), next_at_.end(), k) == next_at_.end()) free_.push_back(k);
+    const int room = (int) free_.size();
+    const double busy = hits > 0 ? std::max(0.0, next_until_ - now_ms()) : 0;
     order_.clear();
     for (int e = 0; e < NE; ++e)
         if (cnt_[(size_t) e] > 0) order_.push_back(e);
     std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return cnt_[(size_t) a] > cnt_[(size_t) b]; });
-    RoutedSplit split = routed_split(order_, cnt_, 2 * stage_n_, bk::cpu::MAXT, copy_ms_, job_ms_);
+    RoutedSplit split = routed_split(order_, cnt_, room, bk::cpu::MAXT, copy_ms_, job_ms_, busy);
     if (!pool_room((size_t) split.pool_rows, st))   // no room for the pool's rows: the link takes experts until they fit
-        while ((size_t) split.pool_rows > cpu_cap_ && split.copies < std::min(2 * stage_n_, (int) order_.size())) {
+        while ((size_t) split.pool_rows > cpu_cap_ && split.copies < std::min(room, (int) order_.size())) {
             const int c = cnt_[(size_t) order_[(size_t) split.copies++]];
             split.pool_rows -= c, split.pool_units -= routed_units(c, bk::cpu::MAXT);
         }
@@ -172,9 +211,14 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);
     std::copy(dn_h_.begin() + (size_t) l * NE, dn_h_.begin() + (size_t) (l + 1) * NE, tab_h_ + NE);
     const size_t down_off = (size_t) ((const uint8_t*) dn_h_[(size_t) l * NE] - (const uint8_t*) up_h_[(size_t) l * NE]);
+    for (size_t i = 0; i < next_.size(); ++i) {
+        uint8_t* at = staging_ + (size_t) next_at_[i] * slot;
+        tab_h_[next_[i]] = at, tab_h_[NE + next_[i]] = at + down_off;
+    }
     for (int k = 0; k < copies; ++k) {
         const int e = order_[(size_t) k];
-        uint8_t* to = staging_ + (size_t) k * slot;
+        uint8_t* to = staging_ + (size_t) free_.back() * slot;
+        free_.pop_back();
         if (off_pin_[(size_t) l * NE + e]) {
             batch_dst_.push_back(to);
             batch_src_.push_back(host[e]);
@@ -186,6 +230,10 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         cnt_[(size_t) e] = 0;   // the card's
     }
     flush_copies(cudaMemcpyHostToDevice, st);
+    const bool wait_ahead = hits > 0;
+    next_until_ = std::max(next_until_, now_ms()) + copies * copy_ms_;
+    if (wait_ahead) cudaStreamWaitEvent(st, next_in_, 0);   // before the next ones are recorded on it
+    send_ahead(l + 1, rows, st);
     // the pool's share: jobs of up to MAXT rows an expert
     jobs_.clear();
     std::fill(job_of_.begin(), job_of_.end(), -1);
@@ -228,6 +276,35 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
                     (int64_t) rows * g.n_used, out, st, tier->sparse_down(), tier->fmt(l).down_sectors);
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_, r_off_ += (uint64_t) off;
+}
+
+// Layer `l`'s likeliest experts over the link behind the copies `st` has in hand, into the slots left free.
+void PromptPath::send_ahead(int l, int rows, cudaStream_t st) {
+    next_.clear(), next_at_.clear();
+    next_layer_ = l;
+    const Geometry& g = m_.geo();
+    if (l >= g.n_moe || ahead_most() <= 0 || copy_ms_ <= 0) return;
+    // what the link carries until that layer's choices are back, and what the layer would copy in anyway: half its share
+    const double card = card_rows_ > 0 ? card_ms_ / card_rows_ * rows : 0;
+    static const double share = [] { const char* v = std::getenv("BASALT_ROUTED_SHARE"); return v && *v ? std::atof(v) : 1.25; }();
+    const int n = std::min({ahead_most(), (int) free_.size(), (int) (share * card / copy_ms_)});
+    const uint8_t* const* host = off_host_.data() + (size_t) l * g.n_expert;
+    choices_.likely(l, host, n, next_);
+    next_.erase(std::remove_if(next_.begin(), next_.end(), [&](int e) { return !off_pin_[(size_t) l * g.n_expert + e]; }), next_.end());
+    if (next_.empty()) return;
+    const uint64_t bytes = m_.pack().experts[(size_t) l].blob_bytes, slot = m_.stage_slot();
+    cudaEventRecord(own_out_, st);
+    cudaStreamWaitEvent(copy_, own_out_, 0);
+    for (const int e : next_) {
+        next_at_.push_back(free_.back());
+        free_.pop_back();
+        batch_dst_.push_back(staging_ + (size_t) next_at_.back() * slot);
+        batch_src_.push_back(host[e]);
+        batch_len_.push_back(bytes);
+    }
+    flush_copies(cudaMemcpyHostToDevice, copy_);
+    cudaEventRecord(next_in_, copy_);
+    next_until_ += (double) next_.size() * copy_ms_;
 }
 
 void PromptPath::cpu_merge(float* out, cudaStream_t st) {

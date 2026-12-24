@@ -24,12 +24,13 @@ inline double routed_units(int rows, int job_rows) {
 
 /// `order`: the off-card experts a layer's rows chose, the most rows first; `rows[e]`: the rows of expert e. Experts are copied in from
 /// the front, at most `room`, until one more copy (`copy_ms` each) would end after the pool's work on the others (`job_ms` a full job).
+/// `busy_ms`: the link still carries earlier copies that long.
 inline RoutedSplit routed_split(const std::vector<int>& order, const std::vector<int>& rows, int room, int job_rows, double copy_ms,
-                                double job_ms) {
+                                double job_ms, double busy_ms = 0) {
     RoutedSplit s;
     for (int e : order) s.pool_rows += rows[(size_t) e], s.pool_units += routed_units(rows[(size_t) e], job_rows);
     room = std::min(room, (int) order.size());
-    while (s.copies < room && (s.copies + 1) * copy_ms <= s.pool_units * job_ms) {
+    while (s.copies < room && busy_ms + (s.copies + 1) * copy_ms <= s.pool_units * job_ms) {
         const int n = rows[(size_t) order[(size_t) s.copies++]];
         s.pool_rows -= n, s.pool_units -= routed_units(n, job_rows);
     }
@@ -53,8 +54,9 @@ public:
         rows_[(size_t) l] = 0.5 * rows_[(size_t) l] + rows;
     }
 
-    /// The split of layer `l` a read of `rows` rows is expected to get; `off[e]`: expert e is off the card.
-    RoutedSplit expect(int l, const uint8_t* off, int rows, int room, int job_rows, double copy_ms, double job_ms) {
+    /// The split of layer `l` a read of `rows` rows is expected to get; `off[e]`: expert e is off the card. The `ahead` likeliest are
+    /// on the card by then (likely()).
+    RoutedSplit expect(int l, const uint8_t* off, int rows, int room, int job_rows, double copy_ms, double job_ms, int ahead = 0) {
         const float* c = chosen_.data() + (size_t) l * experts_;
         const double each = rows / (rows_[(size_t) l] + kEvenRows);
         expected_.assign((size_t) experts_, 0);
@@ -69,7 +71,23 @@ public:
             order_.push_back(e);
         }
         std::sort(order_.begin(), order_.end(), [&](int a, int b) { return expected_[(size_t) a] > expected_[(size_t) b]; });
+        order_.erase(order_.begin(), order_.begin() + std::min((size_t) std::max(0, ahead), order_.size()));
         return routed_split(order_, expected_, room, job_rows, copy_ms, job_ms);
+    }
+
+    /// The `n` experts off the card that layer `l`'s next rows are the likeliest to choose, from the reads before (none before the first),
+    /// into `out`; those that fewer than one row in two reads chose are left out.
+    void likely(int l, const uint8_t* const* off, int n, std::vector<int>& out) {
+        out.clear();
+        if (n <= 0 || rows_[(size_t) l] <= 0) return;
+        const float* c = chosen_.data() + (size_t) l * experts_;
+        for (int e = 0; e < experts_; ++e)
+            if (off[e] && c[e] >= 0.5f) out.push_back(e);
+        const auto more = [c](int a, int b) { return c[a] != c[b] ? c[a] > c[b] : a < b; };
+        if ((int) out.size() > n) {
+            std::nth_element(out.begin(), out.begin() + n, out.end(), more);
+            out.resize((size_t) n);
+        }
     }
 
 private:
