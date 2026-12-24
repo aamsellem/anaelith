@@ -121,6 +121,12 @@ int run_splice_plan_test() {
         const auto d = splice_decide(held, join({sys, day2, tools, m, hist, m, q2}), {{turn, 80000}}, 0, r, opens);
         check(!d.ok && d.stale > 80000, "a memory that read too much that is gone is not kept");
     }
+    {
+        const V h2 = join({sys, day1, tools, m, hist, m, x}), n2 = join({sys, day2, tools, m, hist, m, run(95, 700), m, q2});
+        const auto far = splice_decide(h2, n2, {{40000, 0}}, 0, r, opens), near = splice_decide(h2, n2, {{turn - 3000, 0}}, 0, r, opens);
+        check(far.ok && far.made && far.end >= turn - 1, "a state far back in the last stretch: one is made at its end");
+        check(near.ok && !near.made && near.end_from == turn - 3000, "a state close to its end: the read goes on from it");
+    }
     {   // a window layer's ring holds the tokens before it as they were
         SpliceRules w = r;
         w.window = 2048;

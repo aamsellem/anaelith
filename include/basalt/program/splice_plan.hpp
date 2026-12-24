@@ -185,7 +185,9 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         }
         if (k.from + k.len == L && L >= floor) at = {L, d.stale};
         set = at.at >= 0;
-        if (!set && k.len >= std::max(r.least, 4 * r.run_up)) {   // a change before the stretch and one close behind it
+        // a change before the stretch and one close behind it: no state inside, or one so far back that reading on from it takes longer
+        const double on = set ? (double) (k.from + k.len - at.at) / r.rate : 1e9;
+        if (on > r.a_read + (double) r.run_up / r.rate + 2.0 && k.len >= std::max(r.least, 4 * r.run_up)) {
             at = {k.from + k.len, 0};
             for (const SpliceState& s : states) at.stale = std::max(at.stale, s.stale);
             set = d.made = true;
