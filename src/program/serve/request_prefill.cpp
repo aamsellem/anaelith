@@ -140,8 +140,15 @@ Flow Request::read_prompt() {
         stops.insert(stops.end(), stride_at.begin(), stride_at.end());
         std::sort(stops.begin(), stops.end());
     }
+    // the stops along the way cost a state each, not the read's buffers again; the last part gives them back
+    struct Hold {
+        Request& r;
+        ~Hold() { r.hold_reads(false); }
+    } hold{*this};
+    const int64_t last_stop = stops.empty() ? 0 : *std::max_element(stops.begin(), stops.end());
     for (const int64_t to : stops) {
         if (to <= at) continue;
+        hold_reads(to < last_stop);
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};
         const int64_t begin = at;

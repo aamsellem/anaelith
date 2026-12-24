@@ -97,6 +97,7 @@ struct SpliceRules {
     double rate = 7000.0;      ///< prompt tokens a second
     double a_read = 0.25;      ///< seconds a read of its own costs beside its tokens
     double gain = 1.0;         ///< seconds a splice saves at least
+    int64_t head = 512;        ///< tokens read again from the start for a state, where the conversation has none before a change
     double stale = 0.5;        ///< the replaced tokens the state may have read, over the prompt's: past it the prompt is read whole
 };
 
@@ -144,7 +145,7 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     if (plan.empty()) return d;   // a prompt that only leaves the conversation: read from the last state both share
     const std::vector<SpliceKeep> same = plan;   // before what is read again for its surroundings
     // what both start with, past the last checkpoint: its cells are in place, only the running state at its end is missing
-    d.in_place = resume > 0 && d.prefix - resume >= r.least;
+    d.in_place = d.prefix - resume >= std::max(r.least, 2 * r.head);
     if (d.in_place) plan.insert(plan.begin(), SpliceKeep{resume, resume, d.prefix - resume});
     // The tokens behind a change were read with the old text beside them. A changed message is read again whole, from the token that
     // opens it to the one that opens the next; a long one (a system prompt with its tools) for run_out tokens past the change.
@@ -202,6 +203,7 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     d.stale += std::max<int64_t>(0, d.end_from - still);
     // each change costs a read of its own: only where that beats one long read
     d.cost = 0.03 + 0.05 * (double) d.kept / 200000.0;
+    if (d.in_place && resume == 0) d.cost += r.a_read + (double) r.head / r.rate;
     for (size_t i = 0; i < plan.size(); ++i) {
         const int64_t gap = i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + r.run_up : d.in_place ? 0 : plan[i].to - resume;
         if (gap > 0) d.cost += r.a_read + (double) gap / r.rate;

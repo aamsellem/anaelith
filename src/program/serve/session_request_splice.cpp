@@ -157,6 +157,11 @@ bool SessionRequest::splice_live(bool parked_one) {
             explicit Hold(basalt::model::ModelSession& x) : s(x) { s.hold_prompt(true); }
             ~Hold() { s.hold_prompt(false); }
         } const hold(s);
+        if (resume == 0 && d.in_place) {   // no state before the change: one from the conversation's first tokens, whose cells come out the same
+            if (const auto r = read_at(0, rules.head); !r.ok()) return fail(r.message);
+            if (const auto r = rt_.save_running_now(prev, rules.head); !r.ok()) return fail(r.message);
+            prev_at = rules.head, again += rules.head;
+        }
         for (size_t i = d.in_place ? 1 : 0; i < plan.size(); ++i) {
             const SpliceKeep& k = plan[i];
             int64_t stop = resume, p = resume;   // the gap's first token, and where the reading starts

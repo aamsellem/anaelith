@@ -385,6 +385,7 @@ private:
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     bool splice_live(bool parked_one) override;
     int64_t user_turn_at() const override;
+    void hold_reads(bool on) override { if (rt_.can_splice()) rt_.session().hold_prompt(on); }
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
