@@ -28,14 +28,20 @@ SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const
     const basalt::model::ModelSession& s = *sessions_[0];
     SpliceDecision d = splice_decide(held, prompt, states, resume, splice_rules_of(), [&](int32_t t) { return s.opens_message(t); });
     // What follows a system prompt was read under it: a clock or an identifier may change there, an instruction or a tool may not.
-    for (const SpliceChange& c : d.changes) {
-        if (!d.ok || s.first_user_turn(prompt.data(), std::min<int64_t>(c.c + 2, (int64_t) prompt.size())) < c.c) break;
-        std::string was, now;
-        if (c.b - c.a <= 96 && c.d - c.c <= 96) {
-            for (int64_t i = c.a; i < c.b; ++i) was += token_bytes(held[(size_t) i]);
-            for (int64_t i = c.c; i < c.d; ++i) now += token_bytes(prompt[(size_t) i]);
+    if (d.ok) {
+        const int64_t nh = s.first_user_turn(held.data(), (int64_t) held.size()), np = s.first_user_turn(prompt.data(), (int64_t) prompt.size());
+        std::vector<SpliceChange> runs;
+        bool clock = d.prefix >= nh && d.prefix >= np;
+        if (!clock && splice_runs(held.data(), nh, prompt.data(), np, runs)) {
+            clock = true;
+            for (const SpliceChange& c : runs) {
+                std::string was, now;
+                for (int64_t i = c.a; i < c.b; ++i) was += token_bytes(held[(size_t) i]);
+                for (int64_t i = c.c; i < c.d; ++i) now += token_bytes(prompt[(size_t) i]);
+                clock = clock && c.b - c.a <= 96 && c.d - c.c <= 96 && splice_clock_text(was) && splice_clock_text(now);
+            }
         }
-        if (c.b - c.a > 96 || c.d - c.c > 96 || !splice_clock_text(was) || !splice_clock_text(now)) d.ok = false, d.why = "the system prompt changed";
+        if (!clock) d.ok = false, d.why = "the system prompt changed";
     }
     return d;
 }

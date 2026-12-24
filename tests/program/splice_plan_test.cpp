@@ -137,6 +137,17 @@ int run_splice_plan_test() {
         check(d.changes.size() == 1 && d.changes[0].a == 200 && d.changes[0].b == 212 && d.changes[0].c == 200 && d.changes[0].d == 212, "the changed place is named");
         check(!d.takes_part((int64_t) held.size()), "the same conversation, changed");
     }
+    {
+        std::vector<SpliceChange> c;
+        const V p = join({sys, day1, tools, V{41, 42}, run(90, 50)}), q = join({sys, day2, tools, V{43}, run(90, 50)});
+        check(splice_runs(p.data(), (int64_t) p.size(), q.data(), (int64_t) q.size(), c) == false, "changes far apart in a long system prompt are not compared");
+        const V p2 = join({sys, day1, x, V{41, 42}, run(90, 50)}), q2 = join({sys, day2, x, V{43}, run(90, 50)});
+        c.clear();
+        check(splice_runs(p2.data(), (int64_t) p2.size(), q2.data(), (int64_t) q2.size(), c) && c.size() == 2 && c[0].a == 200 && c[0].b == 212 && c[1].b - c[1].a == 2 &&
+                  c[1].d - c[1].c == 1, "two changed places are told apart");
+        c.clear();
+        check(splice_runs(p2.data(), 600, p2.data(), 600, c) && c.empty(), "the same tokens: no change");
+    }
     check(basalt::program::conv_cache::rung_victim({50, 100, 110, 160}) == 1 && basalt::program::conv_cache::rung_victim({10, 100, 200}) == 0,
           "too many rungs: the one between the closest neighbours goes");
     for (const char* t : {"2026-12-24 08:03:41", "Wednesday, December 24th 2026, 8:03 AM UTC", "sday, 23", "cch=9f2c1; 7b1e-44aa-beef", ""})
