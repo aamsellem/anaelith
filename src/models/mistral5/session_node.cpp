@@ -126,7 +126,7 @@ std::string Mistral5Model::node_hello(const char* role) const {
     const char* id = std::getenv("BASALT_NODE_PACK_ID");
     const std::string pack = id != nullptr && *id ? std::string(id)
                                                   : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
-    return std::string("basalt node 1 mistral5 ") + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
+    return "basalt node " + std::to_string(kNodeProtocol) + " mistral5 " + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
            " cut=" + std::to_string(cut_moe_) + " n_embd=" + std::to_string(pack_.geo.n_embd) + " context=" + std::to_string(ctx_) +
            " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_);
 }
@@ -199,6 +199,7 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
             continue;
         }
         basalt::log::info("basalt node", "worker: serving %s", link->peer().c_str());
+        for (auto& s : sessions) static_cast<Session*>(s.get())->node_opened();
         uint64_t frames = 0;
         for (;;) {
             platform::LinkFrame f;
@@ -226,11 +227,14 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
 
 // ---- the master's session: its calls through the link
 
+void Session::drop_ahead(const char* by) {
+    if (!chain_.pending) return;
+    if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", by);
+    chain_drop();
+}
+
 platform::NodeLink* Session::link(std::string& err) {
-    if (chain_.pending) {   // anything else the server asks: the window run ahead goes
-        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by link");
-        chain_drop();
-    }
+    drop_ahead(__func__);   // anything else the server asks: the window run ahead goes
     platform::NodeLink* l = m_.node_link(err);
     if (!l) err = "mistral5: " + err;
     return l;
@@ -563,27 +567,47 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
-    int done = 0;
-    bool windows = false, pending = false;
+    int done = 0, sent_at = 0, sent_rows = 0;   // the piece the worker runs
+    bool windows = false, pending = false, halted = false;
+    struct StopScope {
+        const std::function<bool()>*& p;
+        ~StopScope() { p = nullptr; }
+    } stop_scope{stop_};
+    stop_ = r && r->stop ? &r->stop : nullptr;
+    // the answer of the piece the worker runs; a stop asked for meanwhile reaches it there, and the piece does not count
     const auto wait = [&]() -> model::Result {
         pending = false;
+        uint16_t type = 0;
+        while (stop_ && sent_rows > kRows && !halted && !l->ready(20, type)) {
+            if (!(*stop_)()) continue;
+            const int32_t session = 0;
+            halted = true;
+            done = sent_at;
+            if (!l->send(kNodeStop, &session, sizeof session, err)) return {model::Status::Error, "mistral5: the link: " + err};
+        }
         return read_ack(*l);
+    };
+    // a failure on this node: the worker's answer leaves the link first
+    const auto failed = [&](std::string why) -> model::Result {
+        if (pending) (void) wait();
+        return {model::Status::Error, "mistral5: " + why};
     };
     for (int t0 = 0; t0 < n_tokens;) {
         if (r && r->stop && r->stop()) break;
         const int64_t at = pos + t0;
         int n = std::min(PromptPath::kMaxChunk, n_tokens - t0);
-        if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+        if (t0 > 0 && !settle(at, err)) return failed(err);
         node_at_ = at;
-        if (!prefill_step(tokens ? tokens + t0 : nullptr, embeds ? embeds + (size_t) t0 * E : nullptr, n, at, windows, err))
-            return {model::Status::Error, "mistral5: " + err};
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+        if (!prefill_step(tokens ? tokens + t0 : nullptr, embeds ? embeds + (size_t) t0 * E : nullptr, n, at, windows, err)) return failed(err);
+        if (n == 0) break;   // a stop inside the pass: its rows are not in
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return failed("the prompt failed");
         if (pending)
             if (model::Result a = wait(); !a.ok()) return a;
+        if (halted) break;
         const NodeStep st{0, n, at};
         const platform::LinkPart parts[2] = {{&st, sizeof st}, {m_.node_rows(), (size_t) n * kStreams * E * 4}};
         if (!l->send_parts(kNodeStep, parts, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
-        pending = true;
+        pending = true, sent_at = t0, sent_rows = n;
         if (tokens) hist_.insert(hist_.end(), tokens + t0, tokens + t0 + n);
         else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
@@ -799,6 +823,16 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         node_at_ = h.pos0;
         std::string e;
         bool ok = h.pos0 == pf_pos_ || settle(h.pos0, e);
+        // the master sends nothing while a piece runs, but a stop
+        const std::function<bool()> stop = [&l] {
+            uint16_t type = 0;
+            return l.ready(0, type) && type == kNodeStop;
+        };
+        struct StopScope {
+            const std::function<bool()>*& p;
+            ~StopScope() { p = nullptr; }
+        } stop_scope{stop_};
+        stop_ = &stop;
         for (int done = 0; ok && done < h.rows;) {
             const int64_t at = h.pos0 + done;
             int n = h.rows - done;
@@ -808,7 +842,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             }
             const int32_t* tk = pf_tokens_.empty() ? nullptr : pf_tokens_.data() + (at - pf_pos_);
             ok = prefill_step(tk, nullptr, n, at, pf_windows_, e);
-            if (!ok) break;
+            if (!ok || n == 0) break;   // (no rows: stopped)
             if (tk) hist_.insert(hist_.end(), tk, tk + n);
             else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
             done += n;
@@ -820,6 +854,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         const model::Result res = ok ? model::Result{} : model::Result{model::Status::Error, "mistral5: " + e};
         return send_ack(l, res, ms_since(t0), err);
     }
+    case kNodeStop: return true;   // seen by the piece it was for, or that piece was done
     case kNodePrefillEnd: {
         NodeStep h{};
         const size_t hb = sizeof h - 4;
@@ -908,7 +943,36 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         case kNodeCallKvBack: res = kv_back(c.pos); break;
         case kNodeCallKvTrim: kv_trim(c.pos); return true;   // no answer
         case kNodeCallLowMemory: res = set_low_memory(c.a != 0, value); break;
-        case kNodeCallRunningBytes: value = (int64_t) running_bytes(); break;
+        case kNodeCallRunningBytes: value = (int64_t) running_bytes(), token = (int32_t) cs_; break;
+        case kNodeCallHold: hold_prompt(c.a != 0); return true;   // no answer
+        case kNodeCallLost: cells_lost(); return true;            // no answer
+        case kNodeCallCellsMove: {
+            std::vector<NodeMove> m(c.a > 0 && more == (size_t) c.a * sizeof(NodeMove) ? (size_t) c.a : 0);
+            if (!m.empty()) std::memcpy(m.data(), payload.data(), more);
+            if (!node_moves_ok(m.data(), m.size(), m_.context())) {
+                res = {model::Status::Error, "mistral5: malformed moves"};
+                break;
+            }
+            std::vector<CellMove> moves;
+            for (const NodeMove& x : m) moves.push_back({x.from, x.to, x.n});
+            res = move_cells(moves);
+            break;
+        }
+        case kNodeCallCellsOut:
+            if (c.a < 1 || c.pos < 0 || c.pos > m_.context() - c.a) {
+                res = {model::Status::Error, "mistral5: cells outside the context"};
+                break;
+            }
+            raw.resize((size_t) c.a * (size_t) cs_);
+            res = cells_out(c.pos, c.a, raw.data());
+            break;
+        case kNodeCallCellsIn:
+            if (c.a < 1 || c.pos < 0 || c.pos > m_.context() - c.a || more != (size_t) c.a * (size_t) cs_) {
+                res = {model::Status::Error, "mistral5: cells of another size"};
+                break;
+            }
+            res = cells_in(c.pos, c.a, payload.data());
+            break;
         case kNodeCallRunningSave:
         case kNodeCallRunningRestore: {
             core::RunningState st;

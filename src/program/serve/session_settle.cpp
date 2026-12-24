@@ -78,6 +78,8 @@ bool SessionRuntime::settle_piece(int b) {
         if (const int64_t p = (int64_t) c.ids.size(); c.stale > 0 && p > from) stop = std::min(stop, p);
     int64_t piece = std::max<int64_t>(2048, (int64_t) (splice_rate() / 2048.0) * 2048);   // about a second's read
     if (std::chrono::duration<double>(Clock::now() - request_ended_).count() > 10.0) piece *= 2;   // a long rest: larger pieces read quicker
+    if (const SpliceRules rules = splice_rules_of(); rules.dear())   // opening a read is a third of the piece at most; a request stops it inside
+        piece = std::max<int64_t>(piece, ((int64_t) (2.0 * rules.a_read * rules.rate) + 4095) / 4096 * 4096);
     if (s.splice_window() > 0 && settle_rate_ > 0)   // a model whose chunk does not stop: about half a second, slower as it goes deeper
         piece = std::clamp<int64_t>((int64_t) (0.5 * settle_rate_ / 512.0) * 512, 512, piece);
     stop = std::min(stop, (from / piece + 1) * piece);

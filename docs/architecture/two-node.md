@@ -367,6 +367,11 @@ the master, 426 on the worker.
   parked conversation has the worker's cells as a second image.
 - One conversation at a time (`--max-running 1`); a worker runs as the engine alone (`basalt --serve`), not under the
   Python server.
+- A prompt that changed in its middle keeps the rest on both nodes ([changed prompts](changed-prompts.md)): `kNodeCallCellsMove`,
+  `CellsOut`, `CellsIn`, `Hold` and `Lost` beside the state's calls. The hellos carry the frames' version (`kNodeProtocol`, 2): a node of
+  an older build is refused at the first contact, so both are updated together.
+- A read that is no longer wanted ends within a few layers: the master looks between its blocks and while it waits for the worker, and
+  sends `kNodeStop`, which the worker looks for between its own (`NodeLink::ready`).
 
 Measured on two Olares Ones over Thunderbolt (context 262,144, `--spec 16`), against the same engine on one One: a Space
 Invaders page greedy at 178 to 197 tokens a second against 172; sampled answers at 160 to 170 (prose), 190 to 198 (code) and

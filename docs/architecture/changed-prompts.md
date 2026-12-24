@@ -22,6 +22,20 @@ wherever the token now stands, so they can move. What does hold a place is small
    prompt does not hold.
 5. While no request waits, the conversation is read again in place, a second's worth at a time. At the end its memory is a whole read's.
 
+## On two machines
+
+A Mistral 5 model split over two nodes ([two nodes](two-node.md)) keeps a changed conversation the same way, `BASALT_SPLICE` set on the
+master. Each step is a call of the master's session that the worker carries out on its own layers and the drafter's: the cells move (the
+worker's first, so a refusal there leaves both as they were), the run-up's cells are saved and put back with the worker's half behind the
+master's, the state set down or saved has both halves, and the prompt path stays open on both between short reads. A failure on either
+side leaves the conversation unknown on both, and the prompt is read from what comes before the change.
+
+For Mistral 5 Flash opening a read costs about 4.5 s (the experts off both cards are copied in, one machine after the other) where Nano
+takes 0.25 s, so its rules differ (`ModelSession::splice_costs`): the short reads made only for a state stay within the 320 rows that go
+row by row, a stretch between two changes stays only when it pays for a second read, a long read does not stop along its way for states,
+and the read at rest goes 16,384 tokens at a time. A request that arrives stops that read within a few layers on either machine.
+These prices come from the logs of earlier whole reads; joined conversations on Flash are not measured yet.
+
 ## What is approximate, and for how long
 
 Kept cells and the end state were computed with the old text before them. A reply can therefore differ from the one a whole read gives

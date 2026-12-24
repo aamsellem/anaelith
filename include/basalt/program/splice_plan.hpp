@@ -107,6 +107,8 @@ struct SpliceRules {
     /// Whether a state `gap` tokens before a change serves it. A seam's read only the text close before its own change: outside the
     /// shared start (`own`) it serves no further than the run-up does.
     bool serves(int64_t gap, bool seam, bool own) const { return gap <= (seam && !own ? std::min(run_up, near) : near); }
+    /// Whether opening a read costs more than most changes have tokens for (a model over two machines copies in the experts off its cards).
+    bool dear() const { return a_read > 1.0; }
     /// Seconds a read of `n` tokens takes, about.
     double read(int64_t n) const { return n <= 0 ? 0 : n <= few ? few_read + few_row * (double) n : a_read + (double) n / rate; }
 };
@@ -170,7 +172,8 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         const SpliceKeep& k = plan[i];
         const int64_t at = i > 0 ? plan[i - 1].to + plan[i - 1].len : d.prefix, after = i + 1 < plan.size() ? plan[i + 1].to - k.to - k.len : 0;
         const int64_t gap = k.to - at + 48;   // a short message's rest
-        const bool keep = k.len >= r.least || (after > 0 && r.read(gap) + r.read(after + 48 + lead(k.from, k.len)) + 0.02 < r.read(gap + k.len + after));
+        // where opening a read is dear, a long stretch between two changes too stays only when it pays
+        const bool keep = (k.len >= r.least && !(r.dear() && after > 0)) || (after > 0 && r.read(gap) + r.read(after + 48 + lead(k.from, k.len)) + 0.02 < r.read(gap + k.len + after));
         if (keep) ++i;
         else plan.erase(plan.begin() + (std::ptrdiff_t) i);
     }
@@ -215,8 +218,9 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
         if (k.from + k.len == L && L >= floor) at = {L, d.stale};
         set = at.at >= 0;
         // a change before the stretch and one close behind it: no state inside, or one so far back that reading on from it takes longer
-        const double on = set ? (double) (k.from + k.len - at.at) / r.rate : 1e9;
-        if (on > r.a_read + (double) r.end_up / r.rate + 2.0 && k.len >= std::max(r.least, 4 * r.end_up)) {
+        const int64_t back = k.from + k.len - at.at;
+        const double on = !set ? 1e9 : r.dear() ? r.read(back) : (double) back / r.rate;
+        if (on > (r.dear() ? r.read(r.end_up) : r.a_read + (double) r.end_up / r.rate) + 2.0 && k.len >= std::max(r.least, 4 * r.end_up)) {
             at = {k.from + k.len, 0};
             for (const SpliceState& s : states) at.stale = std::max(at.stale, s.stale);
             set = d.made = true;
@@ -357,8 +361,8 @@ inline bool splice_clock_text(std::string_view line, size_t at, size_t end) {
 }
 
 /// The rules as set by the environment: BASALT_SPLICE=N keeps stretches of N tokens or more (0: changed prompts are read again from the
-/// change); the others are for measurements.
-inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate, int64_t few) {
+/// change); the others are for measurements. `open`, `few_open`, `few_row`: ModelSession::SpliceCosts.
+inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate, int64_t few, double open = 0.25, double few_open = 0.03, double few_row = 0.0011) {
     static const auto num = [](const char* name, double or_else) {
         const char* e = std::getenv(name);
         return e && *e ? std::atof(e) : or_else;
@@ -374,6 +378,9 @@ inline SpliceRules splice_rules(int64_t run_up, int64_t window, double rate, int
     if (r.run_up <= 0) r.run_up = run_up;
     r.end_up = std::max<int64_t>(r.run_up, 512);
     r.window = window, r.rate = rate, r.few = few;
+    r.a_read = open, r.few_read = few_open, r.few_row = few_row;
+    // where opening a read is dear, the ones made only for a state stay short enough to go row by row
+    if (r.dear() && few > 0) r.head = std::min(r.head, few), r.end_up = std::max(r.run_up, std::min(r.end_up, few)), r.near = std::max(r.run_up, few);
     return r;
 }
 

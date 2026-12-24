@@ -6,16 +6,21 @@
 // code on its blocks with the streams in place of the embedding.
 //   kNodeDecode -> kNodeDecodeReply   a decode window: NodeDecode, tokens, [sampling], [histories], the streams
 //   kNodePrefill -> kNodeAck          a prompt read opens: NodePrefill, its tokens (none for a picture)
-//   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows (the master sends the next piece
-//                                     before it reads this one's answer)
+//   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows (the master runs the next piece meanwhile
+//                                     and sends it once it has read this one's answer)
 //   kNodePrefillEnd -> kNodeAck       the read ends: NodeStep (rows: the tokens read)
 //   kNodeDraftBegin                   the drafter's chain: NodeDraft (no answer)
 //   kNodeDraftEnd -> kNodeDraftReply  its drafts: NodeDraft (n: the most wanted) -> NodeDraftReply, ids, confidences
 //   kNodeCall -> kNodeCallReply       the head's other calls and the cells': NodeCall, its payload -> NodeCallReply, floats
 //   kNodeChainDrop                    a window run ahead is dropped: the worker's rows of it go (no answer)
+//   kNodeStop                         the read in hand is no longer wanted: the worker leaves the piece it runs at the next few blocks and
+//                                     answers it as any other (no answer of its own; nothing to do when the piece was done)
+// A prompt that changed in its middle (docs/architecture/changed-prompts.md) moves, saves and puts back cells on both nodes: the worker's
+// first, and what fails on either leaves the conversation unknown on both (kNodeCallLost), so nothing goes on from half of it.
 // kNodeError answers any request with text; kNodeAck and kNodeCallReply carry a model::Status and its message.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::mistral5 {
@@ -35,7 +40,10 @@ enum : uint16_t {
     kNodeCall,
     kNodeCallReply,
     kNodeChainDrop,   // a window run ahead that the server did not ask for: int64 its position (no answer)
+    kNodeStop,        // int32 the session (no answer)
 };
+/// The frames' version, in both hellos: nodes of different builds refuse each other. 2: conversations changed in their middle, kNodeStop.
+inline constexpr int kNodeProtocol = 2;
 
 struct NodeDecode {
     int32_t session, n_tokens;
@@ -83,12 +91,30 @@ enum : int32_t {
     kNodeCallKvBack,     // pos: positions
     kNodeCallKvTrim,     // pos: positions (no answer)
     kNodeCallLowMemory,  // a: low -> the reply's value: the expert slots
-    kNodeCallRunningBytes,    // -> value: the worker's running state's bytes
+    kNodeCallRunningBytes,    // -> value: the worker's running state's bytes, token: a position's cells' bytes
     kNodeCallRunningSave,     // pos -> the running state's bytes
     kNodeCallRunningRestore,  // pos, the running state's bytes follow
     kNodeCallCellsSave,       // pos: positions -> their cells' bytes
     kNodeCallCellsRestore,    // pos: positions, their cells' bytes follow
+    kNodeCallCellsMove,       // a: moves, that many NodeMove follow (Refused: nothing was touched)
+    kNodeCallCellsOut,        // pos, a: positions -> their cells' bytes
+    kNodeCallCellsIn,         // pos, a: positions, their cells' bytes follow
+    kNodeCallHold,            // a: the prompt path stays open between short reads (no answer)
+    kNodeCallLost,            // the conversation's cells are half moved: nothing goes on from them until a state is restored (no answer)
 };
+struct NodeMove {
+    int64_t from, to, n;
+};
+/// Whether `moves` are stretches of a context, in order and apart at both ends (what core::cells_move takes).
+inline bool node_moves_ok(const NodeMove* moves, size_t count, int64_t context) {
+    int64_t from = 0, to = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const NodeMove& m = moves[i];
+        if (m.n < 1 || m.n > context || m.from < from || m.to < to || m.from > context - m.n || m.to > context - m.n) return false;
+        from = m.from + m.n, to = m.to + m.n;
+    }
+    return count > 0;
+}
 struct NodeCall {
     int32_t session, op, a, b, c, pad;
     int64_t pos;

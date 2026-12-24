@@ -462,6 +462,11 @@ public:
     virtual int splice_few() const { return 0; }
     /// Prompt tokens a millisecond, about: what a read costs.
     virtual double splice_read_rate() const { return 7.0; }
+    /// What a read costs beside its tokens at that rate: seconds to open one, to open one that goes row by row, and a row of that one.
+    struct SpliceCosts {
+        double open = 0.25, few_open = 0.03, few_row = 0.0011;
+    };
+    virtual SpliceCosts splice_costs() const { return {}; }
     /// Whether a token opens a message of the chat format (a system prompt, a user's turn, a reply, a tool's result).
     virtual bool opens_message(int32_t token) const { (void) token; return false; }
     virtual Result cells_out(int64_t pos, int64_t n, uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }

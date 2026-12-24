@@ -77,6 +77,9 @@ public:
 
     /// Waits for the next frame's header. The payload stays in the socket until `recv_body` takes all of it.
     virtual bool recv_head(LinkFrame& f, std::string& err) = 0;
+    /// Between frames: waits up to `wait_ms` (0: looks) for the next frame's header without taking it, its type in `type`. True too when
+    /// the link has ended or is out of step (`type` 0): recv_head then says why. Idle pings are skipped.
+    virtual bool ready(int wait_ms, uint16_t& type) = 0;
     /// Reads `bytes` of the current frame's payload into `dst`; the calls for one frame must add up to its size.
     virtual bool recv_body(void* dst, size_t bytes, std::string& err) = 0;
     /// A whole frame into a vector, for the small ones.

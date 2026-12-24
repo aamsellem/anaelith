@@ -142,6 +142,27 @@ int run_splice_plan_test() {
         check(f.serves(4096, false, false) && !f.serves(4097, false, true) && f.serves(192, true, false) && !f.serves(193, true, false) && f.serves(4096, true, true),
               "how far before a change a state serves");
     }
+    {   // a model over two machines: opening a read takes seconds, a few rows none of them
+        SpliceRules one = splice_rules(192, 0, 7000.0, 320), two = splice_rules(192, 0, 1800.0, 320, 4.5, 0.15, 0.0026);
+        one.least = two.least = 2048, one.gain = two.gain = 1.0;
+        check(!one.dear() && one.a_read == 0.25 && one.few_read == 0.03 && one.few_row == 0.0011 && one.head == 512 && one.end_up == 512 && one.near == 4096,
+              "one machine's rules stay as they were");
+        const SpliceRules wide = splice_rules(192, 0, 1800.0, 1600, 4.5, 0.15, 0.0026);
+        check(wide.head == 512 && wide.end_up == 512 && wide.near == 1600, "where more rows go one by one, the reads made for a state are as long as one machine's");
+        check(two.dear() && two.head == 320 && two.end_up == 320 && two.near == 320 && two.read(320) < 1.0 && two.read(321) > 4.5, "dear reads: those made for a state go row by row");
+        const V log = run(110, 40000), res = run(111, 900), res2 = run(112, 700), mid = run(113, 3000), late = run(114, 900), late2 = run(115, 800);
+        const V h2 = join({sys, day1, m, log, m, q1, a1}), n2 = join({sys, day2, m, log, m, q1, a1, m, q2});
+        const auto clock = splice_decide(h2, n2, {}, 0, two, opens);
+        check(clock.ok && !clock.made && clock.end_from == (int64_t) h2.size() && clock.cost < 2.0 && clock.saved > 20.0, "a clock moved: one short read in place of 40,000 tokens");
+        const V h3 = join({sys, m, log, m, res, m, mid, m, late, m, log, m, q1}), n3 = join({sys, m, log, m, res2, m, mid, m, late2, m, log, m, q1, a1, m, q2});
+        const std::vector<SpliceState> st{{(int64_t) sys.size(), 0}};
+        const auto apart = splice_decide(h3, n3, st, (int64_t) sys.size(), one, opens), over = splice_decide(h3, n3, st, (int64_t) sys.size(), two, opens);
+        check(apart.ok && apart.plan.size() == 3 && over.ok && over.plan.size() == 2, "two changes close by: two reads where they are cheap, one over what lies between where they are not");
+        const V h4 = join({sys, day1, m, log, m, q1, a1}), n4 = join({sys, day2, m, log, m, q2});
+        const std::vector<SpliceState> back{{(int64_t) (sys.size() + day1.size() + 1 + log.size()) - 2500, 0}};
+        const auto on = splice_decide(h4, n4, back, 0, one, opens), made = splice_decide(h4, n4, back, 0, two, opens);
+        check(on.ok && !on.made && made.ok && made.made, "a state 2,500 tokens before the end: read on from it, or one made at the end by a few rows");
+    }
     {   // a window layer's ring holds the tokens before it as they were
         SpliceRules w = r;
         w.window = 2048;

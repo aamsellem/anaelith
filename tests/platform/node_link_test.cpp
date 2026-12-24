@@ -264,6 +264,21 @@ int main() {
         }
         r2.join();
         check(all && werr.empty() && m->counts().pings_out > mc.pings_out, "frames and pings interleave without mixing");
+        // a look at what comes: a ping is nothing, a frame is named and stays, the link's end is a thing to read
+        uint16_t type = 9;
+        const uint64_t before = m->counts().pings_out;
+        const bool quiet = !w->ready(200, type) && type == 0 && m->counts().pings_out > before;
+        const uint8_t one = 42;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool named = m->send(11, &one, 1, e) && w->ready(5000, type) && type == 11 && w->ready(0, type) && type == 11 &&
+                           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2);
+        LinkFrame g;
+        uint8_t back = 0;
+        const bool taken = w->recv_head(g, werr) && g.type == 11 && g.bytes == 1 && w->recv_body(&back, 1, werr) && back == 42;
+        check(quiet && named && taken, "a look between frames: pings pass, a frame is named and stays to be read");
+        m.reset();
+        while (w->ready(1000, type) && type != 0) (void) w->recv_head(g, werr);
+        check(type == 0 && !w->recv_head(g, werr), "a look at an ended link returns at once, and the read says why");
     }
     return failures;
 #endif

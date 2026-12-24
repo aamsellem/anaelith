@@ -102,6 +102,7 @@ public:
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;
     bool park_idle_slot(int b);
     bool can_splice() const override;
+    bool splice_stops() const override { return can_splice() && !splice_rules_of().dear(); }
     double splice_rate() const override { return splice_rules_of().rate; }
     SpliceRules splice_rules_of() const;
     // session_settle.cpp
