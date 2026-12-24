@@ -444,8 +444,16 @@ public:
     /// Whether the cells of a stretch of positions may move to other positions (a long memory without positions): the cells of
     /// [pos, pos + n) to the host (cells_bytes(n)), and back at any position the session backs.
     virtual bool splices_cells() const { return false; }
-    /// The token that opens a user's turn in this model's chat format (-1: none named).
-    virtual int32_t user_turn_token() const { return -1; }
+    /// Where the last user's turn opens in ids[0..n), past `from` (-1: nowhere, or this model's chat format names none).
+    virtual int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const { (void) ids; (void) n; (void) from; return -1; }
+    /// The host bytes of n cells for cells_out and cells_in.
+    virtual size_t splice_bytes(int64_t n) const { return cells_bytes(n); }
+    /// The tokens before a change whose reading brings another place's running state to this one.
+    virtual int splice_run_up() const { return 512; }
+    /// Whether a running state may be set down at another position than its own (false: it holds positions, and a run-up follows).
+    virtual bool splice_state_travels() const { return true; }
+    /// Prompt tokens a millisecond, about: what a read costs.
+    virtual double splice_read_rate() const { return 7.0; }
     /// Whether a token opens a message of the chat format (a system prompt, a user's turn, a reply, a tool's result).
     virtual bool opens_message(int32_t token) const { (void) token; return false; }
     virtual Result cells_out(int64_t pos, int64_t n, uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }

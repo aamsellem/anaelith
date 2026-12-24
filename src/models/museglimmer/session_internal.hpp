@@ -203,6 +203,22 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
+    // a conversation joined again after a change in its middle: the global layers' cells hold no position and move; the window
+    // layers' rings hold rotated keys, so a state set down elsewhere is brought to its place by a window of tokens read again
+    bool splices_cells() const override { return !m_.cut().split(); }
+    size_t splice_bytes(int64_t n) const override;
+    model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
+    model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
+    model::Result move_cells(const std::vector<CellMove>& moves) override;
+    int splice_run_up() const override { return g_.window + 256; }
+    bool splice_state_travels() const override { return false; }
+    double splice_read_rate() const override { return 4.0; }
+    bool opens_message(int32_t t) const override { return t == kStart; }
+    int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const override {
+        for (int64_t i = n - 2; i > from; --i)
+            if (ids[i] == kStart && ids[i + 1] == kUser) return i;
+        return -1;
+    }
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -215,6 +231,8 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
+    static constexpr int32_t kStart = 200022, kUser = 1556;   // <|start|>, user
+    uint8_t* splice_base(size_t& cs) const;
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};

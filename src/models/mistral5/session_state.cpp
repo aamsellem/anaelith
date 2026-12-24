@@ -6,6 +6,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cells_move.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -360,38 +361,7 @@ model::Result Session::cells_out(int64_t pos, int64_t n, uint8_t* host) {
 model::Result Session::move_cells(const std::vector<CellMove>& moves) {
     if (moves.empty()) return {};
     if (model::Result r = ensured(moves.back().to + moves.back().n); !r.ok()) return r;
-    constexpr size_t kPage = 2u << 20;   // the range is mapped in pages of at least this: one copy stays inside a page at both ends
-    uint8_t* hop = nullptr;
-    if (cudaMalloc((void**) &hop, kPage) != cudaSuccess) return {model::Status::Error, "mistral5: no room to move the cells"};
-    bool ok = true;
-    const auto copy = [&](uint8_t* to, const uint8_t* from, size_t n) { ok = ok && cudaMemcpyAsync(to, from, n, cudaMemcpyDeviceToDevice, stream_) == cudaSuccess; };
-    // through the hop buffer, since a short move overlaps itself
-    const auto piece = [&](uint8_t* to, const uint8_t* from, size_t n) { copy(hop, from, n), copy(to, hop, n); };
-    const auto one = [&](const CellMove& m) {
-        const uint8_t* from = cells_ + (size_t) m.from * (size_t) cs_;
-        uint8_t* to = cells_ + (size_t) m.to * (size_t) cs_;
-        size_t left = (size_t) m.n * (size_t) cs_;
-        if (m.to < m.from) {   // towards the start: from the front
-            while (left && ok) {
-                const size_t n = std::min({left, kPage - (size_t) from % kPage, kPage - (size_t) to % kPage});
-                piece(to, from, n), from += n, to += n, left -= n;
-            }
-        } else if (m.to > m.from) {
-            from += left, to += left;
-            while (left && ok) {
-                const size_t a = (size_t) from % kPage, b = (size_t) to % kPage, n = std::min({left, a ? a : kPage, b ? b : kPage});
-                from -= n, to -= n, left -= n, piece(to, from, n);
-            }
-        }
-    };
-    // the ones that go up, from the last; the ones that go down, from the first: none lands on cells still to move
-    for (size_t i = moves.size(); i-- > 0;)
-        if (moves[i].to > moves[i].from) one(moves[i]);
-    for (const CellMove& m : moves)
-        if (m.to < m.from) one(m);
-    ok = cudaStreamSynchronize(stream_) == cudaSuccess && ok;
-    cudaFree(hop);
-    if (!ok) return {model::Status::Error, "mistral5: cannot move the cells"};
+    if (!core::cells_move(cells_, (size_t) cs_, moves, stream_)) return {model::Status::Error, "mistral5: cannot move the cells"};
     return {};
 }
 

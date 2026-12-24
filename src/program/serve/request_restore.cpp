@@ -3,6 +3,8 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include "basalt/program/splice_plan.hpp"
+
 namespace basalt::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
@@ -226,6 +228,22 @@ Flow Request::restore() {
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
+    // a parked conversation this prompt changed in its middle: taken whole, and joined once it is mounted
+    bool splice_parked = false;
+    if (runtime_.can_splice() && runtime_.o.prompt_cache > 0 && !geni && ppl == nullptr && runtime_.req_imgs.empty() && runtime_.conversations->size() > 0) {
+        const int64_t least = splice_least();
+        int64_t over = std::max({resume, slot_tokens, parked.tokens, on_disk.tokens});
+        if (2 * over < n) {
+            if (runtime_.live_ok && runtime_.live_imgs.empty()) over = std::max(over, splice_worth(runtime_.live, ids32, least));
+            const auto m = runtime_.conversations->best_by(want_cvec, over + least,
+                                                           [&](const std::vector<int32_t>& held) { return splice_worth(held, ids32, least); });
+            if (m.tokens > 0) {
+                parked = m;
+                in_tokens = runtime_.conversations->live_tokens(m.index);
+                in_live = true, from_disk = false, splice_parked = true;
+            }
+        }
+    }
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
@@ -512,6 +530,12 @@ Flow Request::restore() {
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
                      runtime_.conversations->size(), runtime_.conversations->bytes());
         runtime_.report_conversations((long long) resume, restore_ms);
+    }
+    if (splice_parked && from_live && !runtime_.live.empty()) {
+        resume = 0, from_live = false;
+        for (const ConvCheckpoint& c : runtime_.checks)
+            if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) resume = (int64_t) c.ids.size();
+        (void) splice_live();
     }
     runtime_.release_park_heap();
     runtime_.ckd_finish();

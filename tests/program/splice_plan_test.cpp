@@ -23,7 +23,7 @@ std::vector<int32_t> join(std::initializer_list<std::vector<int32_t>> parts) {
 }
 }  // namespace
 
-int main() {
+int run_splice_plan_test() {
     const auto root = run(1, 500), a = run(2, 3000), b = run(3, 2500), c = run(4, 1800), x = run(5, 700), end = run(6, 40);
     const auto eq = [](const SpliceKeep& k, int64_t f, int64_t t, int64_t n) { return k.from == f && k.to == t && k.len == n; };
     {   // a stretch replaced by a longer one
@@ -53,6 +53,10 @@ int main() {
     {   // the prompt's last token is always read
         const auto p = splice_plan(join({root, a, b}), join({root, x, b}), 500, 512);
         check(p.size() == 1 && eq(p[0], 3500, 1200, 2499), "the last token is left to the request");
+    }
+    {   // what a held conversation is worth to a changed prompt
+        check(splice_worth(join({root, a, b, c}), join({root, x, x, b, c, end}), 512) == 4800, "the shared start and the kept stretch");
+        check(splice_worth(join({root, a}), join({root, x, end}), 512) == 500, "another conversation: the shared start alone");
     }
     return g_fail ? 1 : 0;
 }

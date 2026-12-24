@@ -667,6 +667,20 @@ public:
             if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
     }
 
+    int64_t live_tokens(size_t index) const { return (int64_t) entries_.at(index).live.ids.size(); }
+
+    /// The parked text conversation `score` rates highest, above `over`: its index and that rating (tokens 0: none).
+    template <class F>
+    Match best_by(bool cvec, int64_t over, F&& score) const {
+        Match best;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            if (e.cvec != cvec || !e.live.imgs.empty() || (int64_t) e.live.ids.size() <= over) continue;
+            if (const int64_t t = score(e.live.ids); t > over) over = t, best = {i, t, true};
+        }
+        return best;
+    }
+
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
     /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
     /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry

@@ -101,6 +101,7 @@ public:
     size_t spill_to_disk(bool at_exit, size_t limit) override;
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;
     bool park_idle_slot(int b);
+    bool can_splice() const override;
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
     double next_park_due() const override;

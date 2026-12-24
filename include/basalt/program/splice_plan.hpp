@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +55,24 @@ inline std::vector<SpliceKeep> splice_plan(const std::vector<int32_t>& held, con
         }
     }
     return out;
+}
+
+/// The tokens of `next` that `held` holds once the changes between them are read: the start both share and the stretches past it.
+inline int64_t splice_worth(const std::vector<int32_t>& held, const std::vector<int32_t>& next, int64_t least) {
+    const int64_t m = (int64_t) std::min(held.size(), next.size());
+    const int64_t prefix = std::mismatch(held.begin(), held.begin() + m, next.begin()).first - held.begin();
+    int64_t sum = prefix;
+    for (const SpliceKeep& k : splice_plan(held, next, prefix, least)) sum += k.len;
+    return sum;
+}
+
+/// Tokens a kept stretch has at least (BASALT_SPLICE; 0: changed prompts are read again from the change).
+inline int64_t splice_least() {
+    static const int64_t least = [] {
+        const char* e = std::getenv("BASALT_SPLICE");
+        return e ? (int64_t) std::atoll(e) : (int64_t) 0;
+    }();
+    return least;
 }
 
 }  // namespace basalt::program

@@ -10,22 +10,11 @@
 
 namespace basalt::program::serve {
 
-namespace {
-int64_t splice_least() {
-    static const int64_t least = [] {
-        const char* e = std::getenv("BASALT_SPLICE");
-        return e ? (int64_t) std::atoll(e) : (int64_t) 0;
-    }();
-    return least;
-}
-}  // namespace
+bool SessionRuntime::can_splice() const { return splice_least() > 0 && sessions_[0]->splices_cells(); }
 
 int64_t SessionRequest::user_turn_at() const {
-    const int32_t t = rt_.session().user_turn_token();
-    if (splice_least() <= 0 || t < 0) return -1;
-    for (int64_t i = n - 2; i > read_from; --i)
-        if (ids[(size_t) i] == t) return i;
-    return -1;
+    if (splice_least() <= 0) return -1;
+    return rt_.session().last_user_turn(ids.data(), n, read_from);
 }
 
 bool SessionRequest::splice_live() {
@@ -42,7 +31,9 @@ bool SessionRequest::splice_live() {
     if (in_place) plan.insert(plan.begin(), SpliceKeep{resume, resume, std::min<int64_t>(prefix, n - 1) - resume});
     // the tokens right behind a change were read with the old text beside them: they are read again too
     static const int64_t run_out = [] { const char* e = std::getenv("BASALT_SPLICE_OUT"); return e ? (int64_t) std::atoll(e) : (int64_t) 128; }();
-    static const int64_t run_up = [] { const char* e = std::getenv("BASALT_SPLICE_UP"); return e ? (int64_t) std::atoll(e) : (int64_t) 512; }();
+    static const int64_t set_up = [] { const char* e = std::getenv("BASALT_SPLICE_UP"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+    const int64_t run_up = set_up > 0 ? set_up : (int64_t) s.splice_run_up();
+    const bool travels = s.splice_state_travels();
     // a changed message is read again whole, from the token that opens it to the one that opens the next, unless it is a long one
     // (a system prompt with its tools): then run_out tokens past the change
     static const int64_t whole = [] { const char* e = std::getenv("BASALT_SPLICE_WHOLE"); return e ? (int64_t) std::atoll(e) : (int64_t) 6144; }();
@@ -93,16 +84,23 @@ bool SessionRequest::splice_live() {
     int64_t kept = 0;
     for (const SpliceKeep& k : plan) kept += k.len;
     if (plan.empty() || kept < least) return false;
-    // each change costs a read of its own: only where that beats one long read (about 7 tokens a ms, a quarter of a second a read)
+    // each change costs a read of its own: only where that beats one long read (a quarter of a second a read, and its tokens)
+    const double rate = 1000.0 * s.splice_read_rate();
     double cost = 0.05 * (double) kept / 200000.0;
     for (size_t i = 0; i < plan.size(); ++i) {
         const int64_t gap = i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + run_up : in_place ? 0 : plan[i].to - resume;
-        if (gap > 0) cost += 0.25 + (double) gap / 7000.0;
+        if (gap > 0) cost += 0.25 + (double) gap / rate;
     }
-    if (cost > 0.8 * (double) (end - resume) / 7000.0) {
-        basalt::log::info("basalt serve", "splice: %zu pieces would take about %.1f s, a whole read %.1f s: read whole", plan.size(), cost, (double) (end - resume) / 7000.0);
+    if (!travels) cost += 0.25 + (double) run_up / rate;
+    if (cost > 0.8 * (double) (end - resume) / rate) {
+        basalt::log::info("basalt serve", "splice: %zu pieces would take about %.1f s, a whole read %.1f s: read whole", plan.size(), cost, (double) (end - resume) / rate);
         return false;
     }
+    // A state set down at `p` that is not its own place: the session's tokens are the prompt's from here on.
+    const auto set_state = [&](const basalt::core::CheckpointBytes& state, int64_t p) {
+        (void) s.set_history(ids32.data(), p);
+        return rt_.restore_running_from(state, p);
+    };
     const auto fail = [&](const std::string& why) {   // the cells are half moved: the prompt is read from its start
         basalt::log::warn("basalt serve", "splice: %s; reading the prompt from the start", why.c_str());
         runtime_.live.clear(), checks.clear();
@@ -112,7 +110,8 @@ bool SessionRequest::splice_live() {
     basalt::core::CheckpointBytes tail;
     if (!at_end)
         if (const auto r = rt_.save_running_now(tail, L); !r.ok()) return false;
-    const basalt::core::CheckpointBytes last = at_end ? at_end->state_a : std::move(tail);
+    const int64_t last_at = at_end ? (int64_t) at_end->ids.size() : L;   // where that state stood
+    basalt::core::CheckpointBytes last = at_end ? at_end->state_a : std::move(tail);
     std::vector<ConvCheckpoint> kept_checks;   // the ones before the change as they are, those inside a stretch at their new place
     // the stretches go to their new places first; the changed tokens are then read into the gaps
     std::vector<basalt::model::ModelSession::CellMove> moves;
@@ -148,10 +147,13 @@ bool SessionRequest::splice_live() {
                 const int64_t stop = b.to + b.len;
                 int64_t p = c ? b.to + ((int64_t) c->ids.size() - b.from) : 0;
                 const bool near = c && stop - p <= kNear;
-                if (!near) p = std::max(b.to, stop - run_up);   // another place's state, brought here by the run_up tokens before the change
-                if (const auto r = rt_.restore_running_from(c ? c->state_a : last, p); !r.ok()) return fail(r.message);
+                const bool here = near && (travels || p == (int64_t) c->ids.size());
+                if (!here) p = std::max(travels ? b.to : (int64_t) 0, stop - run_up);   // another place's state, brought here by the run_up tokens before the change
+                if (!travels && !here && p < 2 * run_up) p = 0;                          // near the start: from it
+                if (p > 0)
+                    if (const auto r = set_state(c && (travels || here) ? c->state_a : last, p); !r.ok()) return fail(r.message);
                 // those tokens' own cells stay the ones their first read left
-                std::vector<uint8_t> own(stop > p ? s.cells_bytes(stop - p) : 0);
+                std::vector<uint8_t> own(stop > p ? s.splice_bytes(stop - p) : 0);
                 if (stop > p)
                     if (const auto r = s.cells_out(p, stop - p, own.data()); !r.ok()) return fail(r.message);
                 if (const auto r = read_at(p, k.to); !r.ok()) return fail(r.message);
@@ -166,14 +168,28 @@ bool SessionRequest::splice_live() {
             }
         }
     }
+    if (travels || last_at == end) {
+        if (const auto r = set_state(last, end); !r.ok()) return fail(r.message);
+    } else {   // the end's own state, from the run_up tokens before it
+        const int64_t p = end < 3 * run_up ? 0 : end - run_up;
+        std::vector<uint8_t> own(s.splice_bytes(end - p));
+        if (const auto r = s.cells_out(p, end - p, own.data()); !r.ok()) return fail(r.message);
+        if (p > 0)
+            if (const auto r = set_state(last, p); !r.ok()) return fail(r.message);
+        basalt::model::PrefillRequest q;
+        q.tokens = ids32.data() + p, q.n_tokens = (int) (end - p), q.total_tokens = q.n_tokens, q.pos = p;
+        if (const auto r = s.prefill_chunk(q); !r.ok()) return fail(r.message);
+        if (const auto r = s.cells_in(p, end - p, own.data()); !r.ok()) return fail(r.message);
+        if (const auto r = rt_.save_running_now(last, end); !r.ok()) return fail(r.message);
+        again += end - p;
+    }
     const auto t2 = Clock::now();
-    if (const auto r = rt_.restore_running_from(last, end); !r.ok()) return fail(r.message);
     for (ConvCheckpoint& c : checks) {
         const int64_t p = (int64_t) c.ids.size();
         int64_t q = p <= prefix ? p : -1;
         for (const SpliceKeep& k : plan)
             if (p > k.from && p <= k.from + k.len) q = k.to + (p - k.from);
-        if (q < 1 || q > end) continue;
+        if (q < 1 || q > end || (!travels && q != p)) continue;
         c.ids.assign(ids32.begin(), ids32.begin() + q);
         kept_checks.push_back(std::move(c));
     }

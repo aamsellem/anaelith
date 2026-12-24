@@ -7,6 +7,7 @@ int run_park_mount_test();
 int run_prompt_parts_test();
 int run_batch_plan_test();
 int run_park_route_test();
+int run_splice_plan_test();
 
 int main(int argc, char** argv) {
     return basalt::test::run_suite("program_header", {
@@ -17,5 +18,6 @@ int main(int argc, char** argv) {
         {"prompt_parts", run_prompt_parts_test},
         {"batch_plan", run_batch_plan_test},
         {"park_route", run_park_route_test},
+        {"splice_plan", run_splice_plan_test},
     }, argc, argv);
 }

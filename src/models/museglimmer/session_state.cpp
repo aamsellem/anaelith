@@ -2,6 +2,8 @@
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/cells_move.hpp"
+
 namespace basalt::models::museglimmer {
 
 size_t Session::running_bytes() const {
@@ -145,6 +147,52 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
+    return {};
+}
+
+// ---- a conversation joined again after a change in its middle (session_request_splice.cpp)
+// The global layers' cells side by side: position p's at base + p * cs.
+uint8_t* Session::splice_base(size_t& cs) const {
+    uint8_t* base = nullptr;
+    for (int l = 0; l < g_.n_layers; ++l)
+        if (!g_.swa[(size_t) l]) {
+            uint8_t* const k = static_cast<uint8_t*>(caches_[(size_t) l].k);
+            if (!base || k < base) base = k;
+            cs = (size_t) caches_[(size_t) l].cs;
+        }
+    return base;
+}
+
+size_t Session::splice_bytes(int64_t n) const {
+    size_t cs = 0;
+    (void) splice_base(cs);
+    return (size_t) n * cs;
+}
+
+model::Result Session::cells_out(int64_t pos, int64_t n, uint8_t* host) {
+    size_t cs = 0;
+    uint8_t* const base = splice_base(cs);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !core::cells_host(base, cs, pos, n, host, true))
+        return {model::Status::Error, "museglimmer: cannot copy the cells out"};
+    return {};
+}
+
+model::Result Session::cells_in(int64_t pos, int64_t n, const uint8_t* host) {
+    if (model::Result b = kv_back(pos + n); !b.ok()) return b;
+    size_t cs = 0;
+    uint8_t* const base = splice_base(cs);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !core::cells_host(base, cs, pos, n, const_cast<uint8_t*>(host), false))
+        return {model::Status::Error, "museglimmer: cannot copy the cells in"};
+    return {};
+}
+
+model::Result Session::move_cells(const std::vector<CellMove>& moves) {
+    if (moves.empty()) return {};
+    if (model::Result b = kv_back(moves.back().to + moves.back().n); !b.ok()) return b;
+    size_t cs = 0;
+    uint8_t* const base = splice_base(cs);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !core::cells_move(base, cs, moves, stream_))
+        return {model::Status::Error, "museglimmer: cannot move the cells"};
     return {};
 }
 
