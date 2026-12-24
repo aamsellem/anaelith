@@ -365,8 +365,8 @@ the master, 426 on the worker.
   chain, the head's other calls (a bias, a draw again under a mask, log probabilities, logits), the cells' growth and trim.
 - A checkpoint's running state has the worker's half (its DeltaProduct states, the drafter's last row) in its head bytes; a
   parked conversation has the worker's cells as a second image.
-- One conversation at a time (`--max-running 1`); a worker runs as the engine alone (`basalt --serve`), not under the
-  Python server.
+- A worker runs as the engine alone (`basalt --serve`), not under the Python server. `--max-running` (1 unless said) must be the
+  same on both nodes: the hellos compare it. More than one: "Two conversations" below.
 
 Measured on two Olares Ones over Thunderbolt (context 262,144, `--spec 16`), against the same engine on one One: a Space
 Invaders page greedy at 178 to 197 tokens a second against 172; sampled answers at 160 to 170 (prose), 190 to 198 (code) and
@@ -439,6 +439,39 @@ Flash EXL3, code and text edits (the same text, md5 checked), `--spec 16`:
 | route prior 1 | 162 to 188 | 203 to 279 |
 
 445 of 457 windows run ahead were taken. Ordinary decoding is unchanged (Space Invaders 50.7 tokens/s with it on, 48.5 off).
+
+### Mistral 5 on two nodes: two conversations
+
+With `--max-running 2` on both nodes the server's split pipeline runs over the link (`session_node_pair.cpp`): a window's stage 0
+is the master's blocks, its stage 1 the exchange with the worker, on a thread of its own, so one conversation's window is on the
+master while the other's is on the worker. Every frame names its session, and each node keeps the two sessions' cells, kept states,
+records and sampling apart; a window is never shared. The drafts of a window are asked for before the other conversation's window
+leaves and made beside it on a second stream. A conversation alone runs as with one slot, windows run ahead included.
+
+A long read (`session_node_read.cpp`) takes seconds a piece on each node. Beside a running conversation both nodes stop between two
+blocks of a pass:
+
+- the master runs the windows that are due (`PrefillRequest::windows`, the server's), at most half as long as it has read since the
+  last stop, and goes on running them while it waits for the worker's answer to a piece;
+- the worker looks for the other conversation's frames, runs them, and waits a little for the next one within the same share. A
+  frame that opens another read waits for the pass's end.
+
+The pass's tables point into the expert tier, so these windows leave it alone (`TierExperts::hold`): they read the experts on the
+card where the read left them, the pool computes the others, nothing is learned, promoted or refilled, and the prompt path stays
+open. Their streams have rows of their own on both nodes. Pieces are 8,192 rows here, and a piece's last answer is read at the next
+piece (`NodeStep::more`), so the worker is on one piece while the master is on the next.
+
+Flash on two Ones (`--spec 16`, route prior 1): two chats write 64 to 72 tokens a second in all where one writes 45 to 47 (1.37
+to 1.58 times over four runs, the lowest on a warm evening), each at 65 to 96 % of its speed alone. Beside a 30K-token read a chat's
+longest gap goes from 18 s to under a second, a chat that comes during the read has its first token after 6 s where it had it
+after 31, and that read then ends later (36 to 40 s against 32 to 33). The second session costs 122 MiB of the master's card and 127 of the worker's, and about 0.3 GiB of page-locked RAM on
+each for its checkpoints; the two share one pool of `--max-context` positions. A lone chat at `--max-running 1` reads and
+writes at the speed it had, the same texts (Nano, frozen tier).
+
+Do the two chats stay apart? Random records, a different one for each chat, asked back over six turns with exact routing and a frozen
+tier: 84 turns on Flash and the same on Nano, two at once and three over two slots, every text the one the chat writes alone and no
+value of another's. The same test on a build that swaps 120 positions' cells between the sessions fails at once (97 values of
+the other chats).
 
 ## What is not planned
 

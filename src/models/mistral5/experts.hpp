@@ -82,6 +82,9 @@ public:
     /// the rows of a window nobody settles are never learned.
     /// `owner` (two nodes, where two conversations' windows run in turn): the window's session, in all three calls.
     void settle_rows(int row0, int kept, const void* owner = nullptr);
+    /// While on (windows inside another conversation's prompt pass, whose tables point into the tier): windows read the tables as they
+    /// are, and nothing is learned, promoted or refilled.
+    void hold(bool on);
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);

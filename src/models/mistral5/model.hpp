@@ -16,8 +16,10 @@
 #include "models/mistral5/vision.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -209,9 +211,25 @@ public:
         std::vector<Session*> owed;
         std::thread drafts;
         std::string drafts_err;
+        // A read beside other conversations (session_node_read.cpp). The master: the session whose last piece the worker has not
+        // answered, where that piece ends, and the answers met while another frame was waited for.
+        Session* reader = nullptr;
+        int64_t reader_end = 0;
+        std::deque<model::Result> acks;
+        // The worker: its sessions and link, the session whose read is open, and a frame met inside a pass that waits for its end.
+        const std::vector<std::unique_ptr<model::ModelSession>>* sessions = nullptr;
+        platform::NodeLink* link = nullptr;
+        const Session* open = nullptr;
+        bool left = false;
+        platform::LinkFrame left_head;
+        int32_t left_index = 0;
+        std::chrono::steady_clock::time_point served;   // the end of the last stop for windows
+        /// Windows run with a prompt path open under them (Session::Beside): nothing of the expert tier moves.
+        int beside = 0;
         cudaStream_t stream = nullptr, side = nullptr;
         cudaEvent_t settled = nullptr, fork = nullptr, join = nullptr;
-        bool init(std::string& err);
+        float* rows = nullptr;   // pinned [kRows][kStreams][n_embd]: a window's streams, beside a read that has the common ones
+        bool init(size_t row_bytes, std::string& err);
         /// The drafts made beside a window have been answered (false: their answer did not leave).
         bool drafts_out(std::string& err);
         ~NodePair();

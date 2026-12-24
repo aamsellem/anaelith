@@ -60,9 +60,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->start(stream_);
         if (fd_.on) feat_row0_ = (int) (pos0 - fd_.pos0);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, kVheadNone, pos0 + rows);
+        const bool stops = pauses();   // two nodes: other conversations' windows between the blocks
+        const bool by_block = S > 1 || stops;
+        if (!by_block) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, kVheadNone, pos0 + rows);
         bool stopped = false;
-        for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+        for (int bi = 0; by_block && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
@@ -72,6 +74,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     stopped = true;
                     break;
                 }
+            }
+            if (stops && bi > 0 && !pause(err)) {
+                prompt_->hold(false);
+                return false;
             }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
@@ -101,7 +107,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             const int n = n_of(s);
             const int64_t p0 = at(s);
             const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
-            if (S > 1) {
+            if (by_block) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
                 if (fd_.on) feat_final(w, w.hn, (int) (p0 - fd_.pos0), n);
@@ -136,7 +142,7 @@ bool Session::prompt_end(std::string& err) {
         const char* e = std::getenv("BASALT_PROMPT_KEEP");
         return e != nullptr && *e == '1';
     }();
-    return keep || hold_prompt_ || prompt_->end(stream_, err);
+    return keep || hold_prompt_ || windows_beside() || prompt_->end(stream_, err);
 }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about

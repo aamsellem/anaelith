@@ -8,7 +8,7 @@
 //   kNodePrefill -> kNodeAck          a prompt read opens: NodePrefill, its tokens (none for a picture)
 //   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows (the master sends the next piece
 //                                     before it reads this one's answer)
-//   kNodePrefillEnd -> kNodeAck       the read ends: NodeStep (rows: the tokens read)
+//   kNodePrefillEnd -> kNodeAck       the read stops before its last piece: NodeStep (rows: the tokens read)
 //   kNodeDraftBegin                   the drafter's chain: NodeDraft (no answer)
 //   kNodeDraftEnd -> kNodeDraftReply  its drafts: NodeDraft (n: the most wanted) -> NodeDraftReply, ids, confidences
 //   kNodeCall -> kNodeCallReply       the head's other calls and the cells': NodeCall, its payload -> NodeCallReply, floats
@@ -62,6 +62,7 @@ struct NodePrefill {
 struct NodeStep {
     int32_t session, rows;
     int64_t pos0;
+    int32_t last, more;   // last: the read ends with this piece (no kNodePrefillEnd); more: another part of the prompt follows it
 };
 struct NodeAck {
     int32_t status, msg_bytes;   // the message follows
@@ -88,6 +89,7 @@ enum : int32_t {
     kNodeCallRunningRestore,  // pos, the running state's bytes follow
     kNodeCallCellsSave,       // pos: positions -> their cells' bytes
     kNodeCallCellsRestore,    // pos: positions, their cells' bytes follow
+    kNodeCallReadOver,        // the read whose last piece said `more` does not go on now (no answer)
 };
 struct NodeCall {
     int32_t session, op, a, b, c, pad;

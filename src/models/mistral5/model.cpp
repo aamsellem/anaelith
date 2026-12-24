@@ -783,7 +783,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                           node_role_ == 1 ? 0 : cut_moe_, node_role_ == 1 ? cut_moe_ - 1 : full_moe_ - 1,
                           node_role_ == 1 ? ", the embedding and the server" : ", the head, the sampling and the drafter");
     }
-    if (node_role_ == 2 && slots_ > 1 && !node_pair_.init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (node_role_ == 2 && slots_ > 1 && !node_pair_.init((size_t) kRows * kStreams * pack_.geo.n_embd * 4, err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err, i);
         if (!s) return {model::Status::Error, "mistral5: " + err};

@@ -37,6 +37,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
+constexpr int kNodeGridRows = 8192;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -71,7 +72,9 @@ struct Work {
 
 struct PromptBuffers;
 /// The link's next frame, which must be of type `want` (session_node.cpp): false with `err`, the worker's error text when it sent one.
-bool wait_frame(platform::NodeLink& link, uint16_t want, platform::LinkFrame& f, std::string& err);
+/// `acks`: takes the answers to another conversation's read met on the way.
+bool wait_frame(platform::NodeLink& link, uint16_t want, platform::LinkFrame& f, std::string& err, std::deque<model::Result>* acks = nullptr);
+bool recv_ack(platform::NodeLink& link, const platform::LinkFrame& f, model::Result& r, std::string& err);
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
@@ -232,7 +235,9 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// On two nodes the pieces are shorter, so that a new chat's turn comes sooner: a piece runs on the worker while the master
+    /// runs the next one.
+    int prefill_window_rows() const override { return m_.slots() > 1 ? (master() ? kNodeGridRows : kGridRows) : 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
@@ -248,6 +253,9 @@ public:
     model::Result decode_batch_stage0(model::ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override;
     model::Result decode_batch_stage1(model::ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override;
     model::Result decode_kept(model::ModelSession* const* peers, const int* kept, int n) override;
+
+    // session_node_read.cpp: the read whose last piece said `more` does not go on now
+    void end_prompt() override;
 
     // session_node.cpp: a worker runs the master's frame `f` (its session index read) and answers it; false: the link is
     // broken (`err`)
@@ -406,6 +414,28 @@ private:
     model::Result draft_beside(int32_t anchor, int64_t pos, int n);
     model::Result draft_launch(int32_t anchor, int64_t pos, int n, bool beside);
     bool draft_reply(platform::NodeLink& l, int max_n, std::string& err);
+    // session_node_read.cpp: a read on two nodes, and the other conversations' windows inside its passes
+    /// In scope: a window of a conversation runs with another's read open (its experts held in place, its path kept).
+    class Beside {
+    public:
+        explicit Beside(Session& s, bool on = true);
+        ~Beside();
+        Beside(const Beside&) = delete;
+        Beside& operator=(const Beside&) = delete;
+
+    private:
+        Session& s_;
+        const bool on_;
+    };
+    bool windows_beside() const;
+    bool pauses() const;
+    bool pause(std::string& err);
+    bool serve_beside(std::string& err);
+    model::Result read_answer(platform::NodeLink& l);
+    bool read_settled(std::string& err);
+    bool node_read_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
+    const std::function<bool()>* windows_ = nullptr;   // the server's, while node_prefill runs
+    bool read_more_ = false;                           // the worker keeps this session's read open
     /// The streams of a node's rows at the cut go through m_.node_rows(), its row 0 at position node_at_: a master's
     /// forward writes them there, a worker's reads them from there in place of the embedding.
     void cut_rows(Work& w, int rows, int64_t pos0, bool out);

@@ -42,6 +42,17 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
     }
+    if (windows_beside() && prompt_->began()) {   // the tier stays as the open read found it: what the card has free, or nothing
+        std::string e;
+        bool short_pool = false;
+        if (pk_.back(positions, pool, stream_, short_pool, e, 0)) {
+            backed_ = positions;
+            return true;
+        }
+        refused = true;
+        err = "the caches cannot grow to " + std::to_string(positions) + " positions beside a read: " + e;
+        return false;
+    }
     // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
     // when expert homes keep nothing lendable, KV growth eats into the soft prompt reserve down to free_floor() rather
     // than refusing the conversation (what the cells leave, the tier takes back via restore_tier).

@@ -73,6 +73,7 @@ struct TierExperts::Impl {
         uint64_t n = 0;
     } logs[2];
     uint64_t log_n = 0;
+    bool held = false;
     int32_t* d_log = nullptr;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     int layers_per_event = 1;
@@ -519,6 +520,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     if (!p.off) return true;
     if (failed(err)) return false;
     p.wake();
+    if (p.held) return true;
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
@@ -581,7 +583,7 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
 
 void TierExperts::issue_copies(const void* owner) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.held) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err, owner)) p.fail(err);
     for (int l = 0; l < p.learn_layers; ++l)
@@ -590,7 +592,7 @@ void TierExperts::issue_copies(const void* owner) {
 
 void TierExperts::end_window(int rows, cudaStream_t stream, const void* owner) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.held) return;
     Impl::Log& log = p.logs[p.logs[0].rows > 0 ? 1 : 0];   // issue_copies left one free
     log.rows = rows;
     log.owner = owner;
@@ -608,6 +610,8 @@ void TierExperts::end_window(int rows, cudaStream_t stream, const void* owner) {
     if (const cudaError_t ce = cudaEventRecord(log.done, stream); ce != cudaSuccess)
         p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
 }
+
+void TierExperts::hold(bool on) { impl_->held = on; }
 
 void TierExperts::settle_rows(int row0, int kept, const void* owner) {
     Impl& p = *impl_;

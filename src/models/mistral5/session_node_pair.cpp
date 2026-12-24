@@ -104,7 +104,7 @@ void Session::owed_read(platform::NodeLink& l) {
     platform::LinkFrame f;
     NodeDraftReply rep{};
     const auto broken = [&](const std::string& e) { owed_.res = {model::Status::Error, "mistral5: " + e}; };
-    if (!wait_frame(l, kNodeDraftReply, f, err) || f.bytes < sizeof rep || !l.recv_body(&rep, sizeof rep, err)) return broken("the link: " + err);
+    if (!wait_frame(l, kNodeDraftReply, f, err, &m_.node_pair().acks) || f.bytes < sizeof rep || !l.recv_body(&rep, sizeof rep, err)) return broken("the link: " + err);
     if (rep.n < 0 || rep.n > kMaxDrafts || f.bytes != sizeof rep + (size_t) rep.n * 8) return broken("a malformed draft answer");
     if (rep.n > 0 && (!l.recv_body(owed_.ids, (size_t) rep.n * 4, err) || !l.recv_body(owed_.conf, (size_t) rep.n * 4, err)))
         return broken("the link: " + err);
@@ -131,12 +131,13 @@ void Session::owed_all(platform::NodeLink* l, const std::string& err) {
 
 // ---- the drafter beside a window, on the worker
 
-bool Mistral5Model::NodePair::init(std::string& err) {
+bool Mistral5Model::NodePair::init(size_t row_bytes, std::string& err) {
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
         cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking) == cudaSuccess &&
         cudaEventCreateWithFlags(&settled, cudaEventDisableTiming) == cudaSuccess &&
         cudaEventCreateWithFlags(&fork, cudaEventDisableTiming) == cudaSuccess &&
-        cudaEventCreateWithFlags(&join, cudaEventDisableTiming) == cudaSuccess)
+        cudaEventCreateWithFlags(&join, cudaEventDisableTiming) == cudaSuccess &&
+        cudaHostAlloc((void**) &rows, row_bytes, cudaHostAllocDefault) == cudaSuccess)
         return true;
     err = "cannot create the drafter's stream";
     return false;
@@ -148,6 +149,7 @@ Mistral5Model::NodePair::~NodePair() {
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : {stream, side})
         if (s) cudaStreamDestroy(s);
+    if (rows) cudaFreeHost(rows);
 }
 
 bool Mistral5Model::NodePair::drafts_out(std::string& err) {

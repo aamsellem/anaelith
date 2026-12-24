@@ -40,6 +40,7 @@ public:
     }
     bool recv_head(LinkFrame& f, std::string& err) override { return in_->recv_head(f, err); }
     bool recv_body(void* dst, size_t bytes, std::string& err) override { return in_->recv_body(dst, bytes, err); }
+    bool readable(int wait_us) override { return in_->readable(wait_us); }
     LinkCounts counts() const override {
         const LinkCounts o = out_->counts(), i = in_->counts();
         return {o.frames_out, o.bytes_out, i.frames_in, i.bytes_in, o.pings_out, i.pings_in};
@@ -274,6 +275,28 @@ public:
         body_left_ -= bytes;
         n_.bytes_in += bytes;
         return true;
+    }
+
+    bool readable(int wait_us) override {
+        const auto t0 = Clock::now();
+        for (;;) {
+            WireHead h{};
+            const ssize_t r = ::recv(fd_, &h, sizeof h, MSG_DONTWAIT | MSG_PEEK);
+            if (r == (ssize_t) sizeof h && h.magic == kMagic && h.type == kPing && h.seq == kPingSeq && h.bytes == 0) {
+                (void) !::recv(fd_, &h, sizeof h, 0);
+                ++n_.pings_in;
+                continue;
+            }
+            if (r == (ssize_t) sizeof h || r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return true;
+            const int64_t left = wait_us - us_since(t0);
+            if (left <= 0) return false;
+            if (left < 2000) {
+                relax();
+                continue;
+            }
+            pollfd pf{fd_, POLLIN, 0};
+            (void) ::poll(&pf, 1, (int) (left / 1000 - 1));
+        }
     }
 
     LinkCounts counts() const override {

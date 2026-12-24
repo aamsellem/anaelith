@@ -35,31 +35,18 @@ model::Result status_of(int32_t status, std::string msg) {
     return r;
 }
 
-// An answer with a status and its message (kNodeAck): the status's result, or an Error when the link failed.
-model::Result read_ack(platform::NodeLink& link, double* ms = nullptr) {
-    platform::LinkFrame f;
-    std::string err;
-    NodeAck a{};
-    if (!wait_frame(link, kNodeAck, f, err) || f.bytes < sizeof a || !link.recv_body(&a, sizeof a, err))
-        return {model::Status::Error, "mistral5: the link: " + (err.empty() ? std::string("a short answer") : err)};
-    std::string msg((size_t) a.msg_bytes, '\0');
-    if (a.msg_bytes > 0 && !link.recv_body(msg.data(), msg.size(), err)) return {model::Status::Error, "mistral5: the link: " + err};
-    if (ms) *ms = a.ms;
-    return status_of(a.status, msg);
-}
-
-bool send_ack(platform::NodeLink& link, const model::Result& r, double ms, std::string& err) {
-    const NodeAck a{(int32_t) r.status, (int32_t) r.message.size(), (float) ms, 0.f};
-    const platform::LinkPart parts[2] = {{&a, sizeof a}, {r.message.data(), r.message.size()}};
-    return link.send_parts(kNodeAck, parts, 2, err);
-}
-
 }  // namespace
 
 // The next frame, which must be of type `want`: the worker's error text otherwise (false, `err`).
-bool wait_frame(platform::NodeLink& link, uint16_t want, platform::LinkFrame& f, std::string& err) {
-    if (!link.recv_head(f, err)) return false;
-    if (f.type == want) return true;
+bool wait_frame(platform::NodeLink& link, uint16_t want, platform::LinkFrame& f, std::string& err, std::deque<model::Result>* acks) {
+    for (;;) {
+        if (!link.recv_head(f, err)) return false;
+        if (f.type == want) return true;
+        if (f.type != kNodeAck || !acks) break;
+        model::Result r;   // the answer to a piece of another conversation's read: kept for it
+        if (!recv_ack(link, f, r, err)) return false;
+        acks->push_back(std::move(r));
+    }
     if (f.type == kNodeError) {
         std::string t((size_t) f.bytes, '\0');
         if (f.bytes > 0 && !link.recv_body(t.data(), (size_t) f.bytes, err)) return false;
@@ -200,12 +187,18 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
             continue;
         }
         basalt::log::info("basalt node", "worker: serving %s", link->peer().c_str());
+        node_pair_.sessions = &sessions;
+        node_pair_.link = link.get();
+        node_pair_.open = nullptr;
+        node_pair_.left = false;
         uint64_t frames = 0, windows = 0;
         double waited = 0;   // between a frame's end and the next one's arrival, while windows follow each other
         for (;;) {
             platform::LinkFrame f;
             const auto t0 = std::chrono::steady_clock::now();
-            if (!link->recv_head(f, lerr)) {
+            const bool left = std::exchange(node_pair_.left, false);   // met inside a pass, its index read
+            if (left) f = node_pair_.left_head;
+            else if (!link->recv_head(f, lerr)) {
                 basalt::log::warn("basalt node", "worker: %s (after %llu frames)", lerr.c_str(), (unsigned long long) frames);
                 break;
             }
@@ -215,9 +208,9 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
                 basalt::log::info("basalt node", "worker: %.2f ms a window without work over the last 2000", waited / 2000);
                 waited = 0;
             }
-            int32_t index = 0;   // every frame's payload starts with its session's index
+            int32_t index = left ? node_pair_.left_index : 0;   // every frame's payload starts with its session's index
             std::string err;
-            if (f.bytes < sizeof index || !link->recv_body(&index, sizeof index, lerr) || index < 0 || index >= (int) sessions.size()) {
+            if (f.bytes < sizeof index || (!left && !link->recv_body(&index, sizeof index, lerr)) || index < 0 || index >= (int) sessions.size()) {
                 basalt::log::error("basalt node", "worker: a frame that is not this run's, closing");
                 break;
             }
@@ -241,6 +234,7 @@ platform::NodeLink* Session::link(std::string& err) {
     }
     platform::NodeLink* l = m_.node_link(err);
     if (!l) err = "mistral5: " + err;
+    if (l && m_.node_pair().reader == this && !read_settled(err)) return nullptr;
     return l;
 }
 
@@ -248,7 +242,8 @@ platform::NodeLink* Session::link(std::string& err) {
 // draw over the link. The window's rows on this side settle as the worker's do: by the next call's position.
 model::Result Session::node_decode(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
-    chain_lone_ = m_.lone_window(this);
+    const bool reading = pair_h_ && windows_beside();   // another conversation's read has the common rows, and pauses for one window at a time
+    chain_lone_ = m_.lone_window(reading ? nullptr : this);
     if (chain_.pending) {   // a window run ahead is out: its answer when it is this one (dropped otherwise)
         model::Result res;
         if (chain_take(r, res)) return res;
@@ -256,8 +251,12 @@ model::Result Session::node_decode(const model::DecodeRequest& r) {
     std::string err;
     platform::NodeLink* l = link(err);
     if (!l) return {model::Status::Error, err};
-    if (model::Result f = node_front(r); !f.ok()) return f;
-    if (!node_send(*l, r, m_.node_rows(), err)) return {model::Status::Error, "mistral5: the link: " + err};
+    if (reading && r.n_tokens > kRows) return {model::Status::Error, "mistral5: a window beside a read holds at most " + std::to_string(kRows) + " rows"};
+    cut_h_ = reading ? pair_h_ : nullptr;
+    const model::Result front = node_front(r);
+    cut_h_ = nullptr;
+    if (!front.ok()) return front;
+    if (!node_send(*l, r, reading ? pair_h_ : m_.node_rows(), err)) return {model::Status::Error, "mistral5: the link: " + err};
     chain_try(r);   // the window after it, when it copies earlier text, leaves before this one's answer is read
     return node_recv_window(*l, r, false);
 }
@@ -303,7 +302,7 @@ model::Result Session::node_recv_window(platform::NodeLink& l, const model::Deco
     std::string err;
     platform::LinkFrame f;
     NodeDecodeReply rep{};
-    if (!wait_frame(l, kNodeDecodeReply, f, err) || f.bytes < sizeof rep || !l.recv_body(&rep, sizeof rep, err))
+    if (!wait_frame(l, kNodeDecodeReply, f, err, &m_.node_pair().acks) || f.bytes < sizeof rep || !l.recv_body(&rep, sizeof rep, err))
         return {model::Status::Error, "mistral5: the link: " + err};
     if (rep.status != (int32_t) model::Status::Ok) {
         std::string msg((size_t) rep.msg_bytes, '\0');
@@ -476,7 +475,7 @@ void Session::chain_drop() {
     platform::LinkFrame f;
     NodeDecodeReply rep{};
     bool ran = false;
-    if (l && wait_frame(*l, kNodeDecodeReply, f, err) && f.bytes >= sizeof rep && l->recv_body(&rep, sizeof rep, err)) {
+    if (l && wait_frame(*l, kNodeDecodeReply, f, err, &m_.node_pair().acks) && f.bytes >= sizeof rep && l->recv_body(&rep, sizeof rep, err)) {
         char sink[4096];
         for (size_t left = (size_t) f.bytes - sizeof rep; l && left > 0;) {   // its picks and any text: not wanted
             const size_t n = std::min(left, sizeof sink);
@@ -564,68 +563,6 @@ bool Session::chain_take(const model::DecodeRequest& r, model::Result& res) {
     return true;
 }
 
-// A prompt read (tokens, or a picture's rows `embeds` on the host): this node's blocks a piece at a time, each piece's
-// streams sent before the next one runs, so the worker runs a piece while this node runs the next.
-model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r) {
-    if (stale_ && pos > 0) return stale();
-    if (n_tokens < 1) return {model::Status::Error, "mistral5: an empty read"};
-    if (pos + n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
-    if (model::Result b = ensured(pos + n_tokens); !b.ok()) return b;
-    std::string err;
-    platform::NodeLink* l = link(err);
-    if (!l) return {model::Status::Error, err};
-    const NodePrefill h{index_, n_tokens, tokens == nullptr, 0, pos};
-    const platform::LinkPart open[2] = {{&h, sizeof h}, {tokens, tokens ? (size_t) n_tokens * 4 : 0}};
-    if (!l->send_parts(kNodePrefill, open, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
-    if (model::Result a = read_ack(*l); !a.ok()) return a;
-    worker_backed_ = std::max<int64_t>(worker_backed_, pos + n_tokens);
-    stale_ = true;
-    if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
-    hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-    const int E = g_.n_embd;
-    int done = 0;
-    bool windows = false, pending = false;
-    const auto wait = [&]() -> model::Result {
-        pending = false;
-        return read_ack(*l);
-    };
-    for (int t0 = 0; t0 < n_tokens;) {
-        if (r && r->stop && r->stop()) break;
-        const int64_t at = pos + t0;
-        int n = std::min(PromptPath::kMaxChunk, n_tokens - t0);
-        if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        node_at_ = at;
-        if (!prefill_step(tokens ? tokens + t0 : nullptr, embeds ? embeds + (size_t) t0 * E : nullptr, n, at, windows, err))
-            return {model::Status::Error, "mistral5: " + err};
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
-        if (pending)
-            if (model::Result a = wait(); !a.ok()) return a;
-        const NodeStep st{index_, n, at};
-        const platform::LinkPart parts[2] = {{&st, sizeof st}, {m_.node_rows(), (size_t) n * kStreams * E * 4}};
-        if (!l->send_parts(kNodeStep, parts, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
-        pending = true;
-        if (tokens) hist_.insert(hist_.end(), tokens + t0, tokens + t0 + n);
-        else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
-        t0 += n;
-        done = t0;
-        if (r && r->progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == n_tokens)) r->progress(t0);
-    }
-    if (pending)
-        if (model::Result a = wait(); !a.ok()) return a;
-    const NodeStep end{index_, done, pos};
-    if (!l->send(kNodePrefillEnd, &end, sizeof end, err)) return {model::Status::Error, "mistral5: the link: " + err};
-    if (model::Result a = read_ack(*l); !a.ok()) return a;
-    head_rows_ = 0;
-    if (done == n_tokens) stale_ = false;
-    if (prof_rows_ > 0) {
-        basalt::log::info("basalt mistral5", "prompt prof (master): %lld rows: gdp %.0f ms, attention %.0f, mlp %.0f, experts %.0f, shared %.0f",
-                          (long long) prof_rows_, prof_ms_[0], prof_ms_[1], prof_ms_[2], prof_ms_[3], prof_ms_[4]);
-        prof_rows_ = 0;
-        std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
-    }
-    return {};
-}
-
 // One of the head's or the cells' calls: the reply's floats to `out` (at most `out_n`), its token and value when given.
 model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,
                                  int32_t* token, int64_t* value, bool answer, std::vector<uint8_t>* out_vec) {
@@ -640,7 +577,7 @@ model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* pa
     if (!answer) return {};
     platform::LinkFrame f;
     NodeCallReply rep{};
-    if (!wait_frame(*l, kNodeCallReply, f, err) || f.bytes < sizeof rep || !l->recv_body(&rep, sizeof rep, err))
+    if (!wait_frame(*l, kNodeCallReply, f, err, &m_.node_pair().acks) || f.bytes < sizeof rep || !l->recv_body(&rep, sizeof rep, err))
         return {model::Status::Error, "mistral5: the link: " + err};
     if (out_vec) {
         out_vec->resize((size_t) rep.bytes);
@@ -662,6 +599,9 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     const size_t rest = (size_t) f.bytes - sizeof(int32_t);   // the session's index was read
     const int E = g_.n_embd, V = g_.n_vocab;
     const auto body = [&](void* dst, size_t bytes) { return bytes == 0 || l.recv_body(dst, bytes, err); };
+    // another conversation's read is open: this one's windows leave the experts as its next pass needs them
+    if (m_.node_pair().open == this && f.type != kNodePrefill && f.type != kNodeStep) m_.node_pair().open = nullptr;
+    const Beside beside(*this, m_.node_pair().open != nullptr && m_.node_pair().open != this && f.type != kNodePrefill && f.type != kNodeStep);
     // drafts made beside this window answer first (session_node_pair.cpp); any other frame waits for them
     if (f.type != kNodeDecode && !m_.node_pair().drafts_out(err)) return false;
     switch (f.type) {
@@ -675,11 +615,18 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             err = "a malformed window";
             return false;
         }
+        // beside another conversation's read, whose pieces use the common rows: rows of the windows' own
+        const bool apart = m_.node_pair().beside > 0;
+        if (apart && h.n_tokens > kRows) {
+            err = "a window of " + std::to_string(h.n_tokens) + " rows beside a read";
+            return false;
+        }
+        float* const rows_h = apart ? m_.node_pair().rows : m_.node_rows();
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<int32_t> tokens((size_t) h.n_tokens), hist((size_t) h.n_tokens * h.hist_len), picks((size_t) h.n_tokens);
         kernels::SamplerParams sp;
         if (!body(tokens.data(), tokens.size() * 4) || (h.has_sampling && !body(&sp, sizeof sp)) || !body(hist.data(), hist.size() * 4) ||
-            !body(m_.node_rows(), (size_t) h.n_tokens * kStreams * E * 4))
+            !body(rows_h, (size_t) h.n_tokens * kStreams * E * 4))
             return false;
         if (h.chained) {   // a window run ahead: only after every draft of the window before stayed and its last pick is
                            // this window's first token (the master's state stands there), else skipped, nothing changed
@@ -710,7 +657,9 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         r.history = h.hist_len > 0 ? hist.data() : nullptr;
         r.history_len = h.hist_len;
         node_at_ = h.pos;
+        cut_h_ = apart ? rows_h : nullptr;
         const model::Result res = decode_window(r);
+        cut_h_ = nullptr;
         NodeDecodeReply rep{};
         rep.status = (int32_t) res.status;
         rep.worker_ms = (float) ms_since(t0);
@@ -748,86 +697,9 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         last_pos_ = -1;
         return true;
     }
-    case kNodePrefill: {
-        NodePrefill h{};
-        const size_t hb = sizeof h - 4;
-        if (rest < hb || !body((char*) &h + 4, hb)) return false;
-        if (h.n_tokens < 1 || rest != hb + (h.pic ? 0 : (size_t) h.n_tokens * 4)) {
-            err = "a malformed read";
-            return false;
-        }
-        pf_tokens_.assign(h.pic ? 0 : (size_t) h.n_tokens, 0);
-        if (!body(pf_tokens_.data(), pf_tokens_.size() * 4)) return false;
-        pf_pos_ = h.pos;
-        pf_n_ = h.n_tokens;
-        pf_windows_ = false;
-        model::Result res;
-        std::string e;
-        if (stale_ && h.pos > 0) res = stale();
-        else if (h.pos + h.n_tokens > m_.context()) res = {model::Status::Refused, "mistral5: the prompt runs past the context"};
-        else res = ensured(h.pos + h.n_tokens);
-        if (res.ok()) {
-            stale_ = true;
-            if (!settle(h.pos, e)) res = {model::Status::Error, "mistral5: " + e};
-            hist_.resize((size_t) std::min<int64_t>(h.pos, (int64_t) hist_.size()));
-            if (!h.pic) m_.draft_ctx(pf_tokens_.data(), h.n_tokens, -1, stream_);
-            feat_begin(h.pos, h.pic ? fd_.cap + 1 : h.n_tokens);   // a picture's rows are not dumped
-        }
-        return send_ack(l, res, 0, err);
-    }
-    case kNodeStep: {
-        NodeStep h{};
-        const size_t hb = sizeof h - 4;
-        if (rest < hb || !body((char*) &h + 4, hb)) return false;
-        if (h.rows < 1 || h.rows > PromptPath::kMaxChunk || h.pos0 < pf_pos_ || h.pos0 + h.rows > pf_pos_ + pf_n_ ||
-            rest != hb + (size_t) h.rows * kStreams * E * 4) {
-            err = "a malformed piece of a read";
-            return false;
-        }
-        if (!body(m_.node_rows(), (size_t) h.rows * kStreams * E * 4)) return false;
-        const auto t0 = std::chrono::steady_clock::now();
-        node_at_ = h.pos0;
-        std::string e;
-        bool ok = h.pos0 == pf_pos_ || settle(h.pos0, e);
-        for (int done = 0; ok && done < h.rows;) {
-            const int64_t at = h.pos0 + done;
-            int n = h.rows - done;
-            if (done > 0 && !settle(at, e)) {
-                ok = false;
-                break;
-            }
-            const int32_t* tk = pf_tokens_.empty() ? nullptr : pf_tokens_.data() + (at - pf_pos_);
-            ok = prefill_step(tk, nullptr, n, at, pf_windows_, e);
-            if (!ok) break;
-            if (tk) hist_.insert(hist_.end(), tk, tk + n);
-            else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
-            done += n;
-        }
-        if (ok && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            ok = false;
-            e = "the prompt failed";
-        }
-        const model::Result res = ok ? model::Result{} : model::Result{model::Status::Error, "mistral5: " + e};
-        return send_ack(l, res, ms_since(t0), err);
-    }
-    case kNodePrefillEnd: {
-        NodeStep h{};
-        const size_t hb = sizeof h - 4;
-        if (rest != hb || !body((char*) &h + 4, hb)) return false;
-        head_rows_ = 0;
-        model::Result res;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) res = {model::Status::Error, "mistral5: the prompt failed"};
-        else if (h.rows == pf_n_) stale_ = false;
-        feat_end(pf_tokens_.empty() ? nullptr : pf_tokens_.data(), res.ok() ? h.rows : -1);
-        if (prof_rows_ > 0) {
-            basalt::log::info("basalt mistral5", "prompt prof: %lld rows: gdp %.0f ms, attention %.0f, mlp %.0f, experts %.0f, shared %.0f",
-                              (long long) prof_rows_, prof_ms_[0], prof_ms_[1], prof_ms_[2], prof_ms_[3], prof_ms_[4]);
-            prof_rows_ = 0;
-            std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
-        }
-        pf_tokens_.clear();
-        return send_ack(l, res, 0, err);
-    }
+    case kNodePrefill:
+    case kNodeStep:
+    case kNodePrefillEnd: return node_read_frame(l, f, err);
     case kNodeDraftBegin: {
         NodeDraft h{};
         const size_t hb = sizeof h - 4;
@@ -895,6 +767,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             break;
         case kNodeCallKvBack: res = kv_back(c.pos); break;
         case kNodeCallKvTrim: kv_trim(c.pos); return true;   // no answer
+        case kNodeCallReadOver: return true;                 // (nor here: any frame of the reader's but a piece ends its read, above)
         case kNodeCallLowMemory: res = set_low_memory(c.a != 0, value); break;
         case kNodeCallRunningBytes: value = (int64_t) running_bytes(); break;
         case kNodeCallRunningSave:
