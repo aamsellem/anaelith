@@ -233,8 +233,10 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
                 prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
             } else if (rd.out_bf16) {
                 // Each projection rounds the normed value directly, before it leaves the register.
-                rd.out_bf16[col] = bk::bf16_from_f32(y);
-                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+                const uint16_t hi = bk::bf16_from_f32(y);
+                rd.out_bf16[col] = hi;
+                if (rd.out_bf16_lo) rd.out_bf16_lo[col] = bk::bf16_from_f32(y - bk::f32_from_bf16(hi));
+                if (rd.out_mx) prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
             } else {
                 rd.out[col] = y;
                 if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
@@ -272,11 +274,11 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         (write && !update))
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
-    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
-    if (!gdp && n_reads == 1 && reads[0].out_mx)
+    bool bf16 = false;
+    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j], bf16 |= reads[j].out_bf16 != nullptr;
+    if (!bf16 && n_reads == 1 && reads[0].out_mx)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else if (gdp || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
+    else if (bf16 || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;

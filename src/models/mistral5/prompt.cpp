@@ -929,7 +929,7 @@ void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
 
-void PromptPath::route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
+void PromptPath::route(const uint16_t* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,
                        const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
@@ -939,13 +939,9 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
         issue(0, rows);
         first_pending_ = false;
     }
-    // The routed output is an unused FP32 row per token until the experts
-    // have been combined. Both BF16 terms fit there in either work layout.
-    auto* hi = reinterpret_cast<uint16_t*>(w_->routed);
-    bf16_split(x, hi, n, st);
-    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
-    gemm_xb(router, g.n_expert, E, hi + n, rows, rlog, g.n_expert, true, st);
+    gemm_xb(lat_down, g.n_latent, E, x, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, x, rows, rlog, g.n_expert, false, st);
+    gemm_xb(router, g.n_expert, E, x + n, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 

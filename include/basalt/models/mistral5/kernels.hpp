@@ -41,7 +41,8 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    uint16_t* out_bf16 = nullptr;   ///< the read rounded to BF16, in place of out (with out_mx: the same float in both formats)
+    uint16_t* out_bf16_lo = nullptr;   ///< with out_bf16: also what its rounding lost, bf16(y - out_bf16) (bf16_split's terms)
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -58,7 +59,7 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
-/// Split the prompt router input in one pass. The first n values are hi = bf16(x),
+/// Split rows as the prompt router reads them, in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
@@ -182,13 +183,17 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
 /// gdp_conv (with `in_copy`) and gdp_prep of the rows in one launch, the same bits.
 /// The DeltaProduct's log-decay floor for the kernels that make the decays (0: none, as Nano). Set once at load.
 void set_gdp_decay_floor(float floor);
+void set_gdp_prompt_decay_floor(float floor);   // (gdp_conv_prompt's own constant, set by the one above)
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);
 /// Prepare a prompt in place in the first conv_cols() values of each projection, leaving its gate intact.
-/// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
+/// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows. `values`: only each
+/// step's v (and the decays and betas): q and k stay the projection's, for gdp_scan_tc, which finds the rows before the
+/// first at the start of `history`.
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
-                     float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
+                     float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream,
+                     bool values = false);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
@@ -206,6 +211,16 @@ void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows,
 /// than one a step (the sums associate differently from gdp_scan's).
 void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream);
+/// gdp_gram and gdp_scan_prompt of a prompt slice on the tensor cores: 16 rows at a time as one compact WY block (BF16
+/// factors, FP32 sums and states), from `ab` as gdp_conv_prompt leaves it. `scratch` holds the blocks (a strip of rows at a
+/// time); without 64 rows, three steps, 16-byte aligned buffers or room for 64 rows it runs the two kernels above (ld_ab
+/// holds their records). `conv_w`: q and k are still the projection's, gdp_conv_prompt's convolution, SiLU and norm run on
+/// their way into the blocks (`past`: that call's `history`, read before anything is written to `out`, which may lie over
+/// it), where gdp_scan_tc_takes allows it. `force_vtile` (0: by the card's SMs, 16 or 32) is for tests.
+void gdp_scan_tc(const float* conv, int64_t ld, float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                 const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes,
+                 const float* conv_w = nullptr, const float* past = nullptr, int force_vtile = 0);
+bool gdp_scan_tc_takes(int rows, const GdpShape& s, const void* conv_w, const void* scratch, size_t scratch_bytes);
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {

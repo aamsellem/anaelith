@@ -196,12 +196,20 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
-        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        // the scan's blocks go between its output and the records, both in xa when they share it (lay_work)
+        const uintptr_t xa = reinterpret_cast<uintptr_t>(w.xa), rec = reinterpret_cast<uintptr_t>(ab);
+        const uintptr_t from = (xa + (size_t) rows * s.out_cols() * sizeof(float) + 15) & ~(uintptr_t) 15;
+        const uintptr_t to = rec >= xa && rec < xa + (size_t) w.R * E * sizeof(float) ? rec : 0;
+        const size_t room = w.go == w.xa && to > from ? to - from : 0;
+        void* blocks = room ? reinterpret_cast<void*>(from) : nullptr;
+        // q and k from the projection straight into the blocks; the scan reads the rows before the first in w.conv before its
+        // output lands there (both in xa)
+        const float* raw = gdp_scan_tc_takes(rows, s, b.gdp.conv, blocks, room) ? b.gdp.conv : nullptr;
+        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_, raw != nullptr);
         if (wp) prof_mark(9);
-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
         for (float* p : graft_p_)   // anaelith graft: the probe's states through the same rows
-            if (p) gdp_scan_prompt(w.proj, P, ab, lab, p + (size_t) b.state * sf, p + (size_t) b.state * sf, rows, s, w.upd, stream_);
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+            if (p) gdp_scan_tc(w.proj, P, ab, lab, p + (size_t) b.state * sf, p + (size_t) b.state * sf, rows, s, w.upd, stream_, blocks, room, raw, w.conv);
+        gdp_scan_tc(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, blocks, room, raw, w.conv);
     }
     if (wp) prof_mark(6);
     const bool chunk = w.prompt_rows(rows);
@@ -380,8 +388,8 @@ bk::RouterArgs Session::router_args(const Work& w, const MoeWeights& mw, int row
 
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const bk::RouterArgs ra = router_args(w, mw, rows);
-    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores (x: two BF16 terms), every expert on the card or staged
+        prompt_->route(reinterpret_cast<const uint16_t*>(x), rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         if (prompt_->beside()) return prompt_->ask(w.lat, w.ids, rows, stream_);   // moe_finish computes them
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -607,7 +615,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+            StreamRead moe_in{b.moe.read, b.moe.norm, w.xr, nullptr};
+            if (!fork) {   // the router's two BF16 terms straight from the read, in the FP32 rows' place
+                moe_in.out = nullptr;
+                moe_in.out_bf16 = reinterpret_cast<uint16_t*>(w.xr);
+                moe_in.out_bf16_lo = moe_in.out_bf16 + (size_t) rows * E;
+            }
+            step(moe_in, attn, 2);
             feat();
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();

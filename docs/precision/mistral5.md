@@ -37,9 +37,12 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
   FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
   times, as the split of the experts does. A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
-  FP32 bits; both are within 1e-6 of an FP64 reference.
+  fewer runs as decode windows. A prompt chunk's DeltaProduct scan takes 16 rows at a time on the BF16 tensor cores: the state is kept and every
+  product summed in FP32, but the state's copy that enters the products, q, k and the steps' coupling are rounded to BF16. In the
+  kernel test its outputs and state are within 5e-3 (relative RMS) of the FP32 prompt scan, which slices of under 64 rows still
+  run; that one and a window's scan are within 1e-6 of an FP64 reference.
+- **Squared ReLU in a prompt:** the soft clamp of the hidden rows a prompt's products write as MXFP8 uses the card's approximate
+  tanh. A decode window's uses the full FP32 one.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 524,288 visible keys, eligible prompt panels estimate a
   cutoff from a sample, score every key and keep a prefix of the score order, breaking ties by position.

@@ -73,7 +73,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.proj = (float*) a(std::max(proj, planes));
     if (pack && w.proj) w.xr = w.proj + prefix;
     if (share) w.xf = w.xr;
-    // The last read of xa is the decay projection. The convolution history dies before the scan writes go.
+    // The last read of xa is the decay projection. The convolution history dies before the scan writes go (its first
+    // rows are read once more by the scan's first pass, which comes before that write).
     if (split) w.conv = temp(history, w.xa);
     else w.conv = f(share ? std::max(history, tail) : std::max(conv, chunk ? att : 0));
     float* scratch = split && w.proj ? w.proj + front : w.conv;
