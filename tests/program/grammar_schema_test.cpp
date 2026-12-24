@@ -1038,6 +1038,7 @@ int run_grammar_schema_test() {
     test_empty_invoke_close();
     test_optional_after_undeclared();
     test_control_escapes();
+    test_pattern_shorthand_classes();
     test_multibyte_text_end();
     test_text_holds_end();
     test_boolean_schemas();
