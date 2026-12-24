@@ -378,6 +378,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const bk::RouterArgs ra = router_args(w, mw, rows);
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+        if (prompt_->beside()) return prompt_->ask(w.lat, w.ids, rows, stream_);   // moe_finish computes them
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -388,7 +389,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
+    if (w.prompt_rows(rows)) {
+        if (prompt_->beside()) prompt_->experts_routed(mw.layer, rows, w.ex_rows, stream_);
+        prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
+    }
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
@@ -528,6 +532,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const int32_t* pos = w.io + w.R;
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
+    const bool beside = !fork && prompt_->beside();   // a routed read: the mixer and the shared MLP run while the host has its experts in hand
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -604,6 +609,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
+            } else if (beside) {
+                moe_start(w, b.moe, w.xr, rows, true);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
@@ -621,6 +628,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
+        } else if (beside) {
+            moe_finish(w, b.moe, rows, true, w.routed);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }

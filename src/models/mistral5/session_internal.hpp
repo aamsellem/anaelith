@@ -194,7 +194,7 @@ public:
     // [INST] [/INST] [AVAILABLE_TOOLS] [TOOL_RESULTS] [TOOL_CALLS] [SYSTEM_PROMPT]
     bool opens_message(int32_t t) const override { return t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 17; }
     bool splices_cells() const override { return m_.node_role() == 0; }
-    int splice_few() const override { return 320; }   // chunk_from()
+    int splice_few() const override { return 320; }   // chunk_from(): a routed read of fewer costs no more
     int splice_run_up() const override { return 192; }
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
@@ -304,6 +304,7 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    bool in_windows(int rows) const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
     bool prompt_end(std::string& err);

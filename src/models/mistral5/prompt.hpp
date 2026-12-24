@@ -88,8 +88,9 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again.
-    /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    /// On a memory shortage, restore the tier and set windows for the rest of this read; also where a read that only pays as a routed
+    /// one (`routed_only`) cannot be one.
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool routed_only = false);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -148,13 +149,19 @@ public:
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
+    /// A routed read whose experts' rows have room of their own: ask() sends a layer's choices to the host in the place of
+    /// experts(), the block's mixer and shared MLP are launched, and experts_routed() then computes the experts, so the card works
+    /// while the link and the pool do.
+    bool beside() const { return routed_ && ex_own_; }
+    void ask(const float* lat, const int32_t* ids, int rows, cudaStream_t st);
+    void experts_routed(int l, int rows, float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
     // same for any read, and most take a few rows of a short one. So each layer's choices come back to the host first: the
     // experts with the most rows are copied in, the CPU pool computes the others from their RAM copies as it does a window's,
     // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
-    static int routed_stage();                  // the experts a staging half holds then: the layer in hand and the copies ahead share the two
+    static int routed_stage(int rows);          // the experts a staging half holds then: the layer in hand and the copies ahead share the two
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
@@ -268,19 +275,20 @@ private:
     bool routed_open(cudaStream_t st);
     bool pool_room(size_t rows, cudaStream_t st);
     void routed_close();
-    void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     int stage_of(int off) const;
     bool routed_ = false;
     // While the card works up to a layer's choices the link has nothing to carry: the experts that layer's rows are the likeliest to choose,
     // from the reads before, cross then (send_ahead). The staging's slots are shared out layer by layer: those of the layer in hand and of
     // the copies ahead of the next one never meet.
-    void send_ahead(int l, int rows, cudaStream_t st);
+    void send_ahead(int l, int rows);
     static int ahead_most();                        // copies ahead of a layer at most (BASALT_ROUTED_AHEAD, 0: none)
     std::vector<int> next_, next_at_;               // the experts sent ahead for layer next_layer_ and their slots
     int next_layer_ = -1;
     double next_until_ = 0;                         // when their copies are expected to end, on the host's clock in ms
     std::vector<int> free_;                         // the slots neither the layer in hand nor the copies ahead hold
-    cudaEvent_t own_out_ = nullptr, next_in_ = nullptr;   // the layer's own copies are over; the ones ahead are
+    cudaEvent_t asked_ = nullptr;                   // the choices are with the host;
+    cudaEvent_t there_ = nullptr, own_in_ = nullptr;   // the copies sent ahead and the tables are in; the layer's own copies are
+    std::vector<std::pair<uint8_t*, const uint8_t*>> own_loose_;   // the layer's copies from memory that is not page-locked
     uint64_t r_ahead_ = 0, r_hit_ = 0;
     int cpu_n_ = 0;                                 // pairs the pool computes for the layer in hand
     bool cpu_pending_ = false;
@@ -288,15 +296,16 @@ private:
     std::vector<const uint8_t*> off_host_;          // [n_moe * n_expert] RAM copy of an expert off the card, else null
     std::vector<uint8_t> off_pin_;                  // [n_moe * n_expert] page-locked
     std::vector<const void*> up_h_, dn_h_;          // the tables as begin() wrote them
-    int32_t* ids_h_ = nullptr;                      // pinned [rows * n_used] the choices, then the card's share of them
+    int32_t* ids_h_ = nullptr;                      // pinned [3][kMaxChunk * n_used] the choices, then the card's first and last pairs
     int32_t* dst_h_ = nullptr;                      // pinned [rows * n_used] the pair of each of the pool's rows
     float* lat_h_ = nullptr;                        // pinned [rows][n_latent]
+    float* ex_own_ = nullptr;                       // [rows_ * n_used][n_latent] the experts' rows beside the mixer's scratch
     float* cpu_out_ = nullptr;                      // pinned [cpu_cap_][n_latent]
     const void** tab_h_ = nullptr;                  // pinned [2][n_expert] a layer's tables with its staged experts
-    int32_t* ids_d_ = nullptr;                      // [rows * n_used] the card's share
+    int32_t* ids_d_ = nullptr;                      // [2][kMaxChunk * n_used] the card's pairs
     uint8_t* acts_ = nullptr;                       // [rows][act_stride_]
     size_t act_stride_ = 0, cpu_cap_ = 0;
-    std::vector<int32_t> cnt_, chosen_, job_of_, order_;
+    std::vector<int32_t> cnt_, chosen_, job_of_, order_, at_;
     std::vector<char> quant_;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
     double copy_ms_ = 0;                            // measured: the link's time an expert,
@@ -310,6 +319,7 @@ private:
     bool judged_ = false;
     size_t judged_pool_ = 0;                        // the most rows a layer is expected to leave the pool then
     bool aged_ = false;                             // windows_ran()
+    uint64_t kept_loan_ = 0;                        // the bytes at the loan's front the open buffers left alone
     bool small_ = false;                            // the path was opened for a routed read: a pass opens it again
     uint64_t r_layers_ = 0, r_copies_ = 0, r_cpu_ = 0, r_off_ = 0;
 };

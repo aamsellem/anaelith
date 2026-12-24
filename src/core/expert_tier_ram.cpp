@@ -702,6 +702,24 @@ void ExpertTier::set_base(int64_t per_layer) {
     for (int l = 0; l < n_layers_; ++l) base_lo_[(size_t) l + 1] = base_lo_[(size_t) l] + n[(size_t) l];
 }
 
+// The displaced copies in the first `untouched` bytes of the scratch loan are their slots' again: nothing wrote there.
+void ExpertTier::take_back_untouched(uint64_t untouched) {
+    for (int l = 0; untouched > 0 && l < n_layers_; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        for (int64_t s = base_lo_[(size_t) l] + live_n(l); s < base_lo_[(size_t) l + 1]; ++s) {
+            if (owner_[(size_t) s] >= 0) continue;
+            const uint8_t* at = slot_ptr((int32_t) s);
+            for (int e = 0; e < n_expert_; ++e) {
+                if (lent_copies_[base + e] != at || res_[base + e] >= 0 || !lent_copy(l, e, untouched)) continue;
+                owner_[(size_t) s] = e;
+                res_[base + e] = (int32_t) s;
+                if (!recall_.empty()) std::erase(recall_[(size_t) l], e);
+                break;
+            }
+        }
+    }
+}
+
 // Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
 void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;

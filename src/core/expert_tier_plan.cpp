@@ -680,10 +680,11 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, uint64_t untouched) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (lent_bytes_) {
+        if (restore_lent) take_back_untouched(untouched);
         lent_bytes_ = 0;
         count_live();
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }

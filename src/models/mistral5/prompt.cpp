@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -263,6 +264,10 @@ cudaError_t PromptPath::alloc_all() {
     } else {
         route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true));
     }
+    // a routed read's experts run beside the mixer when the products' inputs are apart
+    static const bool beside_on = [] { const char* v = std::getenv("BASALT_ROUTED_BESIDE"); return !v || *v != '0'; }();
+    if (beside_on && routed_ && route_act_ != out_act_) ex_own_ = (float*) a((size_t) P * LT * 4);
+    if (ex_own_) w_->ex_rows = ex_own_;
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
@@ -306,6 +311,7 @@ void PromptPath::free_all() {
     bufs_.base = nullptr;
     bufs_.left = 0;
     staging_ = nullptr;
+    ex_own_ = nullptr;
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
@@ -323,7 +329,7 @@ void PromptPath::use(int s) {
     w_->io = tail ? tail_io_ : pass_io_[(size_t) s];
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool routed_only) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     if (!began_ && mmq_layers()) fit_ = kMmqChunk;   // MMQ experts: FP32 hidden rows, narrower chunks
@@ -331,7 +337,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (began_ && !aged_ && rows_ >= want) {   // the open buffers serve both ways, but for a staging opened for a routed read alone
         // narrower chunks than the read: each takes a pass of its own (one chunk a pass) or a routed read of its own
         const bool routed = staging_ && (rows <= rows_ || pass_cap() == 1) && routed_pays(std::min(rows, rows_)) && routed_open(st);
-        if (routed || !small_) {
+        if (routed || (!small_ && !routed_only)) {
             if (routed_ && !routed) {   // the layers of the routed read before wrote their own entries: a pass reads its tables again
                 cudaMemcpyAsync((void*) up_ptrs_, up_h_.data(), up_h_.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
                 cudaMemcpyAsync((void*) dn_ptrs_, dn_h_.data(), dn_h_.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
@@ -381,6 +387,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const auto mmq_pass = [&] { return shared_pass ? std::min({kMaxPass, 16, (std::max(rows, 1) + rows_ - 1) / rows_}) : 1; };
     int pass_k = mmq_pass();
     const auto pass_room = [&] { return pass_k > 1 ? (uint64_t) (pass_k - 1) * rows_ * pass_row_bytes(g) : 0; };
+    const auto apart = [&] { return routed_ ? (uint64_t) rows_ * g.n_used * g.n_latent * 4 : 0; };   // the experts' rows of a routed read
     uint64_t own = work_bytes(rows_) + kMargin + pass_room();
     const auto savings = [&] {
         const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
@@ -392,6 +399,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     off_host_.assign((size_t) NL * NE, nullptr);
     off_pin_.assign((size_t) NL * NE, 0);
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows) && routed_open(st);
+    if (routed_only && !routed_) return fallback();
     bool shrunk = false;
     // (MMQ and EXL3 layers size their pass in `own` above, pass_room, and take the short last piece as one of its chunks)
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
@@ -407,7 +415,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
     uint64_t extra = most > 0 && !shared_pass ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + extra + 2 * (uint64_t) stage_of(most) * slot;   // above the tier's floor
+        const uint64_t need = own + apart() + extra + 2 * (uint64_t) stage_of(most) * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for the prompt path";
@@ -458,6 +466,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             continue;
         }
         if (!lent && routed_) {   // no room even for this: the read takes the way of a longer one
+            if (routed_only) return fallback();
             routed_ = false;
             round = -1;
             continue;
@@ -564,6 +573,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
+    kept_loan_ = untouched;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<core::AheadReads::Blob> filed;
@@ -681,7 +691,7 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
     // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
     bool no_room = false;
-    if (!tier->reclaim(err, true, &no_room)) {
+    if (!tier->reclaim(err, true, &no_room, std::exchange(kept_loan_, 0))) {
         if (!no_room) return false;
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
         err.clear();
@@ -900,8 +910,9 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
                       cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
-    bk::f32_to_bf16_bulk(x, act_, (int64_t) rows * K, st);
-    gemm_xb(w, n_out, K, act_, rows, y, ld_y, false, st);
+    uint16_t* in = beside() && y == w_->routed ? out_act_ : act_;   // the shared MLP's update is live by then, its input is not
+    bk::f32_to_bf16_bulk(x, in, (int64_t) rows * K, st);
+    gemm_xb(w, n_out, K, in, rows, y, ld_y, false, st);
 }
 
 // y [rows][ld_y] (+)= x [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
@@ -1114,7 +1125,10 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     lat_f32_ = lat;   // anaelith: MMQ layers read the float rows they gather
-    if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
+    if (staging_ && routed_) {
+        ask(lat, ids, rows, st);
+        return experts_routed(l, rows, out, st);
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     // anaelith: MMQ layers wait on the host while they run (bounds and tables read back), so the next layer's copies go
     // out before them, into the other half of the staging, or they would start only once this layer is done
