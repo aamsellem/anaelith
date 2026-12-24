@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -85,6 +86,8 @@ public:
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context, Kinds k);
 
+    /// A profile's marks inside the experts (BASALT_PROMPT_PROF): called with a part's index once its kernels are launched.
+    std::function<void(int)> mark;
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again.
