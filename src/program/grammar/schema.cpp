@@ -456,6 +456,7 @@ std::vector<TextEnd> free_text_ends(const ToolForm& form) {
         }
     }
     if (ends.empty()) ends.push_back(TextEnd{tag, -1});
+    for (const std::string& never : form.text_never) ends.push_back(TextEnd{utf8_chars(never), -1});
     return ends;
 }
 
@@ -882,8 +883,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 bool free_text = false;
                 if ((raw || mixed_split) && value.empty()) {
                     if (mixed_split && !split_mids) {   // upstream #2959: a leading '{' goes to the JSON branch
-                        if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form.text_end, form.param_close,
-                                                                                       form.param_open, form.fn_close, false, true);
+                        if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form, false, true);
                     } else if (text_rule.empty()) {
                         text_rule = add_free_text(c, form);   // anaelith: quoted parameters (param_close)
                     }
@@ -921,8 +921,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     if (mixed_split) {   // (anaelith: a plain free-text item keeps add_free_text)
                         const bool reserve_object = mixed_split && !split_mids;
                         std::string& strict_rule = reserve_object ? object_text_rule_strict : text_rule_strict;
-                        if (strict_rule.empty()) strict_rule = free_text_rule(c, form.text_end, form.param_close,
-                                                                            form.param_open, form.fn_close, true, reserve_object);
+                        if (strict_rule.empty()) strict_rule = free_text_rule(c, form, true, reserve_object);
                         if (strict_rule.empty()) strict_rule = reserve_object ? object_text_rule : text_rule;
                         item_strict = mixed_split
                             ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(tclose) +

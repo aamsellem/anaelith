@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace basalt::program::grammar {
 
@@ -19,6 +20,9 @@ struct ToolForm {
     /// A value may hold text_end: the tag ends it only where the call's structure follows.  For a model whose
     /// server-side parser reads values that way; off, the first text_end ends the value.
     bool text_holds_end = false;
+    /// Optional: text no parameter's free text holds beside text_end, the start of a closing tag as the model misspells it. The
+    /// parser would end the value there and the grammar go on in it, so the reply could not end.
+    std::vector<std::string> text_never;
     /// Optional, for a model that writes each call as a message of its own: what ends one call's message and opens the next
     /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
     /// grammar, which starts at the trigger.
