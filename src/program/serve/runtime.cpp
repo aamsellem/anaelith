@@ -454,7 +454,14 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
     return false;
 }
 
+// A state read on from a spliced one has read what that one has.
+static void inherit_stale(const std::vector<ConvCheckpoint>& chain, ConvCheckpoint& c) {
+    for (const ConvCheckpoint& k : chain)
+        if (k.ids.size() < c.ids.size()) c.stale = std::max(c.stale, k.stale);
+}
+
 void Runtime::keep_check(ConvCheckpoint&& c) {
+    inherit_stale(checks, c);
     c.used = ++check_clock;
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
@@ -567,6 +574,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
         err.clear();
         return true;
     }
+    inherit_stale(sl.checks, c);
     c.used = ++check_clock;
     // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget.
     const int64_t media_prefix = sl.imgs.size() > 1 ? sl.imgs.back().start : -1;

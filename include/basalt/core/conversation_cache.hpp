@@ -274,6 +274,9 @@ struct ConversationCheckpoint {
     /// it once the next user message comes renders that next turn's history the same only up to here.  A slot keeps it
     /// beside its root and latest turn ends.  Not stored by the disk tier.
     bool anchor = false;
+    /// Tokens this state has read that its conversation no longer holds (a splice, program/splice_plan.hpp); > 0 also names a state that
+    /// is not the one a whole read gives.
+    int64_t stale = 0;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
@@ -669,16 +672,11 @@ public:
 
     int64_t live_tokens(size_t index) const { return (int64_t) entries_.at(index).live.ids.size(); }
 
-    /// The parked text conversation `score` rates highest, above `over`: its index and that rating (tokens 0: none).
+    /// Each parked text conversation's index, tokens and checkpoints.
     template <class F>
-    Match best_by(bool cvec, int64_t over, F&& score) const {
-        Match best;
-        for (size_t i = entries_.size(); i-- > 0;) {
-            const auto& e = entries_[i];
-            if (e.cvec != cvec || !e.live.imgs.empty() || (int64_t) e.live.ids.size() <= over) continue;
-            if (const int64_t t = score(e.live.ids); t > over) over = t, best = {i, t, true};
-        }
-        return best;
+    void each_text(bool cvec, F&& f) const {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (const auto& e = entries_[i]; e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(i, e.live.ids, e.checkpoints);
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the

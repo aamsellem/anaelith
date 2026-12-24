@@ -2,8 +2,6 @@
 #include "prefix_anchor.hpp"
 #include "state.hpp"
 
-#include "basalt/program/splice_plan.hpp"
-
 namespace basalt::program::serve {
 
 const std::vector<int32_t>* Runtime::idle_ids(int b) const {
@@ -38,9 +36,9 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         out[b].turn = !media && match > 0 && match < out[b].held &&
                       (basalt::core::conversation_keeps_latest_turn(cks, match) ||
                        basalt::core::conversation_keeps_anchor(cks, match));
-        if (!media && can_splice() && 2 * match < std::min(n, out[b].held)) {   // the same conversation changed near its start
-            const int64_t worth = std::min(splice_worth(*h, prompt, splice_least()), n - 1);
-            if (worth >= match + splice_least()) out[b].match = worth, out[b].turn = true;
+        if (!media && can_splice()) {   // the same conversation changed in its middle
+            const SpliceDecision d = splice_of(*h, cks, prompt, match);
+            if (d.ok) out[b].match = std::min(d.end, n - 1), out[b].turn = true;
         }
     }
     return out;

@@ -3,8 +3,6 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
-#include "basalt/program/splice_plan.hpp"
-
 namespace basalt::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
@@ -228,23 +226,38 @@ Flow Request::restore() {
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
-    // a parked conversation this prompt changed in its middle: taken whole, and joined once it is mounted
+    // This prompt may be a conversation changed in its middle: the live one, or a parked one that is taken whole and joined once it is
+    // mounted. Each source by the seconds it leaves to the first token.
     bool splice_parked = false;
-    if (runtime_.can_splice() && runtime_.o.prompt_cache > 0 && !geni && ppl == nullptr && runtime_.req_imgs.empty() && runtime_.conversations->size() > 0) {
-        const int64_t least = splice_least();
-        int64_t over = std::max({resume, slot_tokens, parked.tokens, on_disk.tokens});
-        if (2 * over < n) {
-            if (runtime_.live_ok && runtime_.live_imgs.empty()) over = std::max(over, splice_worth(runtime_.live, ids32, least));
-            const auto m = runtime_.conversations->best_by(want_cvec, over + least,
-                                                           [&](const std::vector<int32_t>& held) { return splice_worth(held, ids32, least); });
-            if (m.tokens > 0) {
-                parked = m;
-                in_tokens = runtime_.conversations->live_tokens(m.index);
-                in_live = true, from_disk = false, splice_parked = true;
+    if (runtime_.can_splice() && runtime_.o.prompt_cache > 0 && !geni && ppl == nullptr && runtime_.req_imgs.empty()) {
+        const double rate = runtime_.splice_rate();
+        const auto left = [&](const SpliceDecision& d) { return d.cost + (double) (n - d.end) / rate; };
+        const int64_t exact = std::max({resume, slot_tokens, parked.tokens, on_disk.tokens});
+        double best = (double) (n - exact) / rate;
+        if (best > 1.0) {
+            bool live_one = false;
+            if (runtime_.live_ok && runtime_.live_imgs.empty() && want_cvec == runtime_.cvec_cached)
+                if (const SpliceDecision d = runtime_.splice_of(runtime_.live, runtime_.checks, ids32, resume); d.ok && left(d) + 0.3 < best)
+                    best = left(d), live_one = true;
+            size_t index = 0;
+            int64_t whole = 0;
+            runtime_.conversations->each_text(want_cvec, [&](size_t i, const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain) {
+                int64_t from = 0;
+                for (const ConvCheckpoint& c : chain)
+                    if ((int64_t) c.ids.size() > from && starts_with(c.ids, c.imgs)) from = (int64_t) c.ids.size();
+                if (const SpliceDecision d = runtime_.splice_of(held, chain, ids32, from); d.ok && left(d) + 0.5 < best)
+                    best = left(d), index = i, whole = (int64_t) held.size(), live_one = false;
+            });
+            if (whole > 0) {
+                parked = {index, whole, true};
+                in_tokens = whole, in_live = true, from_disk = false, splice_parked = true;
+            } else if (live_one) {
+                parked = {}, from_disk = false, in_tokens = 0, in_live = false;
+                slot_source = -1, slot_tokens = 0, slot_ck = nullptr;
             }
         }
     }
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+    if (!from_disk && (splice_parked || parked.tokens > std::max(resume, slot_tokens))) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
@@ -402,7 +415,7 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // the same conversation changed in its middle: joined in place, so nothing is parked (a park would take its checkpoints along)
-    if (!from_live && !incoming && slot_source < 0 && runtime_.live_ok && !runtime_.live.empty()) (void) splice_live();
+    if (!from_live && !incoming && slot_source < 0 && runtime_.live_ok && !runtime_.live.empty()) (void) splice_live(false);
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
@@ -535,7 +548,7 @@ Flow Request::restore() {
         resume = 0, from_live = false;
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) resume = (int64_t) c.ids.size();
-        (void) splice_live();
+        (void) splice_live(true);
     }
     runtime_.release_park_heap();
     runtime_.ckd_finish();

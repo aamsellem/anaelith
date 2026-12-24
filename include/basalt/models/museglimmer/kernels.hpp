@@ -99,6 +99,10 @@ struct KvSegs {
     SegKv c[basalt::kernels::kWindowSegsMax];
 };
 
+/// The keys of positions [first, first + n) in a window layer's ring, rotated at the positions they had, turned to the ones they
+/// have now, `delta` further on (or back). The values hold no position.
+void ring_shift(const SegKv& c, int64_t first, int n, int64_t delta, const RopeTab& rope, const LayerShape& sh, KvType t, void* stream);
+
 /// A tree window's key table (decode only): row r's kTreeSlots entries at tree + r * kTreeSlots are [0] w0, the window's
 /// first position, then [1 + j] the cell position holding the row's ancestor at position w0 + j (its own at its own
 /// position). A row's keys before w0 sit at their positions as always; with the table a row writes its k and v at the cell

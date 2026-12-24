@@ -361,7 +361,9 @@ model::Result Session::cells_out(int64_t pos, int64_t n, uint8_t* host) {
 model::Result Session::move_cells(const std::vector<CellMove>& moves) {
     if (moves.empty()) return {};
     if (model::Result r = ensured(moves.back().to + moves.back().n); !r.ok()) return r;
-    if (!core::cells_move(cells_, (size_t) cs_, moves, stream_)) return {model::Status::Error, "mistral5: cannot move the cells"};
+    const core::CellsMoved r = core::cells_move(cells_, (size_t) cs_, moves, stream_);
+    if (r == core::CellsMoved::Refused) return {model::Status::Refused, "mistral5: no room to move the cells"};
+    if (r == core::CellsMoved::Broken) return {model::Status::Error, "mistral5: cannot move the cells"};
     return {};
 }
 

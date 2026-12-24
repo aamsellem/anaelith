@@ -13,11 +13,17 @@ namespace basalt::core {
 
 constexpr size_t kCellsPage = 2u << 20;   ///< one copy stays inside a page of this size at both ends (the pool's smallest mapping)
 
+/// Refused: nothing was touched. Broken: some cells are moved.
+enum class CellsMoved { Done, Refused, Broken };
+
 /// Moves of (from, to, n) positions, in order in both and apart; the caller has backed every position.
 template <class Move>
-bool cells_move(uint8_t* base, size_t cs, const std::vector<Move>& moves, cudaStream_t st) {
+CellsMoved cells_move(uint8_t* base, size_t cs, const std::vector<Move>& moves, cudaStream_t st) {
     uint8_t* hop = nullptr;
-    if (cudaMalloc((void**) &hop, kCellsPage) != cudaSuccess) return false;
+    if (cudaMalloc((void**) &hop, kCellsPage) != cudaSuccess) {
+        (void) cudaGetLastError();   // the read that follows looks at it
+        return CellsMoved::Refused;
+    }
     bool ok = true;
     // through the hop buffer: a short move overlaps itself
     const auto piece = [&](uint8_t* to, const uint8_t* from, size_t n) {
@@ -49,7 +55,8 @@ bool cells_move(uint8_t* base, size_t cs, const std::vector<Move>& moves, cudaSt
         if (m.to < m.from) one(m);
     ok = cudaStreamSynchronize(st) == cudaSuccess && ok;
     cudaFree(hop);
-    return ok;
+    if (!ok) (void) cudaGetLastError();
+    return ok ? CellsMoved::Done : CellsMoved::Broken;
 }
 
 /// The cells of [pos, pos + n) to or from `host`.
@@ -57,7 +64,10 @@ inline bool cells_host(uint8_t* base, size_t cs, int64_t pos, int64_t n, uint8_t
     uint8_t* d = base + (size_t) pos * cs;
     for (size_t left = (size_t) n * cs; left > 0;) {
         const size_t k = std::min(left, kCellsPage - (size_t) d % kCellsPage);
-        if (cudaMemcpy(to_host ? host : d, to_host ? d : host, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        if (cudaMemcpy(to_host ? host : d, to_host ? d : host, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
         d += k, host += k, left -= k;
     }
     return true;

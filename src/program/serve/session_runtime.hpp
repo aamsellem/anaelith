@@ -102,6 +102,10 @@ public:
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;
     bool park_idle_slot(int b);
     bool can_splice() const override;
+    double splice_rate() const override { return splice_rules_of().rate; }
+    SpliceRules splice_rules_of() const;
+    SpliceDecision splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
+                             int64_t resume) const override;
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
     double next_park_due() const override;
@@ -367,7 +371,7 @@ private:
     Flow make_room() override;
     bool release_room() override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
-    bool splice_live() override;
+    bool splice_live(bool parked_one) override;
     int64_t user_turn_at() const override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

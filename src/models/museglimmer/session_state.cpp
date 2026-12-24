@@ -186,13 +186,24 @@ model::Result Session::cells_in(int64_t pos, int64_t n, const uint8_t* host) {
     return {};
 }
 
+model::Result Session::shift_state(int64_t from, int64_t to) {
+    if (from == to || to <= 0) return {};
+    const int64_t n = std::min<int64_t>({to, from, g_.window});
+    for (int l = 0; l < g_.n_layers; ++l)
+        if (g_.swa[(size_t) l]) ring_shift(caches_[(size_t) l], to - n, (int) n, to - from, m_.window_rope(), g_.shape(l), m_.layer_kv_type(l), stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: cannot turn the window keys"};
+    return {};
+}
+
 model::Result Session::move_cells(const std::vector<CellMove>& moves) {
     if (moves.empty()) return {};
     if (model::Result b = kv_back(moves.back().to + moves.back().n); !b.ok()) return b;
     size_t cs = 0;
     uint8_t* const base = splice_base(cs);
-    if (cudaStreamSynchronize(stream_) != cudaSuccess || !core::cells_move(base, cs, moves, stream_))
-        return {model::Status::Error, "museglimmer: cannot move the cells"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: cannot move the cells"};
+    const core::CellsMoved r = core::cells_move(base, cs, moves, stream_);
+    if (r == core::CellsMoved::Refused) return {model::Status::Refused, "museglimmer: no room to move the cells"};
+    if (r == core::CellsMoved::Broken) return {model::Status::Error, "museglimmer: cannot move the cells"};
     return {};
 }
 

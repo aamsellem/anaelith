@@ -204,15 +204,15 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     // a conversation joined again after a change in its middle: the global layers' cells hold no position and move; the window
-    // layers' rings hold rotated keys, so a state set down elsewhere is brought to its place by a window of tokens read again
+    // layers' rings hold keys rotated at their positions, which turn by the difference (shift_state)
     bool splices_cells() const override { return !m_.cut().split(); }
     size_t splice_bytes(int64_t n) const override;
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
-    int splice_run_up() const override { return g_.window + 256; }
-    bool splice_state_travels() const override { return false; }
-    double splice_read_rate() const override { return 4.0; }
+    int splice_window() const override { return g_.window; }
+    model::Result shift_state(int64_t from, int64_t to) override;
+    double splice_read_rate() const override { return 3.0; }
     bool opens_message(int32_t t) const override { return t == kStart; }
     int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const override {
         for (int64_t i = n - 2; i > from; --i)

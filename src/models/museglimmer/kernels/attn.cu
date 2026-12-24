@@ -259,6 +259,73 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     }
 }
 
+// ---- a conversation's stretch at another place: a ring's keys turned by the distance it moved, one warp a head and cell
+__global__ void __launch_bounds__(128) ring_shift_kernel(SegKv c, int64_t first, int n, int64_t delta, RopeTab t, LayerShape sh, KvType kt) {
+    const int lane = threadIdx.x & 31, head = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
+    if (head >= sh.n_kv || r >= n) return;
+    constexpr int H = kHeadDim / 2;
+    const int64_t cell = (first + r) % c.cap;
+    uint8_t* base = static_cast<uint8_t*>(c.k);
+    float x[D], other[D];
+    __half2* f16 = nullptr;
+    uint32_t* codes = nullptr;
+    __half* scale = nullptr;
+    if (kt == KvType::F16) {
+        f16 = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(c.cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
+        const float2 a = __half22float2(f16[0]), b = __half22float2(f16[1]);
+        x[0] = a.x, x[1] = a.y, x[2] = b.x, x[3] = b.y;
+    } else {
+        codes = reinterpret_cast<uint32_t*>(base + kv_elem(c.cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D);
+        const uint32_t w = *codes;
+        if (kt == KvType::I8) {
+            scale = reinterpret_cast<__half*>(base + kv_elem(c.cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim) +
+                    head * (kHeadDim / kKvGroup) + (lane >> 4);
+            const float sd = __half2float(*scale);
+#pragma unroll
+            for (int i = 0; i < D; ++i) x[i] = (float) (int8_t) (w >> (8 * i)) * sd;
+        } else {
+#pragma unroll
+            for (int i = 0; i < D; ++i) x[i] = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) ((w >> (8 * i)) & 0xffu), __NV_E4M3)));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < D; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+    const int64_t turn = delta < 0 ? -delta : delta;
+    const float2* lo_row = reinterpret_cast<const float2*>(t.lo) + (size_t) (turn & 255) * H;
+    const float2* hi_row = reinterpret_cast<const float2*>(t.hi) + (size_t) (turn >> 8) * H;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        const int d = (lane & 15) * D + i;
+        if (d >= sh.rot) continue;
+        const float2 a = hi_row[d], b = lo_row[d];
+        const float co = a.x * b.x - a.y * b.y, s0 = a.y * b.x + a.x * b.y, si = delta < 0 ? -s0 : s0;
+        x[i] = lane >= 16 ? x[i] * co + other[i] * si : x[i] * co - other[i] * si;
+    }
+    if (f16) {
+        f16[0] = __floats2half2_rn(x[0], x[1]);
+        f16[1] = __floats2half2_rn(x[2], x[3]);
+        return;
+    }
+    uint32_t w = 0;
+    if (kt == KvType::F8) {
+#pragma unroll
+        for (int i = 0; i < D; ++i) w |= (uint32_t) __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3) << (8 * i);
+        *codes = w;
+        return;
+    }
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const __half sh16 = __float2half_rn(amax / 127.0f);
+    const float sd = __half2float(sh16), inv = sd > 0.f ? 1.0f / sd : 0.f;
+#pragma unroll
+    for (int i = 0; i < D; ++i) w |= (uint32_t) (uint8_t) (int8_t) max(-127, min(127, __float2int_rn(x[i] * inv))) << (8 * i);
+    *codes = w;
+    if ((lane & 15) == 0) *scale = sh16;
+}
+
 void check_shape(const LayerShape& sh) {
     if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
         sh.rot < 0 || sh.rot > sh.hd / 2)
@@ -273,6 +340,14 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     const int items = p.sh.n_head + 2 * p.sh.n_kv;
     bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");
+}
+
+void ring_shift(const SegKv& c, int64_t first, int n, int64_t delta, const RopeTab& rope, const LayerShape& sh, KvType t, void* stream) {
+    if (n <= 0 || delta == 0) return;
+    check_shape(sh);
+    if (t == KvType::N4) throw std::invalid_argument("museglimmer ring_shift: no window layer keeps NVFP4 keys");
+    ring_shift_kernel<<<dim3((unsigned) ((sh.n_kv + 3) / 4), (unsigned) n), 128, 0, (cudaStream_t) stream>>>(c, first, n, delta, rope, sh, t);
+    check("ring_shift");
 }
 
 void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, float* hi) {

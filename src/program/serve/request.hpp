@@ -241,7 +241,9 @@ protected:
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
     /// A prompt that left the live conversation in its middle and holds what followed again: true when the live cells now are the
     /// prompt's up to `resume` (set, with from_live), nothing changed otherwise.
-    virtual bool splice_live() { return false; }
+    /// `parked_one`: it was taken from the RAM tier for this prompt.
+    virtual bool splice_live(bool parked_one) { (void) parked_one; return false; }
+    int64_t spliced_read = 0;   ///< tokens it read, before `resume`
     /// Where the last user's turn opens past `resume`, for a checkpoint there (-1: none): what a client changes most is what comes after.
     virtual int64_t user_turn_at() const { return -1; }
     virtual bool restore_begin() { return true; }

@@ -450,8 +450,10 @@ public:
     virtual size_t splice_bytes(int64_t n) const { return cells_bytes(n); }
     /// The tokens before a change whose reading brings another place's running state to this one.
     virtual int splice_run_up() const { return 512; }
-    /// Whether a running state may be set down at another position than its own (false: it holds positions, and a run-up follows).
-    virtual bool splice_state_travels() const { return true; }
+    /// The tokens a running state holds as they were (a sliding window's ring), beside what it remembers of all before them.
+    virtual int splice_window() const { return 0; }
+    /// The running state just restored at position `to` was made at `from`: what it holds of positions follows.
+    virtual Result shift_state(int64_t from, int64_t to) { (void) from; (void) to; return {}; }
     /// Prompt tokens a millisecond, about: what a read costs.
     virtual double splice_read_rate() const { return 7.0; }
     /// Whether a token opens a message of the chat format (a system prompt, a user's turn, a reply, a tool's result).
