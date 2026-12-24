@@ -245,6 +245,8 @@ protected:
     virtual bool splice_live(bool parked_one) { (void) parked_one; return false; }
     bool splice_broke = false;  ///< a slot's window failed beside its reads: the engine ends as after any failed window
     int64_t spliced_read = 0;   ///< tokens it read, before `resume`
+    /// While on, a read's buffers stay between its parts (ModelSession::hold_prompt).
+    virtual void hold_reads(bool on) { (void) on; }
     /// Where the last user's turn opens past `resume`, for a checkpoint there (-1: none): what a client changes most is what comes after.
     virtual int64_t user_turn_at() const { return -1; }
     virtual bool restore_begin() { return true; }

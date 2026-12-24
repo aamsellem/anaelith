@@ -50,6 +50,21 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
 /// prompt again.
 constexpr size_t kSlotCheckpoints = 3;
 
+/// The states a chain keeps along its conversation for a model that joins changed prompts (program/splice_plan.hpp), beside the
+/// others, and the tokens between two as a read takes them.
+constexpr size_t kRungs = 8;
+constexpr int64_t kRungEvery = 49152;
+
+/// The rung to drop once there are too many: the one whose neighbours are closest, so the ones left stay spread out (`at`: their
+/// positions, ascending; two or more).
+inline size_t rung_victim(const std::vector<int64_t>& at) {
+    size_t v = 0;
+    int64_t least = INT64_MAX;
+    for (size_t i = 0; i + 1 < at.size(); ++i)   // never the last
+        if (const int64_t gap = at[i + 1] - (i > 0 ? at[i - 1] : 0); gap < least) least = gap, v = i;
+    return v;
+}
+
 /// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
 /// solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
 /// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, kSlotCheckpoints in

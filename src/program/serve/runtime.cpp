@@ -455,15 +455,53 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
     return false;
 }
 
+// A conversation that grew turn by turn has no strides: of its turn ends about to go, one every half stride stays as a rung.
+void Runtime::promote_rungs(std::vector<ConvCheckpoint>& chain) {
+    if (rungs() <= 0 || chain.size() < 4) return;
+    std::vector<size_t> on(chain.size());
+    for (size_t i = 0; i < on.size(); ++i) on[i] = i;
+    std::sort(on.begin(), on.end(), [&](size_t a, size_t b) { return chain[a].ids.size() < chain[b].ids.size(); });
+    int64_t last = 0;
+    for (size_t k = 0; k + 2 < on.size(); ++k) {   // the two latest are turns still
+        ConvCheckpoint& c = chain[on[k]];
+        const int64_t p = (int64_t) c.ids.size();
+        if (k > 0 && !c.rung && !c.settle && c.imgs.empty() && p - last >= basalt::program::conv_cache::kRungEvery / 2) c.rung = true;
+        if (c.rung || k == 0) last = p;
+    }
+    thin_rungs(chain);
+}
+
+void Runtime::thin_rungs(std::vector<ConvCheckpoint>& chain) {
+    for (;;) {
+        std::vector<std::pair<int64_t, size_t>> on;
+        for (size_t i = 0; i < chain.size(); ++i)
+            if (chain[i].rung) on.push_back({(int64_t) chain[i].ids.size(), i});
+        if ((int) on.size() <= rungs()) return;
+        std::sort(on.begin(), on.end());
+        std::vector<int64_t> at;
+        for (const auto& r : on) at.push_back(r.first);
+        const size_t victim = on[basalt::program::conv_cache::rung_victim(at)].second;
+        if (ckd_inflight(chain[victim].state_a.data())) {
+            ckd_finish();
+            continue;
+        }
+        chain.erase(chain.begin() + (std::ptrdiff_t) victim);
+    }
+}
+
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.stale = std::max(c.stale, live_stale);   // a state read on from a spliced one has read what that one has
     c.used = ++check_clock;
     checks.push_back(std::move(c));
-    while ((int) checks.size() > o.prompt_cache) {
-        std::vector<uint64_t> stamps;
-        stamps.reserve(checks.size());
-        for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
+    promote_rungs(checks);
+    if (rungs() > 0) thin_rungs(checks);
+    for (;;) {
+        std::vector<uint64_t> stamps;   // the rungs have a limit of their own
+        std::vector<size_t> at;
+        for (size_t i = 0; i < checks.size(); ++i)
+            if (!checks[i].rung) stamps.push_back(checks[i].used), at.push_back(i);
+        if ((int) stamps.size() <= o.prompt_cache) break;
+        const size_t victim = at[basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache)];
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
@@ -584,8 +622,10 @@ bool Runtime::slot_turn_checkpoint(int b) {
     if (sl.pend_anchor)
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
+    promote_rungs(sl.checks);
     const bool has_settle = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.settle; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_settle ? 1 : 0) + (has_media_prefix ? 1 : 0) +
+    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_settle ? 1 : 0) +
+                        (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.rung; }) + (has_media_prefix ? 1 : 0) +
                         (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
@@ -622,7 +662,7 @@ void Runtime::trim_check_pool() {
             }
             held += chains[i]->size();
         }
-        const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
+        const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache + rungs(), o.batch);
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
         const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
         std::vector<ConvCheckpoint>& ch = *chains[chain];

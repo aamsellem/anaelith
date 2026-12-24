@@ -97,6 +97,7 @@ struct SpliceRules {
     double rate = 7000.0;      ///< prompt tokens a second
     double a_read = 0.25;      ///< seconds a read of its own costs beside its tokens
     double gain = 1.0;         ///< seconds a splice saves at least
+    int64_t head = 512;        ///< tokens read again from the start for a state, where the conversation has none before a change
     double stale = 0.5;        ///< the replaced tokens the state may have read, over the prompt's: past it the prompt is read whole
 };
 
@@ -144,7 +145,7 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     if (plan.empty()) return d;   // a prompt that only leaves the conversation: read from the last state both share
     const std::vector<SpliceKeep> same = plan;   // before what is read again for its surroundings
     // what both start with, past the last checkpoint: its cells are in place, only the running state at its end is missing
-    d.in_place = resume > 0 && d.prefix - resume >= r.least;
+    d.in_place = d.prefix - resume >= std::max(r.least, 2 * r.head);
     if (d.in_place) plan.insert(plan.begin(), SpliceKeep{resume, resume, d.prefix - resume});
     // The tokens behind a change were read with the old text beside them. A changed message is read again whole, from the token that
     // opens it to the one that opens the next; a long one (a system prompt with its tools) for run_out tokens past the change.
@@ -202,6 +203,7 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     d.stale += std::max<int64_t>(0, d.end_from - still);
     // each change costs a read of its own: only where that beats one long read
     d.cost = 0.03 + 0.05 * (double) d.kept / 200000.0;
+    if (d.in_place && resume == 0) d.cost += r.a_read + (double) r.head / r.rate;
     for (size_t i = 0; i < plan.size(); ++i) {
         const int64_t gap = i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + r.run_up : d.in_place ? 0 : plan[i].to - resume;
         if (gap > 0) d.cost += r.a_read + (double) gap / r.rate;
@@ -212,6 +214,35 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     else if ((double) (d.end - still) > r.stale * (double) n) d.why = "too much of the prompt is new to the memory";
     else d.ok = true;
     return d;
+}
+
+/// The runs of tokens that differ between a[0..na) and b[0..nb), as changes at (a0, b0) on: a longest common subsequence, so at most
+/// kMost tokens a side past the shared ends (false: longer).
+inline bool splice_runs(const int32_t* a, int64_t na, const int32_t* b, int64_t nb, std::vector<SpliceChange>& out) {
+    constexpr int64_t kMost = 1500;
+    int64_t at = 0;
+    while (at < na && at < nb && a[at] == b[at]) ++at;
+    while (na > at && nb > at && a[na - 1] == b[nb - 1]) --na, --nb;
+    const int64_t x = na - at, y = nb - at;
+    if (x > kMost || y > kMost) return false;
+    std::vector<uint16_t> len((size_t) ((x + 1) * (y + 1)), 0);   // [i][j]: the longest common subsequence of a[i..] and b[j..]
+    const auto L = [&](int64_t i, int64_t j) -> uint16_t& { return len[(size_t) (i * (y + 1) + j)]; };
+    for (int64_t i = x; i-- > 0;)
+        for (int64_t j = y; j-- > 0;) L(i, j) = a[at + i] == b[at + j] ? (uint16_t) (L(i + 1, j + 1) + 1) : std::max(L(i + 1, j), L(i, j + 1));
+    for (int64_t i = 0, j = 0; i < x || j < y;) {
+        if (i < x && j < y && a[at + i] == b[at + j]) {
+            ++i, ++j;
+            continue;
+        }
+        SpliceChange c{at + i, 0, at + j, 0};
+        while ((i < x || j < y) && !(i < x && j < y && a[at + i] == b[at + j])) {
+            if (j >= y || (i < x && L(i + 1, j) >= L(i, j + 1))) ++i;
+            else ++j;
+        }
+        c.b = at + i, c.d = at + j;
+        out.push_back(c);
+    }
+    return true;
 }
 
 /// Whether a changed place in a system prompt is a clock's or an identifier's: digits, what stands between them, the words of a date, and

@@ -277,6 +277,7 @@ struct ConversationCheckpoint {
     /// Tokens this state has read that its conversation no longer holds (a splice, program/splice_plan.hpp); > 0 also names a state that
     /// is not the one a whole read gives.
     int64_t stale = 0;
+    bool rung = false;     ///< one of the states kept along a long read, where a prompt changed in its middle is read on from
     bool settle = false;   ///< where a read at rest stands (session_settle.cpp), gone once it is past
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.

@@ -204,6 +204,7 @@ Flow Request::complete() {
                             sl.bias = req_bias_present ? req_bias : std::vector<float>{};
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
+            runtime_.promote_rungs(runtime_.checks);
             select_slot_checkpoints(runtime_.checks, runtime_.live,
                                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                                         return basalt::core::conversation_ids_equal(a, n_ids, b);

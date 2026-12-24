@@ -121,7 +121,7 @@ Flow Request::read_prompt() {
     user_at = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? user_turn_at() : -1;
     std::vector<int64_t> stops{root_at, document_at, user_at, media_prefix_at, media_at, turn_at, n - 1};
     // unset, a model that joins a changed conversation keeps a few states along it: one inside a kept stretch is where the join ends
-    const int64_t every = runtime_.o.prompt_cache_stride < 0 && runtime_.can_splice() ? 98304 : runtime_.o.prompt_cache_stride;
+    const int64_t every = runtime_.o.prompt_cache_stride < 0 && runtime_.can_splice() ? basalt::program::conv_cache::kRungEvery : runtime_.o.prompt_cache_stride;
     if (const int64_t stride = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? every : 0; stride > 0) {
         constexpr int64_t kStrideChunk = 4096, kStrideTail = 512, kStrideLeast = 32768;
         const auto add = [&](int64_t p, int64_t clear) {
@@ -133,13 +133,22 @@ Flow Request::read_prompt() {
         };
         const int64_t tail = read_from + (n - 1 - kStrideTail - read_from) / kStrideChunk * kStrideChunk;
         if (n - 1 - read_from >= kStrideLeast) add(tail, kStrideChunk / 2);
-        for (int64_t p = read_from + stride; p < n - 1 && n - 1 - read_from >= kStrideLeast; p += stride) add(p, stride / 2);
+        // from the last stop before the long stretch, so the strides are whole passes of the read
+        const int64_t base = std::max({read_from, root_at < n / 4 ? root_at : (int64_t) -1, document_at < n / 4 ? document_at : (int64_t) -1});
+        for (int64_t p = base + stride; p < n - 1 && n - 1 - read_from >= kStrideLeast; p += stride) add(p, stride / 2);
         std::sort(stride_at.begin(), stride_at.end());
         stops.insert(stops.end(), stride_at.begin(), stride_at.end());
         std::sort(stops.begin(), stops.end());
     }
+    // the stops along the way cost a state each, not the read's buffers again; the last part gives them back
+    struct Hold {
+        Request& r;
+        ~Hold() { r.hold_reads(false); }
+    } hold{*this};
+    const int64_t last_stop = stops.empty() ? 0 : *std::max_element(stops.begin(), stops.end());
     for (const int64_t to : stops) {
         if (to <= at) continue;
+        hold_reads(to < last_stop);
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};
         const int64_t begin = at;
