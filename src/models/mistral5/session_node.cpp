@@ -575,14 +575,21 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
         int n = std::min(PromptPath::kMaxChunk, n_tokens - t0);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         node_at_ = at;
+        const auto t_run = std::chrono::steady_clock::now();
         if (!prefill_step(tokens ? tokens + t0 : nullptr, embeds ? embeds + (size_t) t0 * E : nullptr, n, at, windows, err))
             return {model::Status::Error, "mistral5: " + err};
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+        const double run_ms = ms_since(t_run);
+        const auto t_wait = std::chrono::steady_clock::now();
         if (pending)
             if (model::Result a = wait(); !a.ok()) return a;
+        const double wait_ms = ms_since(t_wait);
+        const auto t_send = std::chrono::steady_clock::now();
         const NodeStep st{0, n, at};
         const platform::LinkPart parts[2] = {{&st, sizeof st}, {m_.node_rows(), (size_t) n * kStreams * E * 4}};
         if (!l->send_parts(kNodeStep, parts, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
+        basalt::log::info("basalt node", "prompt piece: %d rows at %lld: run %.0f ms, the worker waited for %.0f, sent in %.0f", n, (long long) at,
+                          run_ms, wait_ms, ms_since(t_send));
         pending = true;
         if (tokens) hist_.insert(hist_.end(), tokens + t0, tokens + t0 + n);
         else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
@@ -789,7 +796,9 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             err = "a malformed piece of a read";
             return false;
         }
+        const auto t_in = std::chrono::steady_clock::now();
         if (!body(m_.node_rows(), (size_t) h.rows * kStreams * E * 4)) return false;
+        const double in_ms = ms_since(t_in);
         const auto t0 = std::chrono::steady_clock::now();
         node_at_ = h.pos0;
         std::string e;
@@ -813,6 +822,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             e = "the prompt failed";
         }
         const model::Result res = ok ? model::Result{} : model::Result{model::Status::Error, "mistral5: " + e};
+        basalt::log::info("basalt node", "prompt piece: %d rows at %lld: received in %.0f ms, run %.0f", h.rows, (long long) h.pos0, in_ms, ms_since(t0));
         return send_ack(l, res, ms_since(t0), err);
     }
     case kNodePrefillEnd: {

@@ -1086,6 +1086,7 @@ void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, c
         const void* const* blobs = up_ptrs_ + (size_t) l * NE + e0;
         mx::plan_blocks(eb_.bounds + e0, nb, eb_.blk, st);
         bk::exl3_dequant_gu_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
+        if (mark) mark(14);
         mx::Product up;
         up.base = x3_w_;
         up.stride = bk::exl3_mxfp8_matrix_bytes(F, LT);
@@ -1102,7 +1103,9 @@ void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, c
         up.relu2_rows = max_pairs;
         up.relu2_cap = g.clamp;
         mx::run(up, st);
+        if (mark) mark(3);
         bk::exl3_dequant_down_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
+        if (mark) mark(14);
         mx::Product dn;
         dn.base = x3_w_;
         dn.stride = bk::exl3_mxfp8_matrix_bytes(LT, F);
@@ -1118,6 +1121,7 @@ void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, c
         dn.dst = out;
         dn.ld_dst = LT;
         mx::run(dn, st);
+        if (mark) mark(3);
     }
 }
 
@@ -1125,12 +1129,14 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (mark) mark(12);
     lat_f32_ = lat;   // anaelith: MMQ layers read the float rows they gather
     if (staging_ && routed_) {
         ask(lat, ids, rows, st);
         return experts_routed(l, rows, out, st);
     }
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    if (mark) mark(13);
     // anaelith: MMQ layers wait on the host while they run (bounds and tables read back), so the next layer's copies go
     // out before them, into the other half of the staging, or they would start only once this layer is done
     const bool host_paced = !exl3_layer(l) && m_.expert_layout(l).up_type != kTypeMxfp4;

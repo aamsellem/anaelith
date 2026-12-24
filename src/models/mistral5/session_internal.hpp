@@ -401,8 +401,9 @@ private:
     // BASALT_PROMPT_PROF=1: a prompt chunk's time by part (GDP mixer, sparse attention, dense MLP, routed experts, shared
     // expert), measured with events around each, logged at the read's end
     // gdp's products in, attention, mlp, experts, shared, head, gdp's recurrence, gdp's gate and out; a prompt's also: the
-    // streams' reads and writes, gdp's convolution, attention's products and keys, its selection
-    double prof_ms_[12] = {};
+    // streams' reads and writes, gdp's convolution, attention's products and keys, its selection, the router and the
+    // latent rows, the wait for the experts' copies, the EXL3 experts decoded
+    double prof_ms_[15] = {};
     bool prof_prompt_ = false;   // inside a profiled prompt chunk
     uint64_t prof_windows_ = 0;
     static bool window_prof();   // BASALT_WINDOW_PROF=1: a decode window's time by part, logged every 500 windows
