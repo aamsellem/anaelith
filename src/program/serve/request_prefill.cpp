@@ -134,7 +134,9 @@ Flow Request::read_prompt() {
         const int64_t tail = read_from + (n - 1 - kStrideTail - read_from) / kStrideChunk * kStrideChunk;
         if (n - 1 - read_from >= kStrideLeast) add(tail, kStrideChunk / 2);
         // from the last stop before the long stretch, so the strides are whole passes of the read
-        const int64_t base = std::max({read_from, root_at < n / 4 ? root_at : (int64_t) -1, document_at < n / 4 ? document_at : (int64_t) -1});
+        // (a set stride counts from where the read begins, on the model's chunks)
+        const int64_t base = runtime_.o.prompt_cache_stride >= 0 ? read_from
+                                 : std::max({read_from, root_at < n / 4 ? root_at : (int64_t) -1, document_at < n / 4 ? document_at : (int64_t) -1});
         const int64_t after = runtime_.o.prompt_cache_stride < 0 ? 16384 : 0;   // one close to the end would only cut the read's last pass
         for (int64_t p = base + stride; p < n - 1 - after && n - 1 - read_from >= kStrideLeast; p += stride) add(p, stride / 2);
         std::sort(stride_at.begin(), stride_at.end());

@@ -34,12 +34,21 @@ SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const
         bool clock = d.prefix >= nh && d.prefix >= np;
         if (!clock && splice_runs(held.data(), nh, prompt.data(), np, runs)) {
             clock = true;
-            for (const SpliceChange& c : runs) {
-                std::string was, now;
-                for (int64_t i = c.a; i < c.b; ++i) was += token_bytes(held[(size_t) i]);
-                for (int64_t i = c.c; i < c.d; ++i) now += token_bytes(prompt[(size_t) i]);
-                clock = clock && c.b - c.a <= 96 && c.d - c.c <= 96 && splice_clock_text(was) && splice_clock_text(now);
-            }
+            const auto stamp = [&](const std::vector<int32_t>& t, int64_t a, int64_t b, int64_t end) {   // t[a, b) in its line
+                int64_t lo = a, hi = b;
+                while (lo > 0 && a - lo < 48 && token_bytes(t[(size_t) lo - 1]).find('\n') == std::string_view::npos) --lo;
+                while (hi < end && hi - b < 48 && token_bytes(t[(size_t) hi]).find('\n') == std::string_view::npos) ++hi;
+                std::string line;
+                size_t x = 0, y = 0;
+                for (int64_t i = lo; i <= hi; ++i) {
+                    if (i == a) x = line.size();
+                    if (i == b) y = line.size();
+                    if (i < hi) line += token_bytes(t[(size_t) i]);
+                }
+                return splice_clock_text(line, x, y);
+            };
+            for (const SpliceChange& c : runs)
+                clock = clock && c.b - c.a <= 96 && c.d - c.c <= 96 && stamp(held, c.a, c.b, nh) && stamp(prompt, c.c, c.d, np);
         }
         if (!clock) d.ok = false, d.why = "the system prompt changed";
     }
@@ -48,7 +57,9 @@ SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const
 
 int64_t SessionRequest::user_turn_at() const {
     if (!rt_.can_splice()) return -1;
-    return rt_.session().last_user_turn(ids.data(), n, read_from);
+    const int64_t at = rt_.session().last_user_turn(ids.data(), n, read_from);
+    // where the first one opens every chat of this system prompt begins: no turn end of this one (root_at keeps a long one)
+    return at >= 0 && at == rt_.session().first_user_turn(ids32.data(), n) ? -1 : at;
 }
 
 bool SessionRequest::splice_live(bool parked_one) {
@@ -68,12 +79,13 @@ bool SessionRequest::splice_live(bool parked_one) {
     const SpliceRules rules = rt_.splice_rules_of();
     constexpr int64_t kNear = 4096;
     // a conversation of which this prompt takes a part goes on elsewhere: it is parked first
-    if (!parked_one && d.takes_part(L)) {
-        if (!runtime_.park_current(0, 1)) return false;   // 1: its checkpoints are copied, not handed over
-        bool kept = false;
-        runtime_.conversations->each_live_ids(want_cvec, [&](const std::vector<int32_t>& h) { kept = kept || h == held; });
-        if (!kept) return false;
-    }
+    // and so is one whose joining takes long: a stop on the way leaves its cells half moved
+    const bool part = d.takes_part(L, runtime_.conversations->enabled()), lengthy = d.cost > 3.0;
+    if (!parked_one && (part || lengthy) && !runtime_.park_current(0, 1)) return false;   // 1: its checkpoints are copied, not handed over
+    bool kept = false;
+    if (part || lengthy) runtime_.conversations->each_live_ids(want_cvec, [&](const std::vector<int32_t>& h) { kept = kept || h == held; });
+    if (!parked_one && part && !kept) return false;
+    const bool may_stop = lengthy && kept;   // with no copy anywhere it runs to its end and keeps the conversation
     int64_t to_read = 0;
     for (size_t i = 0; i < plan.size(); ++i) to_read += i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + rules.run_up : d.in_place ? 0 : plan[i].to - resume;
     if (!rt_.pool_yield_read(rt_.active_slot(), to_read)) return false;   // the read's buffers: idle conversations leave the card first
@@ -129,7 +141,7 @@ bool SessionRequest::splice_live(bool parked_one) {
             p.tokens = ids32.data() + a, p.n_tokens = (int) (e - a), p.total_tokens = p.n_tokens, p.pos = a;
             p.progress = [](int) { basalt::core::progress_beat(); };
             p.live = [](int) { basalt::core::progress_beat(); };
-            if (d.cost > 3.0) p.stop = [this] { return runtime_.halted(); };   // a short one runs to its end and keeps the conversation
+            if (may_stop) p.stop = [this] { return runtime_.halted(); };
             p.others = grid > 0;
             const bool beside = grid > 0 && e - a >= s.prefill_beside_rows();
             bool failed = false;
@@ -137,7 +149,7 @@ bool SessionRequest::splice_live(bool parked_one) {
             if (failed) splice_broke = true;
             if (failed) return bad("a window beside the read failed");
             if (!r.ok()) return r;
-            if (d.cost > 3.0 && runtime_.halted()) return bad("stopped");
+            if (may_stop && runtime_.halted()) return bad("stopped");
             if (grid > 0 && !beside && rt_.read_window_ready() && !rt_.next_batch_window()) {
                 splice_broke = true;
                 return bad("a window between two reads failed");
@@ -167,7 +179,9 @@ bool SessionRequest::splice_live(bool parked_one) {
             explicit Hold(basalt::model::ModelSession& x) : s(x) { s.hold_prompt(true); }
             ~Hold() { s.hold_prompt(false); }
         } const hold(s);
-        if (resume == 0 && d.in_place) {   // no state before the change: one from the conversation's first tokens, whose cells come out the same
+        // the first change opens inside those first tokens: they are read once, with it
+        const bool from_start = resume == 0 && d.in_place && plan[0].to + plan[0].len < rules.head;
+        if (resume == 0 && d.in_place && !from_start) {   // no state before the change: one from the conversation's first tokens, whose cells come out the same
             if (const auto r = read_at(0, rules.head); !r.ok()) return fail(r.message);
             if (const auto r = rt_.save_running_now(prev, rules.head); !r.ok()) return fail(r.message);
             prev_at = rules.head, again += rules.head;
@@ -175,24 +189,26 @@ bool SessionRequest::splice_live(bool parked_one) {
         for (size_t i = d.in_place ? 1 : 0; i < plan.size(); ++i) {
             const SpliceKeep& k = plan[i];
             int64_t stop = resume, p = resume;   // the gap's first token, and where the reading starts
+            const bool zero = i == 1 && from_start;
             if (i > 0) {
                 // a change past a stretch: from a state the conversation had inside it, close before its end, else from the latest one
                 // that has read this prompt, brought here by the run_up tokens before the change
                 const SpliceKeep& b = plan[i - 1];
                 const bool own = i == 1 && d.in_place;   // the shared start: every state in it is this prompt's
                 stop = b.to + b.len;
-                const ConvCheckpoint* c = check_at(b.from + (own ? 0 : std::max<int64_t>(rules.window, 1)), b.from + b.len);
+                const ConvCheckpoint* c = zero ? nullptr : check_at(b.from + (own ? 0 : std::max<int64_t>(rules.window, 1)), b.from + b.len);
                 if (c && b.from + b.len - (int64_t) c->ids.size() > kNear) c = nullptr;
-                p = c ? b.to + ((int64_t) c->ids.size() - b.from) : std::max<int64_t>(b.to, stop - rules.run_up);
-                if (!c && own && p < prev_at) p = std::min(prev_at, stop);   // the state from the start is this prompt's own at its place
-                if (const auto r = set_state(c ? c->state_a : prev, c ? (int64_t) c->ids.size() : prev_at, p); !r.ok()) return fail(r.message);
+                p = zero ? 0 : c ? b.to + ((int64_t) c->ids.size() - b.from) : std::max<int64_t>(b.to, stop - rules.run_up);
+                if (!zero && !c && own && p < prev_at) p = prev_at;   // the state from the start is this prompt's own at its place
+                if (!zero)   // from 0 the first read clears the state
+                    if (const auto r = set_state(c ? c->state_a : prev, c ? (int64_t) c->ids.size() : prev_at, p); !r.ok()) return fail(r.message);
             } else if (resume > 0) {
                 if (const auto r = set_state(prev, prev_at, resume); !r.ok()) return fail(r.message);
             }   // from 0 the first read clears the state
             if (k.to == p) continue;
             // the run-up's own cells stay the ones their first read left, with the one before it (a drafter's row writes there)
             const int64_t keep_from = std::max<int64_t>(0, p - 1);
-            std::vector<uint8_t> own_cells(stop > p ? s.splice_bytes(stop - keep_from) : 0);
+            std::vector<uint8_t> own_cells(stop > p && !zero ? s.splice_bytes(stop - keep_from) : 0);
             if (!own_cells.empty())
                 if (const auto r = s.cells_out(keep_from, stop - keep_from, own_cells.data()); !r.ok()) return fail(r.message);
             if (const auto r = read_at(p, k.to); !r.ok()) return fail(r.message);

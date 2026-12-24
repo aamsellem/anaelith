@@ -60,6 +60,11 @@ bool SessionRuntime::settle_piece(int b) {
     // checkpoints a request left aside in slot 0's own chain are not on this conversation's way: the spliced ones go
     if (b == 0 && &chain != &checks)
         checks.erase(std::remove_if(checks.begin(), checks.end(), [](const ConvCheckpoint& c) { return c.stale > 0; }), checks.end());
+    // a read that gave way in slot 0 left a second copy of this chain there: its spliced ones go, they are made again in `checks`
+    if (b == 0 && &chain == &checks && bs[0].cached) {
+        auto& twin = bs[0].checks;
+        twin.erase(std::remove_if(twin.begin(), twin.end(), [](const ConvCheckpoint& c) { return c.stale > 0; }), twin.end());
+    }
     int64_t from = 0, stop = L, due = L + 1;
     const ConvCheckpoint* exact = nullptr;
     for (const ConvCheckpoint& c : chain)
@@ -123,7 +128,7 @@ bool SessionRuntime::settle_piece(int b) {
     if (stop == L) {   // the session stands at its end, all of it read
         s.hold_drafter(false);
         if (idle_is_live(b)) live_stale = 0;
-        else bs[(size_t) b].stale = 0;
+        bs[(size_t) b].stale = 0;
         log::info("basalt serve", "at rest: the spliced conversation of %lld tokens was read again (%lld tokens in %.1f s): its memory is a whole read's",
                   (long long) L, (long long) settle_tokens_, settle_ms_ / 1000.0);
         settle_tokens_ = 0, settle_ms_ = 0, settle_rate_ = 0;

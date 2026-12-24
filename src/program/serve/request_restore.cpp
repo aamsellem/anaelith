@@ -249,7 +249,7 @@ Flow Request::restore() {
                 for (const ConvCheckpoint& c : chain)
                     if ((int64_t) c.ids.size() > from && starts_with(c.ids, c.imgs)) from = (int64_t) c.ids.size();
                 if (const SpliceDecision d = runtime_.splice_of(held, chain, ids32, from, end.stale); d.ok && left(d) + 0.5 < best)
-                    best = left(d), index = i, whole = (int64_t) held.size(), live_one = false, splice_lends = d.takes_part((int64_t) held.size());
+                    best = left(d), index = i, whole = (int64_t) held.size(), live_one = false, splice_lends = d.takes_part((int64_t) held.size(), true) || d.cost > 3.0;
             });
             if (whole > 0) {
                 parked = {index, whole, true};
@@ -555,8 +555,15 @@ Flow Request::restore() {
         resume = 0, from_live = false;
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) resume = (int64_t) c.ids.size();
-        (void) splice_live(true);
+        const bool joined = splice_live(true);
         if (splice_broke) return Flow::error;
+        if (!joined && !incoming_lent && !runtime_.live.empty()) {   // nothing was moved: it goes back to the cache as it came
+            runtime_.live_ok = true;
+            if (!runtime_.park_current(0, resume)) {
+                std::printf("ERR %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+        }
     }
     runtime_.release_park_heap();
     runtime_.ckd_finish();
