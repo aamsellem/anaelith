@@ -439,7 +439,6 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-#include "sdsa_panels.cuh"
 
 // ---- anaelith: the indexer scores of H heads (Flash: 8), the kernels before upstream's 4-head rewrite -------------------
 // A 16-row MMA tile holds 16 / H rows of H heads, row-major (row, head); Nano (4 heads) takes upstream's kernels above.
