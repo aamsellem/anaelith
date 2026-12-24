@@ -196,10 +196,10 @@ public:
     bool splices_cells() const override { return !worker(); }   // (a worker's cells move as its master says)
     int splice_few() const override { return dear_reads() ? chunk_from() : 320; }   // chunk_from(): a routed read of fewer costs no more
     int splice_run_up() const override { return 192; }
-    // Flash on two Olares Ones: 1,120 tokens read in 5.2 s, 8,000 in 7.9, 30,000 in 22, 60,000 in 37; windows of kRows rows 385 tokens a
-    // second; a state or a few hundred cells set down or saved cross the link in some 20 ms
-    double splice_read_rate() const override { return dear_reads() ? 1.8 : 7.0; }
-    SpliceCosts splice_costs() const override { return dear_reads() ? SpliceCosts{4.5, 0.15, 0.0026} : SpliceCosts{}; }
+    // Flash on two Olares Ones, joined conversations of 40,000 tokens: a read of 3,250 tokens in 5.5 s, one of 40,000 in 31; row by row 50
+    // tokens in 0.6 s and 363 in 2.5, the states and cells that cross the link with them
+    double splice_read_rate() const override { return dear_reads() ? 1.5 : 7.0; }
+    SpliceCosts splice_costs() const override { return dear_reads() ? SpliceCosts{4.0, 0.3, 0.0065} : SpliceCosts{}; }
     size_t splice_bytes(int64_t n) const override { return (size_t) n * (size_t) (cs_ + (master() ? worker_cells_ : 0)); }
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
