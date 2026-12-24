@@ -4,16 +4,20 @@
 
 anaelith is a local inference engine for large mixture-of-experts models on NVIDIA Blackwell. It was built and tuned,
 benchmark after benchmark, on one machine: the Olares One, a mini PC with an RTX 5090 Laptop GPU (24 GB), a Core Ultra 9
-275HX and 96 GB of DDR5. A 95-billion-parameter model writes code there at 172 tokens/s. Two of them joined by a single
+275HX and 96 GB of DDR5. A 95-billion-parameter model writes code there at 212 tokens/s, and takes a 199,000-token
+conversation up again in 0.2 s when the clock in its system prompt has moved. Two such machines joined by a single
 Thunderbolt cable run a 299 GB model at 51 to 69 tokens/s.
 
 | On the Olares One | Speed |
 |---|---|
 | **Qwen4-35B-A3B**, code | **453 tokens/s** |
 | Qwen4-35B-A3B, 200,000 tokens into a conversation | 163 to 190 tokens/s |
-| **Mistral 5 Nano** (NemoChonk, 95B), long code answer | **172 tokens/s** |
-| Mistral 5 Nano, editing a file | 450 to 560 tokens/s |
-| Mistral 5 Nano, reading a 239,000-token prompt | 45 s |
+| **Mistral 5 Nano** (NemoChonk, 95B), long code answer | **212 tokens/s** |
+| Mistral 5 Nano, rewriting a file | 720 tokens/s |
+| Mistral 5 Nano, reading a 193,000-token prompt | 25 s |
+| **The clock moves in a 199,000-token conversation** (Mistral 5 Nano) | **0.2 s to the first word** (26 s reading it again) |
+| **Muse Glimmer 1.5** (30B), long code answer | **287 tokens/s** |
+| Muse Glimmer 1.5, the clock moves in a 196,000-token conversation | 0.2 s to the first word (77 s reading it again) |
 | Qwen3.8-27B, 242,000 tokens into a conversation | 77 tokens/s (8.2 reading the whole cache) |
 | **DeepSeek-V4.1-Flash** (299 GB) on **two** Ones, chat | **51 to 69 tokens/s** (11 on one) |
 | DeepSeek-V4.1-Flash on two Ones, a one-million-token conversation | set aside and resumed in 1.4 s |
@@ -23,6 +27,7 @@ Every number on this page was measured on that hardware, through the API a clien
 ## Contents
 
 - [Why anaelith](#why-anaelith)
+- [Change the middle, keep the rest](#change-the-middle-keep-the-rest)
 - [Mistral 5, from day one](#mistral-5-from-day-one)
 - [Two machines, one model](#two-machines-one-model)
 - [Long conversations on a 24 GB card](#long-conversations-on-a-24-gb-card)
@@ -38,14 +43,45 @@ Every number on this page was measured on that hardware, through the API a clien
   95-billion-parameter models at more than 150 tokens/s.
 - **Two machines, one model.** A model too big for one box is split by layers over two, joined by Thunderbolt. Each
   machine holds its own half in its own VRAM and RAM, and the server behaves exactly as on one machine.
-- **Context that holds.** 256K tokens by default on the Market apps, up to a million on DeepSeek, with a speed that stays
-  high deep into the conversation.
+- **Context that holds.** Up to a million tokens, with a speed that stays high deep into the conversation, and a long
+  conversation that is not read again because something changed in its middle.
 - **Speculative decoding everywhere.** The models' own MTP drafters, DFlash 2 block drafters, and drafts copied straight
   from the conversation in windows of up to 16 tokens.
 - **Drop-in API.** OpenAI and Anthropic endpoints, streaming, tool calls, reasoning effort, images on the models that
   read them.
 - **Measured, not promised.** Each change ships with its numbers on the target machine, and what did not pay off is
   written down too ([docs/one-notes.md](docs/one-notes.md)).
+
+## Change the middle, keep the rest
+
+Agents change the past of a conversation all the time: the clock in the system prompt moves, an old tool result is cleared, a
+file is sent again in its new version. A prefix cache keeps what comes before the change, and everything after it is read again.
+
+anaelith keeps what follows too. The long memory of Mistral 5 Nano and of Muse Glimmer 1.5 holds no position, so the unchanged
+stretches move to their new place on the card in about 20 ms, only the changed messages are read, and the small part of the state that
+does depend on the place is brought there.
+
+| Time to the first word | Nano, 199K tokens | read again | Muse, 196K tokens | read again |
+|---|---:|---:|---:|---:|
+| The clock moved | **0.2 s** | 26 s | **0.2 s** | 77 s |
+| Three old tool results cleared | **1.5 s** | 24 s | **2.3 s** | 69 s |
+| 60 values changed in six files | **3.3 s** | 26 s | **4.4 s** | 77 s |
+| 16 files replaced | 15 s | 24 s | 26 s | 69 s |
+| A 45-turn agent session, all the waiting together | **68 s** | 366 s | **77 s** | 715 s |
+
+The answers hold. On the 60 changed values, Nano gets 60 of 60 right and Muse 59, against 59 for each when the whole conversation is read
+again, and none is answered with the old value. After 60 edits one after the other, 20 of 20 questions on changed values and 20 of 20 on
+untouched ones are right on both models.
+
+What to know:
+
+- Right after a change the memory is close to a whole read's, not identical. While no request waits, the engine reads the conversation
+  again in place, and at the end nothing of the old text is left in it.
+- A changed instruction or tool in the system prompt is always read whole. Only clocks and identifiers may move there.
+- It is on in the Nano and Muse apps, and with `BASALT_SPLICE=2048` from the sources (branch `one-116`).
+
+Composing such states has been studied for other models. How it works here, its limits and the papers:
+[changed-prompts.md](https://github.com/aamsellem/anaelith/blob/one-116/docs/architecture/changed-prompts.md).
 
 ## Mistral 5, from day one
 
@@ -56,16 +92,17 @@ evening, and Flash, 422 billion parameters, on two Ones two days later.
 
 | | |
 |---|---:|
-| Long code answer | **172 tokens/s** |
-| Editing a file (drafts copied from the context) | **450 to 560 tokens/s** |
-| Reading a 239,000-token prompt | 45 s |
-| Context | 256K by default, up to 1M |
+| Long code answer | **212 tokens/s** |
+| Rewriting a file (drafts copied from the context) | **720 tokens/s** |
+| Reading a 193,000-token prompt | 25 s |
+| Reading a 386,000-token prompt | 56 s |
+| Context | 1M |
 | Images, tool calls, reasoning effort | yes |
 
 On two Ones (preview): 178 to 197 tokens/s, file edits at 551 to 631, the 239,000-token prompt in 34 s.
 
-**Mistral 5 Flash** (422B, 24B active) on two Ones, in progress: 3-bit experts split over the two machines, prompts read
-at 1,000 to 1,700 tokens/s, all 16 checkable answers and 3 tool calls right on our test set.
+**Mistral 5 Flash** (422B, 24B active) on two Ones: 3-bit experts split over the two machines, answers at 49 tokens/s, file
+edits at 226 to 284, a 60,000-token prompt read in 41 s, images included.
 
 Mistral 5 Nano Uncensored is one click away on the [Olares One market](#one-click-on-an-olares-one).
 
@@ -97,8 +134,8 @@ after another conversation took the slot.
 **Mistral 5 Nano** on two Ones (preview): 178 to 197 tokens/s on the same long code answer, file edits at 551 to 631, a
 239,000-token prompt read in 34 s, with the same text as on one machine.
 
-**Mistral 5 Flash**, 422 billion parameters, on two Ones (in progress): it runs today, with 3-bit experts and prompts
-read at 1,550 to 1,720 tokens/s.
+**Mistral 5 Flash**, 422 billion parameters, on two Ones: answers at 49 tokens/s and file edits at 226 to 284, with 3-bit
+experts.
 
 What makes it fast:
 
@@ -122,8 +159,8 @@ Details: [docs/architecture/two-node.md](docs/architecture/two-node.md).
 ## Speed that comes from the text itself
 
 - **Drafts copied from the conversation.** Code edits and rewrites mostly repeat what is already there. anaelith proposes
-  the rest of the passage as a draft and verifies up to 16 tokens in one pass: Mistral 5 Nano edits files at 450 to
-  560 tokens/s, with the same text, byte for byte.
+  the rest of the passage as a draft and verifies up to 16 tokens in one pass on Mistral 5 Nano, which rewrites a file at
+  720 tokens/s, and up to 64 on Muse Glimmer, at 630.
 - **A faster DFlash 2 drafter for Qwen4.** Its draft pass went from 2.35 ms to 1.2 ms: greedy code from 460 to 518
   tokens/s, same text.
 - **A control vector a request can switch.** `--control-vector-scaled FILE:SCALE` steers the model, and a request turns
@@ -145,7 +182,7 @@ https://orales-one-market.aamsellem.workers.dev
 
 Each app downloads its model, starts the engine with settings measured on the One, and registers the model with Olares
 Router so that every other app (agents, chat, coding tools) can call it. Qwen4-35B-A3B, Qwen4 Uncensored, Mistral 5 Nano
-Uncensored, Qwen3.8-27B, and DeepSeek-V4.1-Flash on two Ones are all there.
+Uncensored, Muse Glimmer 1.5, Qwen3.8-27B, and, on two Ones, DeepSeek-V4.1-Flash and Mistral 5 Flash are all there.
 
 ## Build from source
 
@@ -162,7 +199,7 @@ The server speaks the OpenAI and Anthropic APIs on 127.0.0.1. Running a model, t
 [docs/building.md](docs/building.md), [docs/models](docs/models/index.md),
 [docs/configuration](docs/configuration/index.md), [docs/architecture/two-node.md](docs/architecture/two-node.md).
 
-Branches: `one` is the default; each `one-0NN` branch is a release of the Olares apps.
+Branches: `one` is the default; each `one-NNN` branch is a release of the Olares apps.
 
 ## How we measure
 
