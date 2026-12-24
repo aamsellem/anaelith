@@ -158,6 +158,12 @@ bool Session::in_windows(int rows) const {
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (tokens <= chunk_from() || prompt_->began()) return 0;
+    if (prompt_room_pays(tokens)) {   // what the other slots back here, and as much again on the worker
+        const std::lock_guard<std::mutex> lk(m_.kv_pool().mu);
+        const core::KvPool& p = m_.kv_pool().pool;
+        const uint64_t all = p.budget() - p.free();
+        if (all > pk_.backing()) return all - pk_.backing();
+    }
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();

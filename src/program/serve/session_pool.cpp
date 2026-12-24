@@ -423,7 +423,8 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and the read borrows the
         // experts' slots for its buffers as it does with no idle conversation beside it (a request's first read is a few tokens:
         // evicting for it cost the other session a restore at every turn)
-        if (!idle_expired(it.second) && (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy)) continue;
+        if (!idle_expired(it.second) && (park_refused(it.second) || (busy_now() - it.first < kParkAfterBusy && !s.prompt_room_pays(tokens))))
+            continue;
         bool beside_failed = false;
         const bool left = pool_park(it.second, true, &beside_failed);
         ok = !beside_failed;

@@ -85,7 +85,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, req.sessions);
     const bool solo = z.slots == 1 || node_run();   // every window is one conversation's
     z.batch_rows = !solo ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
-    if (solo && drafts >= kMtpDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+    if (solo && !node_run() && drafts >= kMtpDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.

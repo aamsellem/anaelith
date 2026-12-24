@@ -179,6 +179,9 @@ public:
     model::Result kv_back(int64_t positions) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    // two nodes: the worker's card is the short one, and a long read there runs in chunks half as wide beside another slot's
+    // state (Flash: 29K tokens in 35 s against 22)
+    bool prompt_room_pays(int64_t tokens) const override { return pair_h_ != nullptr && tokens >= 4096; }
     void kv_trim(int64_t positions) override;
     void kv_room_take() override;
     std::string kv_pool_line() const override;
