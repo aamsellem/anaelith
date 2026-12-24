@@ -20,6 +20,8 @@ AheadReads::~AheadReads() {
 
 #if defined(_WIN32)
 bool AheadReads::start(int, std::vector<Blob>) { return false; }
+bool AheadReads::open(int, uint64_t) { return false; }
+bool AheadReads::begin(int, uint64_t) { return false; }
 void AheadReads::run() {}
 #else
 bool AheadReads::start(int fd, std::vector<Blob> order) {
@@ -27,6 +29,19 @@ bool AheadReads::start(int fd, std::vector<Blob> order) {
     if (order.empty()) return false;
     uint64_t most = 0;
     for (const Blob& b : order) most = std::max(most, b.bytes);
+    order_ = std::move(order);
+    cyclic_ = true;
+    return begin(fd, most);
+}
+
+bool AheadReads::open(int fd, uint64_t most) {
+    stop();
+    order_.clear();
+    cyclic_ = false;
+    return begin(fd, most);
+}
+
+bool AheadReads::begin(int fd, uint64_t most) {
     const size_t need = (size_t) ((most + kPage - 1) / kPage * kPage + 2 * kPage);
     if (need > slot_bytes_) {
         if (ring_) cudaFreeHost(ring_);
@@ -42,7 +57,6 @@ bool AheadReads::start(int fd, std::vector<Blob> order) {
     }
     fd_ = platform::open_unbuffered(fd);
     if (fd_ < 0) return false;
-    order_ = std::move(order);
     for (Slot& s : slots_) s = Slot{this, false, true, 0};
     next_read_ = next_take_ = taken_ = 0;
     quit_ = failed_ = false;
@@ -57,7 +71,7 @@ void AheadReads::run() {
         uint8_t* to = nullptr;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [this] { return quit_ || failed_ || slots_[next_read_ % kSlots].released; });
+            cv_.wait(lk, [this] { return quit_ || failed_ || (slots_[next_read_ % kSlots].released && (cyclic_ || next_read_ < order_.size())); });
             if (quit_ || failed_) return;
             const uint64_t n = next_read_++;
             s = &slots_[n % kSlots];
@@ -84,9 +98,26 @@ void AheadReads::run() {
 }
 #endif
 
+size_t AheadReads::queue(const Blob& b) {
+    size_t i = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        i = order_.size();
+        order_.push_back(b);
+    }
+    cv_.notify_all();
+    return i;
+}
+
+size_t AheadReads::waiting() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return order_.size() - (size_t) next_take_;
+}
+
 const uint8_t* AheadReads::take(size_t i) {
-    if (!running() || i >= order_.size()) return nullptr;
+    if (!running()) return nullptr;
     std::unique_lock<std::mutex> lk(mu_);
+    if (i >= order_.size()) return nullptr;
     for (;;) {
         const uint64_t n = next_take_;
         Slot& s = slots_[n % kSlots];

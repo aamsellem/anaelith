@@ -302,7 +302,8 @@ cudaError_t PromptPath::alloc_all() {
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
-    next_.clear(), next_at_.clear();
+    if (drive_) cudaStreamSynchronize(drive_);
+    next_.clear(), next_at_.clear(), next_file_.clear();
     next_layer_ = -1;
     ahead_.stop();
     from_pack_.clear();
@@ -398,6 +399,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
     off_pin_.assign((size_t) NL * NE, 0);
+    off_file_.assign((size_t) NL * NE, -1);
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows) && routed_open(st);
     if (routed_only && !routed_) return fallback();
     bool shrunk = false;
@@ -591,6 +593,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 off_host_[(size_t) l * NE + e] = tier->host_blob(l, e);
                 off_pin_[(size_t) l * NE + e] = tier->pinned_blob(l, e) != nullptr;
+                off_file_[(size_t) l * NE + e] = off_host_[(size_t) l * NE + e] ? tier->file_offset(l, e) : -1;
                 if (routed_) dev = staging_;   // no pair reads the entry before the layer that stages it writes it
             }
             if (!dev) {
@@ -644,6 +647,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
     }
     static const bool ahead_on = [] { const char* v = std::getenv("BASALT_PROMPT_AHEAD"); return !v || *v != '0'; }();
+    if (routed_ && std::any_of(off_file_.begin(), off_file_.end(), [](int64_t o) { return o >= 0; }) &&
+        !ahead_.open(tier->file_fd(), m_.pack().experts[0].blob_bytes)) {
+        free_all();
+        err = "the pack cannot be read around the file cache";
+        return false;
+    }
     if (ahead_on && !filed.empty() && ahead_.start(tier->file_fd(), filed))
         basalt::log::info("basalt mistral5", "prompt path: %zu experts a pass read ahead from the pack", filed.size());
     if (reused)
@@ -672,10 +681,10 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (cpu_pending_) cpu_fut_.wait(), cpu_pending_ = false;
     if (r_layers_)
         basalt::log::info("basalt mistral5", "prompt path: a routed read, %.0f experts a layer copied in, the pool computed %.0f of the %.0f pairs "
-                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back), %.0f sent ahead, %.0f of them chosen",
+                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back), %.0f sent ahead, %.0f of them chosen, %.0f read from the pack (%.0f read ahead)",
                           (double) r_copies_ / r_layers_, (double) r_cpu_ / r_layers_, (double) r_off_ / r_layers_, copy_ms_, job_ms_,
-                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0., (double) r_ahead_ / r_layers_, (double) r_hit_ / r_layers_);
-    r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_hit_ = 0;
+                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0., (double) r_ahead_ / r_layers_, (double) r_hit_ / r_layers_, (double) r_file_ / r_layers_, (double) r_file_ahead_ / r_layers_);
+    r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_hit_ = r_file_ = r_file_ahead_ = 0;
     routed_ = false;
     cudaStreamSynchronize(st);
     free_all();
@@ -1076,53 +1085,55 @@ bool PromptPath::exl3_layers() const {
 // product into the squared ReLU's MXFP8 rows, the downs over the same buffer, the down product to each pair's row of `out`.
 // Nothing is read back, so the layer runs ahead on the stream like an MXFP4 one.
 void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const int NE = m_.geo().n_expert;
+    bk::moe_sort(ids, rows, m_.geo().n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+    for (int e0 = 0; e0 < NE; e0 += kEx3Batch) exl3_batch(l, e0, std::min(kEx3Batch, NE - e0), rows, out, st);
+}
+
+void PromptPath::exl3_batch(int l, int e0, int nb, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     const int64_t max_pairs = (int64_t) rows * g.n_used;
     const bk::NativeExpertLayout& L = m_.expert_layout(l);
-    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
-    for (int e0 = 0; e0 < NE; e0 += kEx3Batch) {
-        const int nb = std::min(kEx3Batch, NE - e0);
-        const void* const* blobs = up_ptrs_ + (size_t) l * NE + e0;
-        mx::plan_blocks(eb_.bounds + e0, nb, eb_.blk, st);
-        bk::exl3_dequant_gu_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
-        if (mark) mark(14);
-        mx::Product up;
-        up.base = x3_w_;
-        up.stride = bk::exl3_mxfp8_matrix_bytes(F, LT);
-        up.w_rows = F;
-        up.w_cols = LT;
-        up.n = nb;
-        up.act = route_act_;
-        up.act_rows = rows;
-        up.bounds = eb_.bounds + e0;
-        up.blk_off = eb_.blk;
-        up.blocks = mx::max_blocks(max_pairs, nb);
-        up.ids = eb_.tok;
-        up.relu2_act = eb_.xq_h;
-        up.relu2_rows = max_pairs;
-        up.relu2_cap = g.clamp;
-        mx::run(up, st);
-        if (mark) mark(3);
-        bk::exl3_dequant_down_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
-        if (mark) mark(14);
-        mx::Product dn;
-        dn.base = x3_w_;
-        dn.stride = bk::exl3_mxfp8_matrix_bytes(LT, F);
-        dn.w_rows = LT;
-        dn.w_cols = F;
-        dn.n = nb;
-        dn.act = eb_.xq_h;
-        dn.act_rows = max_pairs;
-        dn.bounds = eb_.bounds + e0;
-        dn.blk_off = eb_.blk;
-        dn.blocks = up.blocks;
-        dn.dst_ids = eb_.dst;
-        dn.dst = out;
-        dn.ld_dst = LT;
-        mx::run(dn, st);
-        if (mark) mark(3);
-    }
+    const void* const* blobs = up_ptrs_ + (size_t) l * NE + e0;
+    mx::plan_blocks(eb_.bounds + e0, nb, eb_.blk, st);
+    bk::exl3_dequant_gu_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
+    if (mark) mark(14);
+    mx::Product up;
+    up.base = x3_w_;
+    up.stride = bk::exl3_mxfp8_matrix_bytes(F, LT);
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.n = nb;
+    up.act = route_act_;
+    up.act_rows = rows;
+    up.bounds = eb_.bounds + e0;
+    up.blk_off = eb_.blk;
+    up.blocks = mx::max_blocks(max_pairs, nb);
+    up.ids = eb_.tok;
+    up.relu2_act = eb_.xq_h;
+    up.relu2_rows = max_pairs;
+    up.relu2_cap = g.clamp;
+    mx::run(up, st);
+    if (mark) mark(3);
+    bk::exl3_dequant_down_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
+    if (mark) mark(14);
+    mx::Product dn;
+    dn.base = x3_w_;
+    dn.stride = bk::exl3_mxfp8_matrix_bytes(LT, F);
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.n = nb;
+    dn.act = eb_.xq_h;
+    dn.act_rows = max_pairs;
+    dn.bounds = eb_.bounds + e0;
+    dn.blk_off = eb_.blk;
+    dn.blocks = up.blocks;
+    dn.dst_ids = eb_.dst;
+    dn.dst = out;
+    dn.ld_dst = LT;
+    mx::run(dn, st);
+    if (mark) mark(3);
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {

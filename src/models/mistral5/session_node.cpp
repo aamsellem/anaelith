@@ -567,6 +567,7 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
+    prompt_->judge_routed();   // (the worker judges its own half, at the opening frame)
     int done = 0, sent_at = 0, sent_rows = 0;   // the piece the worker runs
     bool windows = false, pending = false, halted = false;
     struct StopScope {
@@ -805,12 +806,23 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         else res = ensured(h.pos + h.n_tokens);
         if (res.ok()) {
             stale_ = true;
+            prompt_->judge_routed();
             if (!settle(h.pos, e)) res = {model::Status::Error, "mistral5: " + e};
             hist_.resize((size_t) std::min<int64_t>(h.pos, (int64_t) hist_.size()));
             if (!h.pic) m_.draft_ctx(pf_tokens_.data(), h.n_tokens, -1, stream_);
             feat_begin(h.pos, h.pic ? fd_.cap + 1 : h.n_tokens);   // a picture's rows are not dumped
         }
-        return send_ack(l, res, 0, err);
+        if (!send_ack(l, res, 0, err)) return false;
+        // the master runs its blocks first: this node's prompt path opens meanwhile (a failure shows at the first piece)
+        if (res.ok() && !in_windows(h.n_tokens)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int n = std::min(PromptPath::kMaxChunk, h.n_tokens);
+            if (!prompt_->begin(stream_, n, pf_windows_, e, h.n_tokens <= chunk_from()))
+                basalt::log::warn("basalt node", "the prompt path did not open ahead of the rows: %s", e.c_str());
+            else
+                basalt::log::info("basalt node", "prompt path open in %.0f ms, ahead of the rows", ms_since(t0)), prompt_->warm(n);
+        }
+        return true;
     }
     case kNodeStep: {
         NodeStep h{};
