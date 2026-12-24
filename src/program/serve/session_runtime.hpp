@@ -104,6 +104,18 @@ public:
     bool can_splice() const override;
     double splice_rate() const override { return splice_rules_of().rate; }
     SpliceRules splice_rules_of() const;
+    // session_settle.cpp
+    int settle_due_ms() override;
+    bool settle_idle() override;
+    bool settle_piece(int b);
+    int settle_slot();
+    std::vector<ConvCheckpoint>& idle_checks(int b);
+    bool settle_failed_ = false;
+    int64_t settle_tokens_ = 0;
+    double settle_ms_ = 0;
+    int splice_repeats_ = 0;          ///< requests in a row that changed the same place
+    int64_t splice_place_ = -1;
+    Clock::time_point request_ended_{};
     SpliceDecision splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
                              int64_t resume) const override;
     void park_idle_for(int exclude_session, int64_t kv_need);

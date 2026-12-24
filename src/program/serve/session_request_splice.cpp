@@ -176,6 +176,8 @@ bool SessionRequest::splice_live(bool parked_one) {
     }
     runtime_.live.assign(ids32.begin(), ids32.begin() + d.end);
     spliced_read = read + again;
+    rt_.splice_repeats_ = rt_.splice_place_ >= 0 && std::abs(rt_.splice_place_ - d.prefix) <= 64 ? rt_.splice_repeats_ + 1 : 0;
+    rt_.splice_place_ = d.prefix, rt_.settle_failed_ = false, rt_.settle_tokens_ = 0, rt_.settle_ms_ = 0;
     basalt::log::info("basalt serve", "splice: the prompt left the conversation at token %lld of %lld; %lld tokens kept without a read in %zu piece%s, "
                       "%lld read in their place, %lld before the changes read again, %lld gone from the conversation since its last whole read, "
                       "%.0f ms (cells moved in %.0f)",

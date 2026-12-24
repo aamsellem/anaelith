@@ -218,6 +218,18 @@ Flow Runtime::dispatch() {
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
+        // a conversation joined after a change in its middle is read again while nothing waits, before it may leave the card
+        for (int due; !asleep && !got && (due = settle_due_ms()) >= 0;) {
+            if (due > 0) {
+                const int r = next_idle_line(due);
+                if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+                got = r == 1;
+                continue;
+            }
+            const BusyScope busy_scope("read at rest");
+            if (!settle_idle()) break;
+            got = try_next_line(line);
+        }
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
             const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }

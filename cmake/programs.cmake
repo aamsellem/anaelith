@@ -23,6 +23,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/session_request.cpp
             src/program/serve/session_request_read.cpp
             src/program/serve/session_request_splice.cpp
+            src/program/serve/session_settle.cpp
             src/program/serve/session_swap.cpp
             src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp

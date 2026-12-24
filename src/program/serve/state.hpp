@@ -225,6 +225,10 @@ public:
     /// Whether a prompt that changed in its middle keeps what follows the change, and how `prompt` would be joined from `held` with
     /// that conversation's checkpoints, read from `resume` on otherwise (program/splice_plan.hpp).
     virtual bool can_splice() const { return false; }
+    /// The read at rest of a spliced conversation (session_settle.cpp): milliseconds until it may go on, -1 when none is due; one piece
+    /// of it, false when it cannot.
+    virtual int settle_due_ms() { return -1; }
+    virtual bool settle_idle() { return false; }
     virtual double splice_rate() const { return 7000.0; }   // prompt tokens a second, about
     virtual SpliceDecision splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
                                      int64_t resume) const { (void) held; (void) chain; (void) prompt; (void) resume; return {}; }
@@ -743,6 +747,10 @@ public:
     std::vector<int64_t> cur{};
     int next_line_within(std::string& out, int ms);
     bool halted();
+    bool line_waiting() {
+        std::lock_guard<std::mutex> lk(in_mu);
+        return !in_lines.empty() || in_eof;
+    }
     bool ram_stopped() {
         std::lock_guard<std::mutex> lock(ram_stop_mu);
         return !ram_stop_reason.empty();

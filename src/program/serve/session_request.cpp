@@ -331,7 +331,9 @@ void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
 
 Flow SessionRuntime::run_request() {
     SessionRequest request(*this);
-    return request.execute();
+    const Flow flow = request.execute();
+    request_ended_ = Clock::now();
+    return flow;
 }
 
 }  // namespace basalt::program::serve
