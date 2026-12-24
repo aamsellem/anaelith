@@ -267,6 +267,9 @@ public:
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// With the drafter on card 1: true when draft_batch only asks for the drafts once the next microbatch's stage 0 is in, so
+    /// that they are made while its stage 1 runs and draft_end collects them meanwhile.
+    virtual bool split_pipeline_drafts_ahead() const { return false; }
     /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
     /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
     virtual bool split_pipeline_overlap_check() const { return false; }

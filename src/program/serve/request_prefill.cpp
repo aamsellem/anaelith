@@ -76,7 +76,7 @@ Flow Request::read_prompt() {
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
     // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
     document_at = -1;
-    if (!from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
+    if (!from_live && !resumed_partial && !resumed_from0 &&
         runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
         runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&

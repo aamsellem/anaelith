@@ -15,10 +15,13 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -91,6 +94,7 @@ struct Sizing;
 class TierExperts;
 class MtpExperts;
 class PromptPath;
+class Session;
 /// The pack's kinds of expert layers beside MXFP4 (anaelith): EXL3 (fp16 decode buffers) and GGUF types (MMQ buffers).
 struct PromptKinds {
     bool exl3 = false, mmq = false;
@@ -162,6 +166,8 @@ public:
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
+    /// Every window is one conversation's (one slot, or two nodes): the kernels of a session window apply.
+    bool solo_windows() const { return batch_rows_ == 0; }
     /// The rows a window of any kind holds at most: the hand-off's size.
     int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
@@ -190,6 +196,37 @@ public:
     int node_role() const { return node_role_; }
     /// The master's link to the worker, opened at its first use (it waits for the worker's load); null with `err`.
     platform::NodeLink* node_link(std::string& err) const;
+    /// Held for an exchange on the link (a window's frame to its answer, a call and its reply): with two conversations the
+    /// serving thread and the one that waits for the other conversation's window both use it.
+    std::recursive_mutex& link_mu() const { return link_mu_; }
+    /// Two conversations at once (session_node_pair.cpp). The master: `staged` windows are past stage 0 and not yet answered,
+    /// `owed` sessions' drafts were asked for ahead of the next window and are not read. The worker: the thread that answers a
+    /// chain of drafts made beside a window, on a stream of their own.
+    struct NodePair {
+        std::atomic<int> staged{0};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<Session*> owed;
+        std::thread drafts;
+        std::string drafts_err;
+        cudaStream_t stream = nullptr, side = nullptr;
+        cudaEvent_t settled = nullptr, fork = nullptr, join = nullptr;
+        bool init(std::string& err);
+        /// The drafts made beside a window have been answered (false: their answer did not leave).
+        bool drafts_out(std::string& err);
+        ~NodePair();
+    };
+    NodePair& node_pair() const { return node_pair_; }
+    /// The conversation whose window run ahead (--node-chain) is unanswered (null: none). Set on the serving thread, only
+    /// while one conversation runs.
+    Session*& chain_owner() const { return chain_owner_; }
+    /// A lone window of `s` (null: windows of two conversations in flight): true once its last kLoneWindows were all its own,
+    /// so that it may run ahead.
+    bool lone_window(const Session* s) const {
+        lone_n_ = s != nullptr && s == lone_ ? lone_n_ + 1 : 0;
+        lone_ = s;
+        return slots_ == 1 || lone_n_ >= kLoneWindows;
+    }
     /// The worker's loop: serves one master at a time, in place of the server. -1 on a master or one machine.
     int node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     /// Page-locked rows of the streams where the cut stands, [PromptPath::kMaxChunk][kStreams][n_embd]: what a node sends
@@ -217,6 +254,12 @@ private:
     int cut_moe_ = 0, cut_block_ = 0, full_blocks_ = 0, full_moe_ = 0;
     std::string path_;
     mutable std::unique_ptr<platform::NodeLink> node_link_;
+    mutable std::recursive_mutex link_mu_;
+    mutable NodePair node_pair_;
+    static constexpr int kLoneWindows = 8;
+    mutable Session* chain_owner_ = nullptr;
+    mutable const Session* lone_ = nullptr;   // the conversation of the last window, and its windows in a row
+    mutable int lone_n_ = 0;
     float* node_rows_ = nullptr;
     model::LoadRequest flags_;
     std::vector<BlockWeights> blocks_;
@@ -268,11 +311,13 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
-/// A session over `model`; null with `err` set.
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
+/// A session over `model` (its `index` among the model's sessions names it to the other node); null with `err` set.
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int index = 0);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+/// This process is one node of a two-node run (BASALT_NODE_ROLE): its slots' windows never share a batch window.
+bool node_run();
 /// The MTP drafts of a window: --spec less the anchor, at most the pack's depth; anaelith: BASALT_MTP_DRAFTS=N (1..kMaxDrafts)
 /// in place of the depth, the same on both nodes of a two-node run.
 int mtp_draft_count(int spec, int depth);

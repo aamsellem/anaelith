@@ -94,7 +94,7 @@ model::Result Session::set_logit_bias(const float* bias) {
         chain_drop();
     }
     if (master()) {
-        const NodeCall c{0, kNodeCallBias, bias != nullptr, 0, 0, 0, 0};
+        const NodeCall c{index_, kNodeCallBias, bias != nullptr, 0, 0, 0, 0};
         const platform::LinkPart p{bias, bias ? (size_t) g_.n_vocab * 4 : 0};
         return node_call(c, &p, 1, nullptr, 0, nullptr, nullptr);
     }
@@ -109,7 +109,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
         chain_drop();
     }
     if (master()) {
-        const NodeCall c{0, kNodeCallResample, row, allow_mask != nullptr, bias != nullptr, 0, 0};
+        const NodeCall c{index_, kNodeCallResample, row, allow_mask != nullptr, bias != nullptr, 0, 0};
         const platform::LinkPart p[2] = {{allow_mask, allow_mask ? ((size_t) g_.n_vocab + 31) / 32 * 4 : 0},
                                          {bias, bias ? (size_t) g_.n_vocab * 4 : 0}};
         return node_call(c, p, 2, nullptr, 0, &token, nullptr);
@@ -131,7 +131,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     }
     if (master()) {
         if (n < 1) return {model::Status::Error, "mistral5: no rows"};
-        const NodeCall c{0, kNodeCallLogprobs, row0, n, top, 0, 0};
+        const NodeCall c{index_, kNodeCallLogprobs, row0, n, top, 0, 0};
         const platform::LinkPart p{picks, (size_t) n * 4};
         return node_call(c, &p, 1, out, (uint64_t) n * bk::kLogprobStride * 4, nullptr, nullptr);
     }
@@ -151,7 +151,7 @@ model::Result Session::copy_logits(int row, float* out) {
         chain_drop();
     }
     if (master()) {
-        const NodeCall c{0, kNodeCallLogits, row, 0, 0, 0, 0};
+        const NodeCall c{index_, kNodeCallLogits, row, 0, 0, 0, 0};
         return node_call(c, nullptr, 0, out, (uint64_t) g_.n_vocab * 4, nullptr, nullptr);
     }
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
@@ -168,7 +168,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     }
     hist_.assign(tokens, tokens + n);
     if (master()) {
-        const NodeCall c{0, kNodeCallHistory, 0, 0, 0, 0, n};
+        const NodeCall c{index_, kNodeCallHistory, 0, 0, 0, 0, n};
         const platform::LinkPart p{tokens, (size_t) n * 4};
         return node_call(c, &p, 1, nullptr, 0, nullptr, nullptr);
     }
@@ -219,7 +219,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         return {model::Status::Error, "mistral5: " + e};
     expert_slots = t->gpu_slots();
     if (master()) {   // the worker's card too
-        const NodeCall c{0, kNodeCallLowMemory, low ? 1 : 0, 0, 0, 0, 0};
+        const NodeCall c{index_, kNodeCallLowMemory, low ? 1 : 0, 0, 0, 0, 0};
         int64_t theirs = 0;
         if (model::Result r = node_call(c, nullptr, 0, nullptr, 0, nullptr, &theirs); !r.ok()) return r;
         expert_slots += theirs;

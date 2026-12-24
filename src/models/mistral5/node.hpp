@@ -68,7 +68,7 @@ struct NodeAck {
     float ms, pad;
 };
 struct NodeDraft {
-    int32_t session, anchor, n, pad;
+    int32_t session, anchor, n, ahead;   // ahead: another conversation's window follows, the drafts are made beside it
     int64_t pos;
 };
 struct NodeDraftReply {

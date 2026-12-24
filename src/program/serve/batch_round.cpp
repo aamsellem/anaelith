@@ -380,7 +380,7 @@ bool Runtime::batch_round() {
         return true;
     };
     // Phase B of completing a finished stage-1 job (runs on card 0 concurrently with the next microbatch's card-1 stage 1).
-    const auto draft_and_end_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
+    const auto draft_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
         if (!dp.ds.empty()) {
             for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
             const basalt::model::Result r =
@@ -389,9 +389,15 @@ bool Runtime::batch_round() {
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (size_t k = 0; k < job.slots.size(); ++k) job.wins[k].drafting = r.ok() && job.wins[k].want > 0;
         }
+        return true;
+    };
+    const auto end_job = [&](SplitPipeJob& job) -> bool {
         for (size_t k = 0; k < job.slots.size(); ++k)
             if (!slot_window_end(job.slots[k], job.wins[k])) return false;
         return true;
+    };
+    const auto draft_and_end_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
+        return draft_job(job, dp, card1_busy) && end_job(job);
     };
 
     // Steady-state split-pipeline continuation: an earlier microbatch is already running stage 1 on card 1.
@@ -426,6 +432,7 @@ bool Runtime::batch_round() {
                     }
                 std::vector<int> one_slot{next_b};
                 std::vector<SlotWin> one_win(1);
+                lone_round = true;   // the window is its slot's own
                 slot_window_begin(next_b, one_win[0], 1 << 20);
                 auto next_job = make_job(one_slot, one_win, {0}, 1 << 20, 1 << 20, 1, false);
                 const basalt::model::Result r0 =
@@ -435,10 +442,11 @@ bool Runtime::batch_round() {
                 DraftPlan dp;
                 if (!accept_job(*prev, dp)) return false;
                 if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
-                    if (!draft_and_end_job(*prev, dp, /*card1_busy=*/false)) return false;
+                    const bool ahead = prev->ss[0]->split_pipeline_drafts_ahead();
+                    if (!draft_job(*prev, dp, /*card1_busy=*/false) || (!ahead && !end_job(*prev))) return false;
                     stats_lookups_begin();
                     split_pipe_->launch(std::move(next_job));
-                    return true;
+                    return !ahead || end_job(*prev);
                 }
                 stats_lookups_begin();
                 split_pipe_->launch(std::move(next_job));
@@ -512,6 +520,7 @@ bool Runtime::batch_round() {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             std::vector<int> sa{act[0]}, sb{act[1]};
             std::vector<SlotWin> wa(1), wb(1);
+            lone_round = true;   // each window is its slot's own
             slot_window_begin(act[0], wa[0], 1 << 20);
             slot_window_begin(act[1], wb[0], 1 << 20);
             auto job_a = make_job(sa, wa, {0}, 1 << 20, 1 << 20, 1, false);
@@ -526,10 +535,11 @@ bool Runtime::batch_round() {
             DraftPlan dp;
             if (!accept_job(*done_a, dp)) return false;
             if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
-                if (!draft_and_end_job(*done_a, dp, /*card1_busy=*/false)) return false;
+                const bool ahead = done_a->ss[0]->split_pipeline_drafts_ahead();
+                if (!draft_job(*done_a, dp, /*card1_busy=*/false) || (!ahead && !end_job(*done_a))) return false;
                 stats_lookups_begin();
                 split_pipe_->launch(std::move(job_b));
-                return true;
+                return !ahead || end_job(*done_a);
             }
             stats_lookups_begin();
             split_pipe_->launch(std::move(job_b));
