@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import threading
 import time
@@ -360,6 +361,14 @@ class ServiceLoad:
         """The RAM this engine would hold asleep, before it sleeps: its own memory and its GPU state."""
         own, state = self.engine.held_mib(), self._gpu_state_mib()
         return None if own is None or state is None else own + state
+
+    def load_need_mib(self) -> int:
+        """The RAM a load from the file may take, as the router makes room for it: the file's size, which a model whose
+        experts live in RAM comes close to and one held on the card stays under; 0 when it cannot be read."""
+        try:
+            return os.path.getsize(self.engine.model_path) >> 20
+        except (OSError, AttributeError, TypeError):
+            return 0
 
     def held_mib(self) -> int | None:
         """The RAM a sleeping engine holds: its process's own memory, which by then includes the GPU state the driver

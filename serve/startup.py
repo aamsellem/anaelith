@@ -5,6 +5,8 @@ A slot is one configured model: `starting` until its checks finish, then `ready`
 `failed` (the reason is kept). A request for a model that is not registered yet waits for its slot, bounded."""
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -15,6 +17,20 @@ from serve.security import LOOPBACK_NAMES
 REGISTER_WAIT_S = 60.0      # how long a request waits for its model's registration before a 503
 RETRY_AFTER_S = 5           # the Retry-After of that 503
 STARTING, READY, FAILED = "starting", "ready", "failed"
+
+
+def coming_reason(name) -> str | None:
+    """Why the model `name` is not served yet, from the JSON file {name: reason} that BASALT_COMING points at: whoever starts
+    the server writes there the models it still downloads and will add. None without the file or the name."""
+    path = os.environ.get("BASALT_COMING")
+    if not path or not isinstance(name, str):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            reason = json.load(f).get(name)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return reason if isinstance(reason, str) else None
 
 
 class Shared:
