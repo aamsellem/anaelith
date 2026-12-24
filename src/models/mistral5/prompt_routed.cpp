@@ -7,25 +7,53 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+namespace mx = basalt::prefill::mxfp8;
 
 namespace {
+
+// The pool's rows to their activation codes, a block of rows a job.
+struct QuantRows {
+    static constexpr int kBlock = 64;
+    const bk::cpu::NativeFmt* f;
+    const float* x;
+    uint8_t* to;
+    size_t stride;
+    const char* wanted;
+    int rows, width;
+    void block(int b) const {
+        for (int r = b * kBlock, end = std::min(rows, r + kBlock); r < end; ++r)
+            if (wanted[r]) bk::cpu::native_quant_act(*f, x + (size_t) r * width, to + (size_t) r * stride);
+    }
+    int blocks() const { return (rows + kBlock - 1) / kBlock; }
+};
+
+void quant_rows(bk::cpu::ExpertPool& pool, QuantRows q) {
+    if (q.blocks() > 2) {
+        pool.idle_start([](void* c, int b, int, const std::atomic<bool>&) { static_cast<const QuantRows*>(c)->block(b); }, &q, q.blocks());
+        if (pool.idle_finish(&q)) return;
+    }
+    for (int b = 0; b < q.blocks(); ++b) q.block(b);
+}
+
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 }  // namespace
 
-int PromptPath::routed_stage() {
+int PromptPath::routed_stage(int rows) {
     static const int n = [] {
         const char* v = std::getenv("BASALT_ROUTED_STAGE");
-        return v && *v ? std::clamp(std::atoi(v), 32, 512) : 192;
+        return v && *v ? std::clamp(std::atoi(v), 32, 512) : 0;
     }();
-    return n;
+    return n > 0 ? n : std::clamp(44 + rows / 48, 48, 192);
 }
 
 int PromptPath::ahead_most() {
@@ -36,7 +64,7 @@ int PromptPath::ahead_most() {
     return n;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, routed_stage()) : off; }
+int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, routed_stage(rows_)) : off; }
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file).
 bool PromptPath::routed_fits() const {
@@ -76,11 +104,12 @@ bool PromptPath::routed_pays(int rows) {
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
     double split = 0, copies = 0;
+    const int room_rows = began_ ? rows_ : (rows + kMinChunk - 1) / kMinChunk * kMinChunk;   // the staging is sized to the buffers' rows
     for (int l = 0; l < g.n_moe; ++l) {
         int n = 0;
         for (int e = 0; e < g.n_expert; ++e) n += off[(size_t) e] = tier->locate(l, e).dev == nullptr;
-        const int ahead = l > 0 && card_rows_ > 0 ? std::min({ahead_most(), (int) (card_ms_ / card_rows_ * rows / copy_ms_), std::min(n, routed_stage())}) : 0;
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, routed_stage()) - ahead, bk::cpu::MAXT, copy_ms_, job_ms_, ahead);
+        const int ahead = l > 0 && card_rows_ > 0 ? std::min({ahead_most(), (int) (card_ms_ / card_rows_ * rows / copy_ms_), std::min(n, routed_stage(room_rows))}) : 0;
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, routed_stage(room_rows)) - ahead, bk::cpu::MAXT, copy_ms_, job_ms_, ahead);
         split += std::max(s.copies * copy_ms_, s.pool_units * job_ms_);
         copies += n * copy_ms_;
         judged_pool_ = std::max(judged_pool_, (size_t) s.pool_rows);
@@ -100,9 +129,10 @@ void PromptPath::routed_close() {
     for (void* p : {(void*) ids_h_, (void*) dst_h_, (void*) lat_h_, (void*) cpu_out_, (void*) tab_h_})
         if (p) cudaFreeHost(p);
     if (ids_d_) cudaFree(ids_d_);
-    if (own_out_) cudaEventDestroy(own_out_);
-    if (next_in_) cudaEventDestroy(next_in_);
-    own_out_ = next_in_ = nullptr;
+    for (cudaEvent_t* e : {&asked_, &there_, &own_in_}) {
+        if (*e) cudaEventDestroy(*e);
+        *e = nullptr;
+    }
     if (acts_) platform::free_aligned(acts_);
     ids_h_ = dst_h_ = ids_d_ = nullptr;
     lat_h_ = cpu_out_ = nullptr;
@@ -146,9 +176,10 @@ bool PromptPath::routed_open(cudaStream_t st) {
     act_stride_ = 0;
     for (int l = 0; l < g.n_moe; ++l) act_stride_ = std::max(act_stride_, (tier->fmt(l).act_bytes + 63) & ~(size_t) 63);
     const auto pin = [](void* p, size_t n) { return cudaHostAlloc((void**) p, n, cudaHostAllocMapped) == cudaSuccess; };
-    if (!pin(&ids_h_, P * 4) || !pin(&dst_h_, P * 4) || !pin(&lat_h_, R * g.n_latent * 4) ||
-        !pin(&tab_h_, (size_t) 2 * g.n_expert * sizeof(void*)) || cudaMalloc((void**) &ids_d_, P * 4) != cudaSuccess ||
-        cudaEventCreateWithFlags(&own_out_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&next_in_, cudaEventDisableTiming) != cudaSuccess ||
+    if (!pin(&ids_h_, 3 * P * 4) || !pin(&dst_h_, P * 4) || !pin(&lat_h_, R * g.n_latent * 4) ||
+        !pin(&tab_h_, (size_t) 2 * g.n_expert * sizeof(void*)) || cudaMalloc((void**) &ids_d_, 2 * P * 4) != cudaSuccess ||
+        cudaEventCreateWithFlags(&asked_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&own_in_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&there_, cudaEventDisableTiming) != cudaSuccess ||
         !(acts_ = (uint8_t*) platform::alloc_aligned(R * act_stride_, 64))) {
         cudaGetLastError();
         return refuse();
@@ -157,11 +188,21 @@ bool PromptPath::routed_open(cudaStream_t st) {
     cnt_.assign((size_t) g.n_expert, 0);
     chosen_.assign((size_t) g.n_expert, 0);
     job_of_.assign((size_t) g.n_expert, -1);
+    at_.assign((size_t) g.n_expert + 1, 0);
     quant_.assign(R, 0);
     return true;
 }
 
-void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+// A layer's choices and latent rows on their way to the host.
+void PromptPath::ask(const float* lat, const int32_t* ids, int rows, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    if (beside()) mx::quantize_tokens(lat, rows, g.n_latent, g.n_latent, route_act_, st);
+    cudaMemcpyAsync(ids_h_, ids, (size_t) rows * g.n_used * 4, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(lat_h_, lat, (size_t) rows * g.n_latent * 4, cudaMemcpyDeviceToHost, st);
+    cudaEventRecord(asked_, st);
+}
+
+void PromptPath::experts_routed(int l, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent, n = rows * g.n_used;
     const uint64_t bytes = m_.pack().experts[(size_t) l].blob_bytes;
@@ -169,9 +210,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     const uint64_t slot = m_.stage_slot();
     const uint8_t* const* host = off_host_.data() + (size_t) l * NE;
     const auto t0 = std::chrono::steady_clock::now();
-    cudaMemcpyAsync(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(lat_h_, lat, (size_t) rows * LT * 4, cudaMemcpyDeviceToHost, st);
-    if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: a layer's choices did not come back");
+    if (cudaEventSynchronize(asked_) != cudaSuccess) throw std::runtime_error("mistral5 prompt: a layer's choices did not come back");
     if (l == 0) card_ms_ *= 0.5, card_rows_ *= 0.5;   // older reads count half as much as the next
     card_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / g.n_moe;
     card_rows_ += (double) rows / g.n_moe;
@@ -215,6 +254,9 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         uint8_t* at = staging_ + (size_t) next_at_[i] * slot;
         tab_h_[next_[i]] = at, tab_h_[NE + next_[i]] = at + down_off;
     }
+    // each chosen expert's place: 0 on the card by now, 1 behind this layer's own copies, 2 the pool's
+    std::fill(at_.begin(), at_.end(), 0);
+    for (size_t k = 0; k < order_.size(); ++k) at_[(size_t) order_[k]] = (int) k < copies ? 1 : 2;
     for (int k = 0; k < copies; ++k) {
         const int e = order_[(size_t) k];
         uint8_t* to = staging_ + (size_t) free_.back() * slot;
@@ -224,16 +266,40 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
             batch_src_.push_back(host[e]);
             batch_len_.push_back(bytes);
         } else {
-            cudaMemcpyAsync(to, host[e], bytes, cudaMemcpyHostToDevice, st);
+            own_loose_.push_back({to, host[e]});
         }
         tab_h_[e] = to, tab_h_[NE + e] = to + down_off;
-        cnt_[(size_t) e] = 0;   // the card's
     }
-    flush_copies(cudaMemcpyHostToDevice, st);
-    const bool wait_ahead = hits > 0;
+    // Beside the mixer the pairs whose experts are there already go before the copies: two runs of the products, each with the ids of its
+    // own pairs. The pairs and the layer's tables go up before the copies the link is about to take, which would hold them up.
+    const bool two = beside() && copies > 0;
+    const size_t P = (size_t) kMaxChunk * g.n_used;
+    int32_t *first_h = ids_h_ + P, *last_h = ids_h_ + 2 * P, *first_d = ids_d_, *last_d = ids_d_ + P;
+    for (int i = 0; i < n; ++i) {
+        const int e = ids_h_[i], at = e >= 0 && e < NE ? at_[(size_t) e] : 2;
+        first_h[i] = at == 0 || (!two && at == 1) ? e : -1;
+        last_h[i] = at == 1 ? e : -1;
+    }
+    const auto up = [&](void* to, const void* from, size_t len) { cudaMemcpyAsync(to, from, len, cudaMemcpyHostToDevice, copy_); };
+    up(first_d, first_h, (size_t) n * 4);
+    if (two) up(last_d, last_h, (size_t) n * 4);
+    up((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*));
+    up((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*));
+    if (two) {
+        cudaEventRecord(there_, copy_);   // the copies sent ahead for this layer went before
+        cudaStreamWaitEvent(st, there_, 0);
+    }
+    const auto products = [&](const int32_t* pairs) {
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, pairs, rows,
+                        (int64_t) rows * g.n_used, out, st, tier->sparse_down(), tier->fmt(l).down_sectors);
+    };
+    for (const auto& [to, from] : own_loose_) up(to, from, bytes);
+    own_loose_.clear();
+    flush_copies(cudaMemcpyHostToDevice, copy_);
+    cudaEventRecord(own_in_, copy_);
     next_until_ = std::max(next_until_, now_ms()) + copies * copy_ms_;
-    if (wait_ahead) cudaStreamWaitEvent(st, next_in_, 0);   // before the next ones are recorded on it
-    send_ahead(l + 1, rows, st);
+    send_ahead(l + 1, rows);
     // the pool's share: jobs of up to MAXT rows an expert
     jobs_.clear();
     std::fill(job_of_.begin(), job_of_.end(), -1);
@@ -242,7 +308,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     if (left > 0)
         for (int i = 0; i < n; ++i) {
             const int e = ids_h_[i];
-            if (e < 0 || e >= NE || cnt_[(size_t) e] == 0) continue;
+            if (e < 0 || e >= NE || at_[(size_t) e] != 2) continue;
             int& j = job_of_[(size_t) e];
             if (j < 0 || jobs_[(size_t) j].nt == bk::cpu::MAXT) {
                 j = (int) jobs_.size();
@@ -255,31 +321,26 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
             job.out[job.nt++] = cpu_out_ + (size_t) cpu_n_ * LT;
             dst_h_[cpu_n_++] = i;
             quant_[(size_t) r] = 1;
-            ids_h_[i] = -1;   // the card leaves the pair out
         }
     if (cpu_n_ > 0) {
         const bk::cpu::NativeFmt* f = &tier->fmt(l);
         bk::cpu::ExpertPool* pool = tier->pool();
         cpu_fut_ = std::async(std::launch::async, [this, f, pool, rows, LT] {
             const auto t = std::chrono::steady_clock::now();
-            for (int r = 0; r < rows; ++r)
-                if (quant_[(size_t) r]) bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+            quant_rows(*pool, {f, lat_h_, acts_, act_stride_, quant_.data(), rows, LT});
             pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         });
         cpu_pending_ = true;
     }
-    cudaMemcpyAsync(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st);
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
-                    (int64_t) rows * g.n_used, out, st, tier->sparse_down(), tier->fmt(l).down_sectors);
+    if (two) products(first_d);
+    cudaStreamWaitEvent(st, own_in_, 0);
+    products(two ? last_d : first_d);
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_, r_off_ += (uint64_t) off;
 }
 
-// Layer `l`'s likeliest experts over the link behind the copies `st` has in hand, into the slots left free.
-void PromptPath::send_ahead(int l, int rows, cudaStream_t st) {
+// Layer `l`'s likeliest experts over the link behind the copies in hand, into the slots left free.
+void PromptPath::send_ahead(int l, int rows) {
     next_.clear(), next_at_.clear();
     next_layer_ = l;
     const Geometry& g = m_.geo();
@@ -293,8 +354,6 @@ void PromptPath::send_ahead(int l, int rows, cudaStream_t st) {
     next_.erase(std::remove_if(next_.begin(), next_.end(), [&](int e) { return !off_pin_[(size_t) l * g.n_expert + e]; }), next_.end());
     if (next_.empty()) return;
     const uint64_t bytes = m_.pack().experts[(size_t) l].blob_bytes, slot = m_.stage_slot();
-    cudaEventRecord(own_out_, st);
-    cudaStreamWaitEvent(copy_, own_out_, 0);
     for (const int e : next_) {
         next_at_.push_back(free_.back());
         free_.pop_back();
@@ -303,7 +362,6 @@ void PromptPath::send_ahead(int l, int rows, cudaStream_t st) {
         batch_len_.push_back(bytes);
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);
-    cudaEventRecord(next_in_, copy_);
     next_until_ += (double) next_.size() * copy_ms_;
 }
 

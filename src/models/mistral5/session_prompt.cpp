@@ -25,8 +25,8 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
     const int E = g_.n_embd;
-    const bool tail = rows <= chunk_from();
-    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    const bool tail = in_windows(rows);
+    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err, rows <= chunk_from())) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         rows = std::min(kRows, rows);
@@ -146,6 +146,13 @@ int Session::chunk_from() const {
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
+// Whether a read of `rows` rows runs in windows: a routed read copies in only what its rows choose, so where one pays it takes
+// about what kRoutedFrom rows take in windows.
+bool Session::in_windows(int rows) const {
+    constexpr int kRoutedFrom = 96;
+    return rows <= std::min(kRoutedFrom, chunk_from()) || (rows <= chunk_from() && !prompt_->routed_pays(rows));
+}
+
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
@@ -186,7 +193,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     prompt_->judge_routed();
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
     const int last = r.n_tokens % PromptPath::kMaxChunk;
-    prompt_->ride(r.n_tokens > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0);
+    prompt_->ride(r.n_tokens > last && last > 2 * kRows && last <= PromptPath::kTailRides ? last : 0);
+    const int windowed = prompt_->tail_ride() > 0 ? 2 * kRows : chunk_from();   // a last piece of at most so many rows
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
@@ -195,7 +203,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
         const int tail = left % PromptPath::kMaxChunk;
-        const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
+        const int bulk = left > tail && tail <= windowed ? left - tail : left;
         // the short last piece rides in the last pass, so it is not spread as a chunk of its own
         const int rem = bulk % PromptPath::kMaxChunk;
         const int ride = bulk > rem && rem > 0 && rem <= prompt_->tail_ride() ? rem : 0;
