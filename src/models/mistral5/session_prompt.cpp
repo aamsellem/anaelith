@@ -225,12 +225,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
     feat_end(r.tokens, done);
-    if (prof_rows_ > 0) {
-        basalt::log::info("basalt mistral5", "prompt prof: %lld rows: gdp %.0f ms, attention %.0f, mlp %.0f, experts %.0f, shared %.0f",
-                          (long long) prof_rows_, prof_ms_[0], prof_ms_[1], prof_ms_[2], prof_ms_[3], prof_ms_[4]);
-        prof_rows_ = 0;
-        std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
-    }
+    prof_prompt_log("");
     return {};
 }
 

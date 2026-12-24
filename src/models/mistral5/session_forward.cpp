@@ -176,7 +176,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
-    const bool wp = window && window_prof() && segs_.empty();
+    const bool wp = (window && window_prof() && segs_.empty()) || prof_prompt_;
     if (wp) prof_mark(0);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
@@ -197,6 +197,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        if (wp) prof_mark(9);
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
         for (float* p : graft_p_)   // anaelith graft: the probe's states through the same rows
             if (p) gdp_scan_prompt(w.proj, P, ab, lab, p + (size_t) b.state * sf, p + (size_t) b.state * sf, rows, s, w.upd, stream_);
@@ -245,6 +246,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state, int64_t prompt_end) {
     sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    if (prof_prompt_) prof_mark(10);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     if (graft_q_ && state >= 0 && !w.prompt_rows(rows)) {   // anaelith graft: the rows' queries to the host
         cudaStreamSynchronize(stream_);
@@ -323,9 +325,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                      w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
             }
+            if (prof_prompt_) prof_mark(11);
             if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
                 sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
                                  att + (size_t) g0 * qd, stream_);
+            if (prof_prompt_) prof_mark(1);
         }
     };
     if (segs_.empty() || state == -1) {
@@ -517,12 +521,25 @@ void Session::prof_mark(int part) {
     std::swap(prof_ev_[0], prof_ev_[1]);
 }
 
+// BASALT_PROMPT_PROF: a read's time by part, synced at each mark.
+void Session::prof_prompt_log(const char* who) {
+    prof_prompt_ = false;
+    if (prof_rows_ <= 0) return;
+    const double* p = prof_ms_;
+    basalt::log::info("basalt mistral5", "prompt prof%s: %lld rows: streams %.0f ms, gdp in %.0f, conv %.0f, recurrence %.0f, gate and out %.0f, "
+                      "attention keys %.0f, selection %.0f, attention %.0f, mlp %.0f, experts %.0f, shared %.0f", who, (long long) prof_rows_,
+                      p[8], p[0], p[9], p[6], p[7], p[10], p[11], p[1], p[2], p[3], p[4]);
+    prof_rows_ = 0;
+    std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
+}
+
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead, int64_t prompt_end) {
     static const bool prof_on = [] {
         const char* e = std::getenv("BASALT_PROMPT_PROF");
         return e != nullptr && *e == '1';
     }();
     const bool prof = (prof_on && w.prompt_rows(rows)) || (window && window_prof());
+    prof_prompt_ = prof && !window;
     if (prof) {
         prof_mark(-1);
         if (only_block <= 0) prof_rows_ += rows;
@@ -540,6 +557,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const StreamRead rd[2] = {a, b};
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
+        if (prof_prompt_) prof_mark(8);
     };
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
@@ -549,6 +567,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
+            if (prof_prompt_) prof_mark(b.b.kind == Kind::Mlp ? 2 : 4);
         }
     };
     const auto& blocks = m_.blocks();
@@ -613,6 +632,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 moe_start(w, b.moe, w.xr, rows, true);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                if (prof_prompt_) prof_mark(3);
             }
         } else {
             step(attn, {}, 1);
@@ -620,7 +640,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end);
-        if (prof && !(b.b.kind == Kind::Gdp && window && window_prof())) prof_mark(b.b.kind == Kind::Gdp ? 0 : 1);
+        if (prof && window && !(b.b.kind == Kind::Gdp && window_prof())) prof_mark(b.b.kind == Kind::Gdp ? 0 : 1);
+        if (prof_prompt_ && b.b.kind == Kind::Sdsa) prof_mark(1);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);
