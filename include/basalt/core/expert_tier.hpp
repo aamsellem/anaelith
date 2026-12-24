@@ -270,7 +270,8 @@ public:
     /// copied before it returns. Homes stay.
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
-    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
+    /// `untouched`: the bytes at the front of a scratch loan nothing wrote (lent_copy): the experts there are the slots' again as they lie.
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, uint64_t untouched = 0);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -648,6 +649,7 @@ private:
     int64_t live_n(int layer) const { return live_.empty() ? base_n(layer) : live_[(size_t) layer]; }
     int64_t live_base() const;
     void count_live();
+    void take_back_untouched(uint64_t untouched);
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is

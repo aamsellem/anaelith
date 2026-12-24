@@ -335,13 +335,10 @@ int main() {
             CHECK(tier.slots() > 0 && tier.slots() < kept);
             for (int l = 0; l < kLayers; ++l) CHECK(tier.locate(l, last[l][3]).dev != nullptr);
             CHECK(bytes_right());
-            CHECK(tier.reclaim(err));
-            CHECK(tier.slots() == full);
+            CHECK(tier.reclaim(err) && tier.slots() == full);
             run(400);
-            CHECK(bytes_right());
-            for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l]);
-            // A scratch loan keeps the same prefix, even across a retry. Writing the entire
-            // borrowed range must leave every retained expert intact.
+            for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l] && bytes_right());
+            // A scratch loan keeps the same prefix, even across a retry. Writing it must leave every retained expert intact.
             CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
             const uint64_t need = (uint64_t) free_b - tier.free_floor() + arena / 2;
             // The first two layers can fill staging before scratch overwrites even a fully used loan.
@@ -354,23 +351,27 @@ int main() {
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment / 2, true, arena));
             CHECK(tier.slots() > 0 && tier.slots() < kept && tier.lent_bytes() > lent);
             int first_layer = 0;
+            const size_t front = tier.lent_bytes() / 2;   // nothing writes the loan's first half: its copies stay in their slots
             std::vector<uint8_t> back(blob);
+            std::vector<const uint8_t*> stay((size_t) kLayers * kExperts);
             for (int l = 0; l < kLayers; ++l)
                 for (int e = 0; e < kExperts; ++e) {
                     const uint8_t* p = tier.lent_copy(l, e, tier.lent_bytes());
                     if (!p) continue;
                     if (l == 0) ++first_layer;
                     const size_t end = (size_t) (p - tier.lent_data()) + blob;
+                    if (end <= front) stay[(size_t) l * kExperts + e] = p;
                     CHECK(!tier.locate(l, e).dev && tier.lent_copy(l, e, end) == p && !tier.lent_copy(l, e, end - 1));
                     CHECK(cudaMemcpy(back.data(), p, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
                     CHECK(!std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + e) * blob, blob));
                 }
             // Each lend can lose its first displacement before a vacated slot is available.
             CHECK(first_layer > 0 && held(0) + first_layer >= before[0] - 2);
-            CHECK(cudaMemset(tier.lent_data(), 0x5a, tier.lent_bytes()) == cudaSuccess);
-            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            CHECK(cudaMemset(tier.lent_data() + front, 0x5a, tier.lent_bytes() - front) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
             CHECK(bytes_right());
-            CHECK(tier.reclaim(err, true));
+            CHECK(tier.reclaim(err, true, nullptr, front));
+            for (int i = 0; i < kLayers * kExperts; ++i) CHECK(!stay[(size_t) i] || tier.locate(i / kExperts, i % kExperts).dev == stay[(size_t) i]);
+            CHECK(std::count(stay.begin(), stay.end(), nullptr) < kLayers * kExperts);
             CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr && tier.slots() == full);
             CHECK(bytes_right());
             run(200);
@@ -399,8 +400,7 @@ int main() {
             // a reclaim that restores: the slots come back holding the experts the lend took off, with the pack's bytes
             CHECK(tier.reclaim(err, /*restore=*/true));
             CHECK(tier.slots() == full);
-            for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l]);
-            CHECK(bytes_right());
+            for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l] && bytes_right());
             // and after lend_all (a sleep, a picture's encoder): every expert the arena held is back in it
             run(100);
             std::vector<uint8_t> had((size_t) kLayers * kExperts);
