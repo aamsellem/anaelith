@@ -85,7 +85,9 @@ bool SessionRequest::splice_live(bool parked_one) {
         return best;
     };
     basalt::core::CheckpointBytes last;   // the state that ends up at d.end
-    if (d.end_from == L) {
+    if (d.made) {
+        // made below, once the changes are read
+    } else if (d.end_from == L) {
         if (const auto r = rt_.save_running_now(last, L); !r.ok()) return false;
     } else if (const ConvCheckpoint* c = check_at(d.end_from, d.end_from)) {
         last = c->state_a;
@@ -103,16 +105,18 @@ bool SessionRequest::splice_live(bool parked_one) {
     };
     // The state made at `from` set down at `p`: the session's tokens are the prompt's from here on.
     const auto set_state = [&](const basalt::core::CheckpointBytes& state, int64_t from, int64_t p) {
+        if (from <= 0 || p <= 0 || state.size() == 0) return basalt::model::Result{basalt::model::Status::Error, "no state to set down"};
         (void) s.set_history(ids32.data(), p);
         const int64_t W = rules.window;
         basalt::core::CheckpointBytes wide;
-        const bool young = W > 0 && from > 0 && from < W && p > from;
-        if (young) {   // a ring not yet full: zeros in the places before it, which add nothing
-            wide.resize((size_t) std::min(p, W) * (state.size() / (size_t) from));
-            std::memset(wide.data(), 0, wide.size() - state.size());
-            std::memcpy(wide.data() + (wide.size() - state.size()), state.data(), state.size());
+        const int64_t has = std::min(from, W), wants = std::min(p, W);
+        if (has != wants) {   // a ring not full at one of the two: its latest places, zeros before them, which add nothing
+            const size_t cell = state.size() / (size_t) has, same = (size_t) std::min(has, wants) * cell;
+            wide.resize((size_t) wants * cell);
+            std::memset(wide.data(), 0, wide.size() - same);
+            std::memcpy(wide.data() + (wide.size() - same), state.data() + (state.size() - same), same);
         }
-        if (const auto r = rt_.restore_running_from(young ? wide : state, p); !r.ok()) return r;
+        if (const auto r = rt_.restore_running_from(has != wants ? wide : state, p); !r.ok()) return r;
         return s.shift_state(from, p);
     };
     // beside decoding slots a read goes chunk by chunk on the model's grid, their windows with it (read_to)
@@ -180,6 +184,7 @@ bool SessionRequest::splice_live(bool parked_one) {
                 const ConvCheckpoint* c = check_at(b.from + (own ? 0 : std::max<int64_t>(rules.window, 1)), b.from + b.len);
                 if (c && b.from + b.len - (int64_t) c->ids.size() > kNear) c = nullptr;
                 p = c ? b.to + ((int64_t) c->ids.size() - b.from) : std::max<int64_t>(b.to, stop - rules.run_up);
+                if (!c && own && p < prev_at) p = std::min(prev_at, stop);   // the state from the start is this prompt's own at its place
                 if (const auto r = set_state(c ? c->state_a : prev, c ? (int64_t) c->ids.size() : prev_at, p); !r.ok()) return fail(r.message);
             } else if (resume > 0) {
                 if (const auto r = set_state(prev, prev_at, resume); !r.ok()) return fail(r.message);
@@ -191,7 +196,7 @@ bool SessionRequest::splice_live(bool parked_one) {
             if (!own_cells.empty())
                 if (const auto r = s.cells_out(keep_from, stop - keep_from, own_cells.data()); !r.ok()) return fail(r.message);
             if (const auto r = read_at(p, k.to); !r.ok()) return fail(r.message);
-            if (i + 1 < plan.size()) {
+            if (i + 1 < plan.size() || d.made) {
                 if (const auto r = rt_.save_running_now(prev, k.to); !r.ok()) return fail(r.message);
                 prev_at = k.to;
             }
@@ -200,8 +205,18 @@ bool SessionRequest::splice_live(bool parked_one) {
             again += stop - p, read += k.to - stop;
         }
     }
-    if (const auto r = set_state(last, d.end_from, d.end); !r.ok()) return fail(r.message);
-    if (rules.window > 0 && d.end_from != d.end)
+    if (d.made) {   // from the latest state that has read this prompt alone, over the last tokens before the end
+        const int64_t p = d.end - rules.run_up;
+        std::vector<uint8_t> own_cells(s.splice_bytes(rules.run_up + 1));
+        if (const auto r = s.cells_out(p - 1, rules.run_up + 1, own_cells.data()); !r.ok()) return fail(r.message);
+        if (const auto r = set_state(prev, prev_at, p); !r.ok()) return fail(r.message);
+        if (const auto r = read_at(p, d.end); !r.ok()) return fail(r.message);
+        if (const auto r = rt_.save_running_now(last, d.end); !r.ok()) return fail(r.message);
+        if (const auto r = s.cells_in(p - 1, rules.run_up + 1, own_cells.data()); !r.ok()) return fail(r.message);
+        again += rules.run_up;
+    }
+    if (const auto r = set_state(last, d.made ? d.end : d.end_from, d.end); !r.ok()) return fail(r.message);
+    if (rules.window > 0 && !d.made && d.end_from != d.end)
         if (const auto r = rt_.save_running_now(last, d.end); !r.ok()) return fail(r.message);
     // The checkpoints of the shared start stay as they are. One inside a stretch goes along when a user's turn opened before it: one
     // that only holds the system prompt would serve other chats, which read theirs once instead.

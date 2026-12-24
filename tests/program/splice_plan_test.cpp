@@ -107,7 +107,7 @@ int run_splice_plan_test() {
     }
     {
         const auto d = splice_decide(held, join({sys, day2, tools, m, hist, m, q2}), {}, 0, r, opens);
-        check(!d.ok && d.plan.empty(), "no state inside the stretch: never the one that read the old question");
+        check(d.ok && d.made && d.end == turn + 1 && d.end_from != (int64_t) held.size(), "no state inside the stretch: one is made, never the one that read the old question");
     }
     {
         const auto d = splice_decide(held, join({sys, day1, tools, m, hist, m, q2}), {{212, 0}}, 212, r, opens);
@@ -126,7 +126,7 @@ int run_splice_plan_test() {
         w.window = 2048;
         const V h2 = join({sys, tools, m, hist, day1, run(70, 1500)});
         const auto d = splice_decide(h2, join({sys, tools, m, hist, day2, run(70, 1500), m, q2}), {{(int64_t) h2.size() - 1500, 0}}, 3000, w, opens);
-        check(!d.ok, "a ring that still holds the replaced tokens is not used");
+        check(!d.ok || d.made, "a ring that still holds the replaced tokens is not used");
     }
     {
         const auto d = splice_decide(held, join({sys, tools, day1, run(80, 60000), run(81, 60000), m, hist, m, q2}), {{turn, 0}}, 0, r, opens);
