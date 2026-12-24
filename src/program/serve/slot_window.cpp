@@ -5,6 +5,9 @@
 #include "prompt_parts.hpp"
 #include "state.hpp"
 
+#include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/spec/json_escape.hpp"
+
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
@@ -16,6 +19,52 @@
 #include <iterator>
 
 namespace basalt::program::serve {
+
+int32_t Runtime::json_call_token() {
+    if (json_call_ != -2) return json_call_;
+    json_call_ = -1;
+    static const bool on = [] { const char* e = std::getenv("BASALT_JSON_COPIES"); return !e || *e != '0'; }();
+    const auto& form = basalt::program::grammar::tool_form();
+    if (!on || !form.json_args || form.call_open.empty() || !text_tokenizer_note.empty()) return json_call_;
+    std::vector<int32_t> ids;
+    std::string err;
+    std::lock_guard<std::mutex> lk(text_tokenizer_mu);
+    if (text_tokenizer.encode(form.call_open, true, {}, {}, ids, err) && ids.size() == 1 && text_tokenizer.is_special(ids[0])) json_call_ = ids[0];
+    return json_call_;
+}
+
+// The first call of a reply: the last kEscaped tokens of the conversation are spelled again as a JSON string would hold them.
+void Runtime::escaped_feed(BSlot& sl, int32_t y) {
+    constexpr size_t kEscaped = 49152;
+    const int32_t opener = json_call_token();
+    if (opener < 0) return;
+    bool opens = y == opener;
+    if (!sl.call_looked) {
+        sl.call_looked = true;
+        for (size_t i = sl.ids.size(), k = 0; !opens && i-- > 0 && k < 48; ++k) opens = sl.ids[i] == opener;
+    }
+    if (opens && !sl.esc) {
+        const auto t0 = Clock::now();
+        std::string text;
+        for (size_t i = sl.ids.size() > kEscaped ? sl.ids.size() - kEscaped : 0; i < sl.ids.size(); ++i) {
+            const std::string_view b = token_bytes(sl.ids[i]);
+            if (b.empty()) text += ' ';   // a control token: the texts around it are apart
+            else basalt::spec::json_escape(b, text);
+        }
+        std::vector<int32_t> ids;
+        std::string err;
+        {
+            std::lock_guard<std::mutex> lk(text_tokenizer_mu);
+            if (!text_tokenizer.encode(text, false, {}, {}, ids, err)) ids.clear();
+        }
+        sl.esc = std::make_unique<basalt::spec::SuffixDrafter>(4, 64, ids.size() + 65536);
+        sl.esc->append(ids.data(), ids.size());
+        sl.in_call = true;
+        basalt::log::info("basalt serve", "copies into a call: %zu tokens of the conversation as JSON spells them in %.1f ms", ids.size(),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    }
+    if (sl.in_call) sl.esc->append(y);
+}
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
@@ -66,6 +115,14 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
             w.match = sl.sfx->last_match();
             k = basalt::spec::SuffixDrafter::trusted(k, w.match, most, plain);
+            if (sl.in_call && lookup > most) {   // the same text as JSON spells it, where it matches further back
+                std::vector<int32_t> esc((size_t) lookup);
+                const int ke = sl.esc->propose(lookup - 1, esc.data()), me = sl.esc->last_match();
+                if (ke > 0 && me > w.match) {
+                    k = basalt::spec::SuffixDrafter::trusted(ke, me, most, false), w.match = me;
+                    std::copy_n(esc.begin(), k, sl.sbuf.begin());
+                }
+            }
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
@@ -290,7 +347,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
-        if (sl.sfx) sl.sfx->append(y);
+        if (sl.sfx) sl.sfx->append(y), escaped_feed(sl, y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;

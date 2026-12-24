@@ -445,6 +445,7 @@ public:
     std::string ckpt_why{};
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
     basalt::program::Tokenizer text_tokenizer{};
+    std::mutex text_tokenizer_mu{};   ///< encode() keeps scratch: the reader thread's prompts, the slots' escaped copies
     std::string text_tokenizer_note{};
     /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.
     std::string_view token_bytes(int32_t id) const {
@@ -487,6 +488,11 @@ public:
     /// holds one and may hold its continuation's beside it, and queued requests hold theirs.
     size_t prompts_cap() const { return 64 + 4 * bs.size(); }
     /// The tokens an idle slot's conversation holds for its next turn; null when it holds none (or is decoding).
+    /// The token after which a reply writes a call's JSON arguments (-1: none), and a slot's reply token for its escaped copies.
+    int32_t json_call_token();
+    struct BSlot;
+    void escaped_feed(BSlot& sl, int32_t y);
+    int32_t json_call_ = -2;   ///< -2: not looked up yet
     const std::vector<int32_t>* idle_ids(int b) const;
     /// The same conversation's staleness, pictures and checkpoints.
     bool idle_is_live(int b) const { return b == 0 && slot0_solo() && live_ok && !live.empty(); }
@@ -578,6 +584,10 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        // A model that writes a call's arguments as JSON spells a file it copies with escapes, so the text it read never matches past a line's
+        // end. From the token that opens a call on, copies also come from the conversation's text as JSON spells it, then the call itself.
+        std::unique_ptr<basalt::spec::SuffixDrafter> esc;
+        bool in_call = false, call_looked = false;   ///< looked: whether the prompt itself ends inside a call (a forced one)
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
