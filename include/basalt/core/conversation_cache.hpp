@@ -295,6 +295,7 @@ struct ConversationCheckpoint {
 inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
     int64_t root = 0, turn = 0;
     for (const auto& c : checkpoints) {
+        if (c.settle) continue;   // where a read at rest stands
         const int64_t pos = (int64_t) c.ids.size();
         if (pos > kept) return false;
         if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, pos);
@@ -673,11 +674,11 @@ public:
 
     int64_t live_tokens(size_t index) const { return (int64_t) entries_.at(index).live.ids.size(); }
 
-    /// Each parked text conversation's index, tokens and checkpoints.
+    /// Each parked text conversation's index, end (tokens, staleness) and checkpoints.
     template <class F>
     void each_text(bool cvec, F&& f) const {
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (const auto& e = entries_[i]; e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(i, e.live.ids, e.checkpoints);
+            if (const auto& e = entries_[i]; e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(i, e.live, e.checkpoints);
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
@@ -687,7 +688,7 @@ public:
     bool shares_start_only(const Match& m) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size()) return false;
         for (const auto& c : entries_[m.index].checkpoints)
-            if ((int64_t) c.ids.size() > m.tokens) return true;
+            if (!c.settle && (int64_t) c.ids.size() > m.tokens) return true;
         return false;
     }
 
@@ -846,7 +847,7 @@ public:
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+                if (!c.settle && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
             if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest)) {
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);

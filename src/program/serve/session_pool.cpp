@@ -176,6 +176,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
+        image.live.stale = b >= 0 ? bs[(size_t) b].stale : live_stale;
         if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
             if (merge_solo) {
@@ -220,6 +221,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
             disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
+            image.live.stale = b >= 0 ? bs[(size_t) b].stale : live_stale;
             if (capture(image, ids, imgs, {}, cvec, e)) {
                 image.checkpoints = cks;
                 bytes = image.bytes();

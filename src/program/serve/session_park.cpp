@@ -151,6 +151,7 @@ bool SessionRuntime::park_idle_slot(int b) {
             basalt::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
             std::string se;
+            image.live.stale = b >= 0 ? bs[(size_t) b].stale : solo_out != nullptr ? solo_out->stale : live_stale;
             if (!capture(image, ids, imgs, none, cvec, se)) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return RamPark::Abort;

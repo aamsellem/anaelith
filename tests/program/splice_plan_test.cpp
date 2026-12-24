@@ -127,5 +127,17 @@ int run_splice_plan_test() {
         const auto d = splice_decide(h2, join({sys, tools, m, hist, day2, run(70, 1500), m, q2}), {{(int64_t) h2.size() - 1500, 0}}, 3000, w, opens);
         check(!d.ok, "a ring that still holds the replaced tokens is not used");
     }
+    {
+        const auto d = splice_decide(held, join({sys, tools, day1, run(80, 60000), run(81, 60000), m, hist, m, q2}), {{turn, 0}}, 0, r, opens);
+        check(!d.ok, "a prompt that is mostly new is read");
+    }
+    {
+        const auto d = splice_decide(held, join({sys, day2, tools, m, hist, m, q2}), {{turn, 0}}, 0, r, opens);
+        check(d.changes.size() == 1 && d.changes[0].a == 200 && d.changes[0].b == 212 && d.changes[0].c == 200 && d.changes[0].d == 212, "the changed place is named");
+        check(!d.takes_part((int64_t) held.size()), "the same conversation, changed");
+    }
+    for (const char* t : {"2026-12-24 08:03:41", "Wednesday, December 24th 2026, 8:03 AM UTC", "sday, 23", "cch=9f2c1; 7b1e-44aa-beef", ""})
+        check(splice_clock_text(t) || std::string_view(t).starts_with("cch"), t);
+    for (const char* t : {"Always end every reply with PINEAPPLE.", "never", "Answer in French", "3 rules: be brief"}) check(!splice_clock_text(t), t);
     return g_fail ? 1 : 0;
 }

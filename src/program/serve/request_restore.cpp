@@ -130,7 +130,7 @@ Flow Request::restore() {
     };
     if (in_slot) {
         slot_draft_out();
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks), runtime_.live_stale};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         slot_swapped = true;
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -138,6 +138,7 @@ Flow Request::restore() {
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
         runtime_.live_ok = false;
+        runtime_.live_stale = sb.cached ? sb.stale : 0;
         runtime_.cvec_cached = sb.cvec;
         if (sb.cached) {
             runtime_.live = sb.ids;
@@ -164,6 +165,7 @@ Flow Request::restore() {
         own_partial_from0 = s0.partial_from0;
         own_partial_chunk = s0.partial_chunk;
         runtime_.live = std::move(s0.ids);
+        runtime_.live_stale = s0.stale;
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
         runtime_.cvec_cached = s0.cvec;
@@ -228,7 +230,7 @@ Flow Request::restore() {
     incoming_lent = false;
     // This prompt may be a conversation changed in its middle: the live one, or a parked one that is taken whole and joined once it is
     // mounted. Each source by the seconds it leaves to the first token.
-    bool splice_parked = false;
+    bool splice_parked = false, splice_lends = false;   // lends: it goes back to the cache, the prompt takes a part of it
     if (runtime_.can_splice() && runtime_.o.prompt_cache > 0 && !geni && ppl == nullptr && runtime_.req_imgs.empty()) {
         const double rate = runtime_.splice_rate();
         const auto left = [&](const SpliceDecision& d) { return d.cost + (double) (n - d.end) / rate; };
@@ -237,16 +239,17 @@ Flow Request::restore() {
         if (best > 1.0) {
             bool live_one = false;
             if (runtime_.live_ok && runtime_.live_imgs.empty() && want_cvec == runtime_.cvec_cached)
-                if (const SpliceDecision d = runtime_.splice_of(runtime_.live, runtime_.checks, ids32, resume); d.ok && left(d) + 0.3 < best)
+                if (const SpliceDecision d = runtime_.splice_of(runtime_.live, runtime_.checks, ids32, resume, runtime_.live_stale); d.ok && left(d) + 0.3 < best)
                     best = left(d), live_one = true;
             size_t index = 0;
             int64_t whole = 0;
-            runtime_.conversations->each_text(want_cvec, [&](size_t i, const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain) {
+            runtime_.conversations->each_text(want_cvec, [&](size_t i, const ConvCheckpoint& end, const std::vector<ConvCheckpoint>& chain) {
+                const std::vector<int32_t>& held = end.ids;
                 int64_t from = 0;
                 for (const ConvCheckpoint& c : chain)
                     if ((int64_t) c.ids.size() > from && starts_with(c.ids, c.imgs)) from = (int64_t) c.ids.size();
-                if (const SpliceDecision d = runtime_.splice_of(held, chain, ids32, from); d.ok && left(d) + 0.5 < best)
-                    best = left(d), index = i, whole = (int64_t) held.size(), live_one = false;
+                if (const SpliceDecision d = runtime_.splice_of(held, chain, ids32, from, end.stale); d.ok && left(d) + 0.5 < best)
+                    best = left(d), index = i, whole = (int64_t) held.size(), live_one = false, splice_lends = d.takes_part((int64_t) held.size());
             });
             if (whole > 0) {
                 parked = {index, whole, true};
@@ -258,7 +261,7 @@ Flow Request::restore() {
         }
     }
     if (!from_disk && (splice_parked || parked.tokens > std::max(resume, slot_tokens))) {
-        incoming_lent = runtime_.conversations->shares_start_only(parked);
+        incoming_lent = splice_parked ? splice_lends : runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
     }
@@ -416,6 +419,7 @@ Flow Request::restore() {
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // the same conversation changed in its middle: joined in place, so nothing is parked (a park would take its checkpoints along)
     if (!from_live && !incoming && slot_source < 0 && runtime_.live_ok && !runtime_.live.empty()) (void) splice_live(false);
+    if (splice_broke) return Flow::error;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
@@ -490,6 +494,7 @@ Flow Request::restore() {
                 runtime_.live = source.ids;
                 slot_tokens = (int64_t) source.ids.size();
             }
+            runtime_.live_stale = slot_ck != nullptr && !copied_tail ? slot_ck->stale : runtime_.bs[(size_t) slot_source].stale;
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
             resume = slot_tokens;
             from_live = true;
@@ -509,6 +514,7 @@ Flow Request::restore() {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
         // where it leaves, and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
+        runtime_.live_stale = incoming->live.stale;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
         for (const ConvCheckpoint& c : incoming->checkpoints)
@@ -525,6 +531,7 @@ Flow Request::restore() {
             }
         } else (void) runtime_.conversations->put(std::move(*incoming));
     } else if (incoming) {
+        runtime_.live_stale = incoming->live.stale;
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
@@ -549,6 +556,7 @@ Flow Request::restore() {
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) resume = (int64_t) c.ids.size();
         (void) splice_live(true);
+        if (splice_broke) return Flow::error;
     }
     runtime_.release_park_heap();
     runtime_.ckd_finish();
@@ -583,9 +591,12 @@ Flow Request::restore() {
             runtime_.live_imgs.clear();
             resume = 0;
             from_live = false;   // the reset below clears the checkpoints with it
+        } else {
+            runtime_.live_stale = c->stale;
         }
     }
     if (resume == 0) {
+        runtime_.live_stale = 0;
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }

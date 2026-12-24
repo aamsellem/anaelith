@@ -446,6 +446,10 @@ public:
     virtual bool splices_cells() const { return false; }
     /// Where the last user's turn opens in ids[0..n), past `from` (-1: nowhere, or this model's chat format names none).
     virtual int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const { (void) ids; (void) n; (void) from; return -1; }
+    /// Where the first user's turn opens in ids[0..n) (n: nowhere).
+    virtual int64_t first_user_turn(const int32_t* ids, int64_t n) const { (void) ids; return n; }
+    /// While on, the drafter's own memory stays as it is: the tokens read are those it has read (a read at rest).
+    virtual void hold_drafter(bool on) { (void) on; }
     /// The host bytes of n cells for cells_out and cells_in.
     virtual size_t splice_bytes(int64_t n) const { return cells_bytes(n); }
     /// The tokens before a change whose reading brings another place's running state to this one.

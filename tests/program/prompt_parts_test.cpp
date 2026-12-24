@@ -255,6 +255,7 @@ int run_prompt_parts_test() {
         std::vector<int32_t> ids;
         std::vector<int32_t> imgs;
         bool anchor = false;
+        bool settle = false;
     };
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
@@ -409,6 +410,7 @@ int run_prompt_parts_test() {
             std::vector<int32_t> imgs;
             uint64_t used;
             bool anchor = false;
+            bool settle = false;
         };
         std::vector<StampedCk> chain, slot;
         uint64_t clock = 0;

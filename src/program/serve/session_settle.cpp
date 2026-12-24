@@ -18,15 +18,13 @@ double rest_after() {
 }
 }  // namespace
 
-std::vector<ConvCheckpoint>& SessionRuntime::idle_checks(int b) {
-    return b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[(size_t) b].checks;
-}
+std::vector<ConvCheckpoint>& SessionRuntime::idle_checks(int b) { return idle_is_live(b) ? checks : bs[(size_t) b].checks; }
 
 int SessionRuntime::settle_slot() {
     for (int b = 0; b < (int) bs.size(); ++b) {
         const std::vector<int32_t>* ids = idle_ids(b);
-        if (!ids || bs[(size_t) b].swapped) continue;
-        if (!(b == 0 && slot0_solo() && live_ok && !live.empty() ? live_imgs : bs[(size_t) b].imgs).empty()) continue;
+        if (!ids || bs[(size_t) b].swapped || bs[(size_t) b].partial || !idle_imgs(b).empty()) continue;
+        if (idle_stale(b) > 0) return b;
         for (const ConvCheckpoint& c : idle_checks(b))
             if (c.stale > 0 && c.ids.size() <= ids->size()) return b;
     }
@@ -59,15 +57,22 @@ bool SessionRuntime::settle_piece(int b) {
     const int64_t L = (int64_t) ids.size();
     const auto t0 = Clock::now();
     ckd_finish();
-    int64_t from = 0, stop = L;
+    // checkpoints a request left aside in slot 0's own chain are not on this conversation's way: the spliced ones go
+    if (b == 0 && &chain != &checks)
+        checks.erase(std::remove_if(checks.begin(), checks.end(), [](const ConvCheckpoint& c) { return c.stale > 0; }), checks.end());
+    int64_t from = 0, stop = L, due = L + 1;
     const ConvCheckpoint* exact = nullptr;
-    for (const ConvCheckpoint& c : chain) {
+    for (const ConvCheckpoint& c : chain)
+        if (c.stale > 0) due = std::min(due, (int64_t) c.ids.size());
+    for (const ConvCheckpoint& c : chain) {   // the last exact one with none spliced before it
         const int64_t p = (int64_t) c.ids.size();
-        if (p <= L && c.stale == 0 && c.imgs.empty() && p > from) from = p, exact = &c;
+        if (p <= L && p < due && c.stale == 0 && c.imgs.empty() && p > from) from = p, exact = &c;
     }
     for (const ConvCheckpoint& c : chain)   // each spliced checkpoint is made again at its place
         if (const int64_t p = (int64_t) c.ids.size(); c.stale > 0 && p > from) stop = std::min(stop, p);
-    const int64_t piece = std::max<int64_t>(2048, (int64_t) (splice_rate() / 2048.0) * 2048);   // about a second's read
+    int64_t piece = std::max<int64_t>(2048, (int64_t) (splice_rate() / 2048.0) * 2048);   // about a second's read
+    if (s.splice_window() > 0 && settle_rate_ > 0)   // a model whose chunk does not stop: about half a second, slower as it goes deeper
+        piece = std::clamp<int64_t>((int64_t) (0.5 * settle_rate_ / 512.0) * 512, 512, piece);
     stop = std::min(stop, (from / piece + 1) * piece);
     const auto say = [&](const std::string& why) {
         log::warn("basalt serve", "at rest: the spliced conversation of %lld tokens is not read again: %s", (long long) L, why.c_str());
@@ -79,14 +84,17 @@ bool SessionRuntime::settle_piece(int b) {
     const auto put_back = [&] {
         (void) s.set_history(ids.data(), L);
         const auto r = restore_running_from(end, L);
+        s.hold_drafter(false);
         if (r.ok()) return true;
         log::warn("basalt serve", "at rest: the conversation's state did not go back (%s): it is dropped", r.message.c_str());
+        (void) s.set_history(ids.data(), 0);
         if (b == 0 && slot0_solo()) live.clear(), live_ok = false;
         bs[(size_t) b].cached = false;
         chain.clear();
         return false;
     };
     if (!pool_yield_read(b, stop - from)) return say("no room for the read");
+    s.hold_drafter(true);   // its memory is of the same tokens
     if (exact) {
         (void) s.set_history(ids.data(), from);
         if (const auto r = restore_running_from(exact->state_a, from); !r.ok()) return put_back(), say(r.message);
@@ -97,7 +105,9 @@ bool SessionRuntime::settle_piece(int b) {
     p.stop = [&] { return stopped = stopped || line_waiting(); };
     p.progress = [](int) { basalt::core::progress_beat(); };
     p.live = [](int) { basalt::core::progress_beat(); };
+    const auto t1 = Clock::now();
     const auto r = s.prefill_chunk(p);
+    if (r.ok() && !stopped) settle_rate_ = (double) (stop - from) / std::max(1e-3, std::chrono::duration<double>(Clock::now() - t1).count());
     s.end_prompt();
     conversations->limit_reuse(from);   // the cells past it are no longer the ones a parked image left
     if (!r.ok()) return put_back(), say(r.message);
@@ -107,29 +117,20 @@ bool SessionRuntime::settle_piece(int b) {
     bool at_check = false;
     for (ConvCheckpoint& c : chain)
         if ((int64_t) c.ids.size() == stop) c.state_a = here, c.stale = 0, at_check = true;
-    // the piece's end is a checkpoint of its own until the next one, so what is read stays read
-    chain.erase(std::remove_if(chain.begin(), chain.end(), [&](const ConvCheckpoint& c) { return c.source == ConvCheckpoint::kPeriodic && c.settle && (int64_t) c.ids.size() < stop; }),
-                chain.end());
-    bool left = false;
-    for (const ConvCheckpoint& c : chain) left = left || c.stale > 0;
-    if (!left && stop < L) left = true;
+    // the mark of where this read stands moves on, so what is read stays read; a request in between leaves it in the chain
+    chain.erase(std::remove_if(chain.begin(), chain.end(), [&](const ConvCheckpoint& c) { return c.settle; }), chain.end());
     if (stop == L) {   // the session stands at its end, all of it read
-        for (ConvCheckpoint& c : chain) c.stale = 0;
+        s.hold_drafter(false);
+        if (idle_is_live(b)) live_stale = 0;
+        else bs[(size_t) b].stale = 0;
         log::info("basalt serve", "at rest: the spliced conversation of %lld tokens was read again (%lld tokens in %.1f s): its memory is a whole read's",
                   (long long) L, (long long) settle_tokens_, settle_ms_ / 1000.0);
-        settle_tokens_ = 0, settle_ms_ = 0;
+        settle_tokens_ = 0, settle_ms_ = 0, settle_rate_ = 0;
         return true;
     }
     if (!at_check) {
         ConvCheckpoint c;
         c.source = ConvCheckpoint::kPeriodic, c.settle = true, c.ids.assign(ids.begin(), ids.begin() + stop), c.state_a = std::move(here), c.used = ++check_clock;
-        chain.push_back(std::move(c));
-    }
-    // the last stretch, past every checkpoint, still holds the old text's cells: a mark at the end keeps it due
-    const bool marked = std::any_of(chain.begin(), chain.end(), [&](const ConvCheckpoint& c) { return c.stale > 0 && (int64_t) c.ids.size() > stop; });
-    if (!marked) {
-        ConvCheckpoint c;
-        c.source = ConvCheckpoint::kTurnEnd, c.ids = ids, c.state_a = end, c.stale = 1, c.used = ++check_clock;
         chain.push_back(std::move(c));
     }
     return put_back();

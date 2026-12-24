@@ -172,7 +172,7 @@ size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t med
     for (size_t i = 0; i < checks.size(); ++i) {
         if (i == root) continue;
         if (any == checks.size() || checks[i].ids.size() < checks[any].ids.size()) any = i;
-        if ((int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b && !checks[i].anchor &&
+        if ((int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b && !checks[i].anchor && !checks[i].settle &&
             (oldest == checks.size() || checks[i].ids.size() < checks[oldest].ids.size())) oldest = i;
     }
     return oldest < checks.size() ? oldest : any;
@@ -219,7 +219,7 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
             keep.push_back(i);
     // the anchor too: the next user turn resumes from it once the tool calls past it are dropped from the history
     for (const size_t i : on)
-        if (checks[i].anchor && std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i);
+        if ((checks[i].anchor || checks[i].settle) && std::find(keep.begin(), keep.end(), i) == keep.end()) keep.push_back(i);   // and where a read at rest stands
     std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     for (const size_t i : keep) out.push_back(std::move(checks[i]));
     std::sort(keep.begin(), keep.end());

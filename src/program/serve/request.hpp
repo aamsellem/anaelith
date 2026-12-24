@@ -243,6 +243,7 @@ protected:
     /// prompt's up to `resume` (set, with from_live), nothing changed otherwise.
     /// `parked_one`: it was taken from the RAM tier for this prompt.
     virtual bool splice_live(bool parked_one) { (void) parked_one; return false; }
+    bool splice_broke = false;  ///< a slot's window failed beside its reads: the engine ends as after any failed window
     int64_t spliced_read = 0;   ///< tokens it read, before `resume`
     /// Where the last user's turn opens past `resume`, for a checkpoint there (-1: none): what a client changes most is what comes after.
     virtual int64_t user_turn_at() const { return -1; }

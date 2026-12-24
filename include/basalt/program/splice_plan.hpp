@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -105,6 +106,11 @@ struct SpliceState {
     int64_t stale = 0;
 };
 
+/// A changed place: held[a, b) became next[c, d).
+struct SpliceChange {
+    int64_t a = 0, b = 0, c = 0, d = 0;
+};
+
 struct SpliceDecision {
     std::vector<SpliceKeep> plan;   ///< the stretches kept; with `in_place` the first is the shared start past `resume`
     bool in_place = false;
@@ -114,8 +120,11 @@ struct SpliceDecision {
     int64_t kept = 0, dropped = 0;  ///< held tokens kept without a read past `resume`; held tokens the prompt no longer has
     int64_t stale = 0;              ///< of the state at the end
     double cost = 0, saved = 0;     ///< seconds, about
+    std::vector<SpliceChange> changes;   ///< up to `end`
     std::string why;                ///< why not
     bool ok = false;
+    /// Whether the prompt takes a part of a conversation that goes on elsewhere, rather than being that conversation changed.
+    bool takes_part(int64_t held) const { return dropped > std::max<int64_t>(16384, held / 4); }
 };
 
 /// Whether and how `next` is joined from `held`, read from `resume` on otherwise. `states` are the held conversation's checkpoints,
@@ -182,6 +191,12 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     int64_t still = d.prefix;   // the held tokens up to end_from that the prompt holds too
     for (const SpliceKeep& k : same) still += std::clamp<int64_t>(d.end_from - k.from, 0, k.len);
     for (const SpliceKeep& k : plan) d.kept += k.len;
+    int64_t a = d.prefix, c = d.prefix;
+    for (const SpliceKeep& k : same) {
+        if (k.from >= d.end_from) break;
+        d.changes.push_back({a, k.from, c, k.to});
+        a = k.from + k.len, c = k.to + k.len;
+    }
     d.dropped = L - d.prefix;
     for (const SpliceKeep& k : same) d.dropped -= k.len;
     d.stale += std::max<int64_t>(0, d.end_from - still);
@@ -194,8 +209,39 @@ SpliceDecision splice_decide(const std::vector<int32_t>& held, const std::vector
     d.saved = (double) (d.end - resume) / r.rate - d.cost;
     if (d.saved < r.gain || d.saved < 0.2 * (double) (d.end - resume) / r.rate) d.why = "a read is as quick";
     else if ((double) d.stale > r.stale * (double) n) d.why = "the memory has read too much that is gone";
+    else if ((double) (d.end - still) > r.stale * (double) n) d.why = "too much of the prompt is new to the memory";
     else d.ok = true;
     return d;
+}
+
+/// Whether a changed place in a system prompt is a clock's or an identifier's: digits, what stands between them, the words of a date, and
+/// words that hold digits or only hexadecimal letters. Anything else is an instruction, which everything after it was read under.
+inline bool splice_clock_text(std::string_view text) {
+    static constexpr std::string_view kWords[] = {
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december", "jan", "feb", "mar",
+        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "mon", "tue", "wed", "thu", "fri", "sat", "sun", "am", "pm", "utc", "gmt", "z", "t", "st", "nd", "rd", "th", "h", "min", "s", "ms"};
+    // a cut inside a word ("Wednes|day") leaves a piece of one: a piece of a listed word is as good
+    for (size_t i = 0; i < text.size();) {
+        const auto word = [&](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (unsigned char) ch >= 0x80; };
+        if (!word(text[i])) {
+            ++i;
+            continue;
+        }
+        std::string w;
+        bool digit = false, hex = true;
+        for (; i < text.size() && word(text[i]); ++i) {
+            const char ch = text[i] >= 'A' && text[i] <= 'Z' ? (char) (text[i] + 32) : text[i];
+            digit = digit || (ch >= '0' && ch <= '9');
+            hex = hex && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+            w += ch;
+        }
+        if (digit || (hex && w.size() >= 2)) continue;
+        bool listed = false;
+        for (const std::string_view k : kWords) listed = listed || k == w || (w.size() >= 3 && k.find(w) != std::string_view::npos);
+        if (!listed) return false;
+    }
+    return true;
 }
 
 /// The rules as set by the environment: BASALT_SPLICE=N keeps stretches of N tokens or more (0: changed prompts are read again from the

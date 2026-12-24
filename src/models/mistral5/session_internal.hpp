@@ -185,6 +185,7 @@ public:
     size_t running_bytes() const override;
     // anaelith graft (an experiment, tools only): the kept DeltaProduct states [layers][heads][V][K] and their size, the cells of
     // [pos, pos + n) between the card and the host, and a probe that carries two more states through every prompt scan
+    int64_t first_user_turn(const int32_t* ids, int64_t n) const override { return std::find(ids, ids + n, 3) - ids; }
     int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const override {
         for (int64_t i = n - 2; i > from; --i)
             if (ids[i] == 3) return i;   // [INST]

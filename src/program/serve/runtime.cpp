@@ -449,19 +449,14 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
         if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
             c.used = ++check_clock;
             if (source > c.source) c.source = source;
+            c.settle = false;
             return true;
         }
     return false;
 }
 
-// A state read on from a spliced one has read what that one has.
-static void inherit_stale(const std::vector<ConvCheckpoint>& chain, ConvCheckpoint& c) {
-    for (const ConvCheckpoint& k : chain)
-        if (k.ids.size() < c.ids.size()) c.stale = std::max(c.stale, k.stale);
-}
-
 void Runtime::keep_check(ConvCheckpoint&& c) {
-    inherit_stale(checks, c);
+    c.stale = std::max(c.stale, live_stale);   // a state read on from a spliced one has read what that one has
     c.used = ++check_clock;
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
@@ -574,7 +569,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
         err.clear();
         return true;
     }
-    inherit_stale(sl.checks, c);
+    c.stale = std::max(c.stale, sl.stale);
     c.used = ++check_clock;
     // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget.
     const int64_t media_prefix = sl.imgs.size() > 1 ? sl.imgs.back().start : -1;
@@ -589,7 +584,8 @@ bool Runtime::slot_turn_checkpoint(int b) {
     if (sl.pend_anchor)
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
+    const bool has_settle = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.settle; });
+    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_settle ? 1 : 0) + (has_media_prefix ? 1 : 0) +
                         (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);

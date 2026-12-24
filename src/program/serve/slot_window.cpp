@@ -523,6 +523,7 @@ void Runtime::end_slot(int b, const char* fin) {
         basalt::core::SavedConversation image;
         image.live.ids = std::move(sl.ids);
         image.live.imgs = std::move(sl.imgs);
+        image.live.stale = sl.stale;
         image.live.state_a.assign(sl.swap_state.begin(), sl.swap_state.end());
         image.kv = std::move(sl.swap);
         image.checkpoints = std::move(sl.checks);

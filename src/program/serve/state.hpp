@@ -231,7 +231,7 @@ public:
     virtual bool settle_idle() { return false; }
     virtual double splice_rate() const { return 7000.0; }   // prompt tokens a second, about
     virtual SpliceDecision splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
-                                     int64_t resume) const { (void) held; (void) chain; (void) prompt; (void) resume; return {}; }
+                                     int64_t resume, int64_t held_stale) const { (void) held; (void) chain; (void) prompt; (void) resume; (void) held_stale; return {}; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
@@ -484,6 +484,10 @@ public:
     size_t prompts_cap() const { return 64 + 4 * bs.size(); }
     /// The tokens an idle slot's conversation holds for its next turn; null when it holds none (or is decoding).
     const std::vector<int32_t>* idle_ids(int b) const;
+    /// The same conversation's staleness, pictures and checkpoints.
+    bool idle_is_live(int b) const { return b == 0 && slot0_solo() && live_ok && !live.empty(); }
+    int64_t idle_stale(int b) const { return idle_is_live(b) ? live_stale : bs[(size_t) b].stale; }
+    const std::vector<ImgKey>& idle_imgs(int b) const { return idle_is_live(b) ? live_imgs : bs[(size_t) b].imgs; }
     struct SlotMeet {
         int64_t match = 0;   ///< the tokens of the prompt the slot's conversation continues (another conversation sharing a head: 0)
         int64_t held = 0;    ///< the tokens it holds
@@ -534,6 +538,7 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
+        int64_t stale = 0;             ///< Runtime::live_stale of this conversation
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -665,6 +670,7 @@ public:
         std::vector<ImgKey> live_imgs;
         bool live_ok = false, cvec = true;
         std::vector<ConvCheckpoint> checks;
+        int64_t stale = 0;
     };
     SoloBook* solo_out{};
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
@@ -681,8 +687,12 @@ public:
             live_imgs.clear();
             live_ok = false;
             checks.clear();
+            live_stale = 0;
         }
     }
+    /// Tokens the live conversation's memory has read that it no longer holds; > 0: not a whole read's (ConversationCheckpoint::stale).
+    int64_t live_stale = 0;
+    Clock::time_point request_ended_{};   ///< when the engine last had nothing to do
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
     bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session

@@ -115,9 +115,9 @@ public:
     double settle_ms_ = 0;
     int splice_repeats_ = 0;          ///< requests in a row that changed the same place
     int64_t splice_place_ = -1;
-    Clock::time_point request_ended_{};
+    double settle_rate_ = 0;          ///< tokens a second of the last piece
     SpliceDecision splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
-                             int64_t resume) const override;
+                             int64_t resume, int64_t held_stale) const override;
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
     double next_park_due() const override;

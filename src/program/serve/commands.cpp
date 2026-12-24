@@ -196,6 +196,7 @@ Flow Runtime::dispatch() {
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             if (!batch_on()) {
+                request_ended_ = Clock::now();
                 stats_peer_slots();
                 slot_session(0).between_requests();
             }
@@ -229,6 +230,7 @@ Flow Runtime::dispatch() {
             const BusyScope busy_scope("read at rest");
             if (!settle_idle()) break;
             got = try_next_line(line);
+            if (!got && stdin_lost.load()) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
         }
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
             const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
@@ -348,6 +350,7 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("PMATCH ", 0) == 0 || line.rfind("PFREE ", 0) == 0) {   // a prompt held by handle, between requests and windows
         prompt_command(line);
+        request_ended_ = Clock::now();   // its request follows
         return Flow::next;
     }
     if (line.rfind("ERR_GENT ", 0) == 0) {

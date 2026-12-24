@@ -211,9 +211,16 @@ public:
     model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
     int splice_window() const override { return g_.window; }
+    int splice_run_up() const override { return g_.window; }   // a changed passage is read with its own text in the windows
+    void hold_drafter(bool on) override { draft_held_ = on; }
     model::Result shift_state(int64_t from, int64_t to) override;
     double splice_read_rate() const override { return 3.0; }
     bool opens_message(int32_t t) const override { return t == kStart; }
+    int64_t first_user_turn(const int32_t* ids, int64_t n) const override {
+        for (int64_t i = 0; i + 1 < n; ++i)
+            if (ids[i] == kStart && ids[i + 1] == kUser) return i;
+        return n;
+    }
     int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const override {
         for (int64_t i = n - 2; i > from; --i)
             if (ids[i] == kStart && ids[i + 1] == kUser) return i;
@@ -233,6 +240,7 @@ public:
 private:
     static constexpr int32_t kStart = 200022, kUser = 1556;   // <|start|>, user
     uint8_t* splice_base(size_t& cs) const;
+    bool draft_held_ = false;
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};

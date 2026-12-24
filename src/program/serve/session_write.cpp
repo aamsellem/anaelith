@@ -366,6 +366,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
     const std::vector<ConvCheckpoint> none;
+    image.live.stale = live_stale;
     if (!capture(image, live, live_imgs, handoff ? none : checks, cvec_cached, err, nullptr, true)) {
         if (!state_refused) return false;
         // not a failure of the request: the conversation is read again if it comes back
@@ -424,6 +425,7 @@ bool SessionRuntime::park_untiered(bool handoff) {
     bool captured = false;
     try {
         const std::vector<ConvCheckpoint> none;
+        image.live.stale = live_stale;
         captured = capture(image, live, live_imgs, handoff ? none : checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
         if (captured && handoff) handoff_checkpoints(checks, image.checkpoints);
     } catch (const std::bad_alloc&) {

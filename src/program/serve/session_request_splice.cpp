@@ -20,12 +20,24 @@ SpliceRules SessionRuntime::splice_rules_of() const {
 }
 
 SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
-                                         int64_t resume) const {
+                                         int64_t resume, int64_t held_stale) const {
     if (!can_splice()) return {};
-    std::vector<SpliceState> states;
+    std::vector<SpliceState> states{{(int64_t) held.size(), held_stale}};
     for (const ConvCheckpoint& c : chain)
         if (c.imgs.empty() && c.ids.size() <= held.size()) states.push_back({(int64_t) c.ids.size(), c.stale});
-    return splice_decide(held, prompt, states, resume, splice_rules_of(), [&](int32_t t) { return sessions_[0]->opens_message(t); });
+    const basalt::model::ModelSession& s = *sessions_[0];
+    SpliceDecision d = splice_decide(held, prompt, states, resume, splice_rules_of(), [&](int32_t t) { return s.opens_message(t); });
+    // What follows a system prompt was read under it: a clock or an identifier may change there, an instruction or a tool may not.
+    for (const SpliceChange& c : d.changes) {
+        if (!d.ok || s.first_user_turn(prompt.data(), std::min<int64_t>(c.c + 2, (int64_t) prompt.size())) < c.c) break;
+        std::string was, now;
+        if (c.b - c.a <= 96 && c.d - c.c <= 96) {
+            for (int64_t i = c.a; i < c.b; ++i) was += token_bytes(held[(size_t) i]);
+            for (int64_t i = c.c; i < c.d; ++i) now += token_bytes(prompt[(size_t) i]);
+        }
+        if (c.b - c.a > 96 || c.d - c.c > 96 || !splice_clock_text(was) || !splice_clock_text(now)) d.ok = false, d.why = "the system prompt changed";
+    }
+    return d;
 }
 
 int64_t SessionRequest::user_turn_at() const {
@@ -39,7 +51,7 @@ bool SessionRequest::splice_live(bool parked_one) {
     const auto t0 = Clock::now();
     const std::vector<int32_t> held = runtime_.live;
     const int64_t L = (int64_t) held.size();
-    SpliceDecision d = rt_.splice_of(held, runtime_.checks, ids32, resume);
+    const SpliceDecision d = rt_.splice_of(held, runtime_.checks, ids32, resume, runtime_.live_stale);
     if (!d.ok) {
         if (!d.why.empty())
             basalt::log::info("basalt serve", "splice: not this prompt (%s): it left the conversation at token %lld of %lld, %.1f s at most to save",
@@ -50,9 +62,11 @@ bool SessionRequest::splice_live(bool parked_one) {
     const SpliceRules rules = rt_.splice_rules_of();
     constexpr int64_t kNear = 4096;
     // a conversation of which this prompt takes a part goes on elsewhere: it is parked first
-    if (!parked_one && d.dropped > std::max<int64_t>(16384, L / 4)) {
-        const size_t had = runtime_.checks.size();
-        if (!runtime_.park_current(0, 0) || runtime_.checks.size() != had) return false;
+    if (!parked_one && d.takes_part(L)) {
+        if (!runtime_.park_current(0, 1)) return false;   // 1: its checkpoints are copied, not handed over
+        bool kept = false;
+        runtime_.conversations->each_live_ids(want_cvec, [&](const std::vector<int32_t>& h) { kept = kept || h == held; });
+        if (!kept) return false;
     }
     int64_t to_read = 0;
     for (size_t i = 0; i < plan.size(); ++i) to_read += i > 0 ? plan[i].to - (plan[i - 1].to + plan[i - 1].len) + rules.run_up : d.in_place ? 0 : plan[i].to - resume;
@@ -72,27 +86,55 @@ bool SessionRequest::splice_live(bool parked_one) {
     } else {
         return false;
     }
-    const auto fail = [&](const std::string& why) {   // the cells are half moved: the prompt is read from its start
-        basalt::log::warn("basalt serve", "splice: %s; reading the prompt from the start", why.c_str());
-        runtime_.live.clear(), checks.clear();
-        resume = 0;
+    const auto fail = [&](const std::string& why) {   // the cells past `resume` are half moved: what both conversations share stays
+        checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() > resume; }), checks.end());
+        if (resume > 0 && !check_at(resume, resume)) resume = 0;
+        if (resume == 0) checks.clear();
+        runtime_.live.clear();   // no park takes the half-moved cells
+        from_live = false;
+        basalt::log::warn("basalt serve", "splice: %s; reading the prompt from token %lld", why.c_str(), (long long) resume);
         return false;
     };
     // The state made at `from` set down at `p`: the session's tokens are the prompt's from here on.
     const auto set_state = [&](const basalt::core::CheckpointBytes& state, int64_t from, int64_t p) {
         (void) s.set_history(ids32.data(), p);
-        if (const auto r = rt_.restore_running_from(state, p); !r.ok()) return r;
+        const int64_t W = rules.window;
+        basalt::core::CheckpointBytes wide;
+        const bool young = W > 0 && from > 0 && from < W && p > from;
+        if (young) {   // a ring not yet full: zeros in the places before it, which add nothing
+            wide.resize((size_t) std::min(p, W) * (state.size() / (size_t) from));
+            std::memset(wide.data(), 0, wide.size() - state.size());
+            std::memcpy(wide.data() + (wide.size() - state.size()), state.data(), state.size());
+        }
+        if (const auto r = rt_.restore_running_from(young ? wide : state, p); !r.ok()) return r;
         return s.shift_state(from, p);
     };
+    // beside decoding slots a read goes chunk by chunk on the model's grid, their windows with it (read_to)
     const auto read_at = [&](int64_t a, int64_t b) {
-        basalt::model::PrefillRequest p;
-        p.tokens = ids32.data() + a, p.n_tokens = (int) (b - a), p.total_tokens = p.n_tokens, p.pos = a;
-        p.progress = [](int) { basalt::core::progress_beat(); };
-        p.live = [](int) { basalt::core::progress_beat(); };
-        if (d.cost > 3.0) p.stop = [this] { return runtime_.halted(); };   // a short one runs to its end and keeps the conversation
-        const auto r = s.prefill_chunk(p);
-        if (r.ok() && d.cost > 3.0 && runtime_.halted()) return basalt::model::Result{basalt::model::Status::Error, "stopped"};
-        return r;
+        const auto bad = [](const char* why) { return basalt::model::Result{basalt::model::Status::Error, why}; };
+        while (a < b) {
+            const int64_t grid = rt_.batch_running() ? (int64_t) s.prefill_window_rows() : 0;
+            const int64_t e = grid > 0 ? std::min(b, (a / grid + 1) * grid) : b;
+            basalt::model::PrefillRequest p;
+            p.tokens = ids32.data() + a, p.n_tokens = (int) (e - a), p.total_tokens = p.n_tokens, p.pos = a;
+            p.progress = [](int) { basalt::core::progress_beat(); };
+            p.live = [](int) { basalt::core::progress_beat(); };
+            if (d.cost > 3.0) p.stop = [this] { return runtime_.halted(); };   // a short one runs to its end and keeps the conversation
+            p.others = grid > 0;
+            const bool beside = grid > 0 && e - a >= s.prefill_beside_rows();
+            bool failed = false;
+            const auto r = beside ? read_beside(p, failed) : s.prefill_chunk(p);
+            if (failed) splice_broke = true;
+            if (failed) return bad("a window beside the read failed");
+            if (!r.ok()) return r;
+            if (d.cost > 3.0 && runtime_.halted()) return bad("stopped");
+            if (grid > 0 && !beside && rt_.read_window_ready() && !rt_.next_batch_window()) {
+                splice_broke = true;
+                return bad("a window between two reads failed");
+            }
+            a = e;
+        }
+        return basalt::model::Result{};
     };
     // the state before the first change comes from what both conversations share
     basalt::core::CheckpointBytes prev;   // the latest state that has read this prompt's text alone, and where it stood
@@ -161,6 +203,7 @@ bool SessionRequest::splice_live(bool parked_one) {
                 if (p > k.from + rules.window && p <= k.from + k.len && (rules.window == 0 || k.to == k.from)) q = k.to + (p - k.from);
         if (q < 1 || q >= d.end) continue;
         if (p > d.prefix) {
+            if (c.settle) continue;   // how far a read at rest came no longer holds
             if (c.source == ConvCheckpoint::kRoot || s.last_user_turn(ids.data(), q, -1) < 0) continue;
             c.stale = std::max<int64_t>(1, std::max(c.stale, d.stale));
         }
@@ -175,9 +218,10 @@ bool SessionRequest::splice_live(bool parked_one) {
         checks.push_back(std::move(c));
     }
     runtime_.live.assign(ids32.begin(), ids32.begin() + d.end);
+    runtime_.live_stale = std::max<int64_t>(1, d.stale);
     spliced_read = read + again;
     rt_.splice_repeats_ = rt_.splice_place_ >= 0 && std::abs(rt_.splice_place_ - d.prefix) <= 64 ? rt_.splice_repeats_ + 1 : 0;
-    rt_.splice_place_ = d.prefix, rt_.settle_failed_ = false, rt_.settle_tokens_ = 0, rt_.settle_ms_ = 0;
+    rt_.splice_place_ = d.prefix, rt_.settle_failed_ = false, rt_.settle_tokens_ = 0, rt_.settle_ms_ = 0, rt_.settle_rate_ = 0;
     basalt::log::info("basalt serve", "splice: the prompt left the conversation at token %lld of %lld; %lld tokens kept without a read in %zu piece%s, "
                       "%lld read in their place, %lld before the changes read again, %lld gone from the conversation since its last whole read, "
                       "%.0f ms (cells moved in %.0f)",
