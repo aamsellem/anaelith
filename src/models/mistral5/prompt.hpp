@@ -116,7 +116,8 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
-    bool restore_tier(cudaStream_t st, std::string& err);
+    /// `later`: the experts come back window by window (ExpertTier::refill).
+    bool restore_tier(cudaStream_t st, std::string& err, bool later = false);
     bool began() const { return began_; }
     /// Decode windows ran while the path was open: they can move the tier's copies, which its tables point at.
     void windows_ran() { aged_ = began_; }

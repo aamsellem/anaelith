@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -298,7 +299,12 @@ struct TierExperts::Impl {
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
         tier->settle();
-        return place(stream, err, window);
+        if (!place(stream, err, window)) return false;
+        if (window) {   // what the prompt before borrowed comes back while the windows run
+            static const int n = [] { const char* v = std::getenv("BASALT_REFILL"); return v && *v ? std::max(1, std::atoi(v)) : 32; }();
+            tier->refill(n, n_layers > learn_layers ? learn_layers : -1);
+        }
+        return true;
     }
 
     void remember() {

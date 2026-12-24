@@ -271,7 +271,11 @@ public:
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     /// `untouched`: the bytes at the front of a scratch loan nothing wrote (lent_copy): the experts there are the slots' again as they lie.
-    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, uint64_t untouched = 0);
+    /// `later`: the others wait for refill().
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, uint64_t untouched = 0, bool later = false);
+    /// Queues copies of up to `n` of the experts a lend took off the card, after a reclaim with `later`: all of layer `first`'s, then the
+    /// most recently used of every layer in turn. They land at the next settle(); until then the CPU computes them.
+    void refill(int n, int first);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -558,6 +562,7 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too);
+    bool refill_ = false;                   ///< refill() still has experts to bring back
     void restore_enqueue(bool ranked_too);
     bool bulk_place(int layer, int e);
     bool place_with_reloc(int layer, int e, bool allow_base);

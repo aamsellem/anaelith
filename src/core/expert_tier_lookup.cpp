@@ -114,6 +114,29 @@ void ExpertTier::settle() {
     }
 }
 
+void ExpertTier::refill(int n, int first) {
+    if (!refill_ || !base_ready()) return;
+    const auto next = [&](int l) {   // the layer's next one still off the card
+        std::vector<int32_t>& r = recall_[(size_t) l];
+        while (!r.empty()) {
+            const int32_t e = r.front();
+            const auto lo = owner_.begin() + base_lo_[(size_t) l];   // a promotion on its way has its slot already
+            const bool held = res_[(size_t) l * n_expert_ + e] >= 0 || !pinned(l, e) || std::find(lo, lo + live_n(l), e) != lo + live_n(l);
+            if (!held && !bulk_place(l, e)) return false;   // promotions took the empty slots
+            r.erase(r.begin());
+            if (!held) return true;
+        }
+        return false;
+    };
+    while (first >= 0 && first < n_layers_ && next(first)) --n;
+    int l = 0, idle = 0;
+    for (; n > 0 && idle < n_layers_; l = (l + 1) % n_layers_)
+        if (next(l)) --n, idle = 0;
+        else ++idle;
+    refill_ = idle < n_layers_;
+    (void) cudaStreamQuery(copy_stream_);
+}
+
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
