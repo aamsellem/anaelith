@@ -192,9 +192,10 @@ public:
     platform::NodeLink* node_link(std::string& err) const;
     /// The worker's loop: serves one master at a time, in place of the server. -1 on a master or one machine.
     int node_serve(std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
-    /// Page-locked rows of the streams where the cut stands, [PromptPath::kMaxChunk][kStreams][n_embd]: what a node sends
-    /// or receives of a window or a prompt piece.
-    float* node_rows() const { return node_rows_; }
+    /// Page-locked room for the streams where the cut stands: a prompt piece of PromptPath::kMaxChunk rows in BF16, or a window's
+    /// floats.
+    uint8_t* node_rows() const { return node_rows_; }
+    size_t node_rows_bytes() const { return node_rows_bytes_; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -217,7 +218,8 @@ private:
     int cut_moe_ = 0, cut_block_ = 0, full_blocks_ = 0, full_moe_ = 0;
     std::string path_;
     mutable std::unique_ptr<platform::NodeLink> node_link_;
-    float* node_rows_ = nullptr;
+    uint8_t* node_rows_ = nullptr;
+    size_t node_rows_bytes_ = 0;
     model::LoadRequest flags_;
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;

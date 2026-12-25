@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <future>
 #include <limits>
 #include <map>
 #include <set>
@@ -391,10 +392,23 @@ private:
     Mistral5Model& m_;
     const Geometry& g_;
     int64_t node_at_ = 0;
+    int node_bytes_ = 4;   // of a value of the rows at the cut: 2 while a prompt chunk's cross
     bool draft_sent_ = false;
     model::Result draft_status_;
     std::vector<int32_t> pf_tokens_;   // a worker's read: its tokens, first position, count, whether it runs in windows
     int64_t pf_pos_ = 0;
+    std::future<std::string> node_send_;   // a master: the piece of a read on its way to the worker, and what went wrong with it
+    std::string node_send_err_;
+    // a worker: the piece that runs while the next one is received. pf_in_ is set once its last rows' copy to the card is launched
+    // (pf_in_ev_ after it), pf_in_end_ the position after them until then
+    std::future<model::Result> pf_run_;
+    std::promise<void> pf_in_;
+    cudaEvent_t pf_in_ev_ = nullptr;
+    int64_t pf_in_end_ = -1;
+    bool pf_failed_ = false;
+    model::Result node_step(int64_t pos0, int rows, int bytes);   // session_node_prompt.cpp, as the two below and node_prefill
+    bool node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
+    bool node_step_answer(platform::NodeLink& l, std::string& err);
     int pf_n_ = 0;
     bool pf_windows_ = false;
     double front_ms_ = 0, worker_ms_ = 0, link_ms_ = 0;

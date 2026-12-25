@@ -20,6 +20,11 @@ __global__ void bf16_split_kernel(const float* __restrict__ x, uint16_t* __restr
     }
 }
 
+__global__ void bf16_widen_kernel(const uint16_t* __restrict__ x, float* __restrict__ out, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = basalt::kernels::f32_from_bf16(x[i]);
+}
+
 __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);

@@ -714,6 +714,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     check("latent_combine");
 }
 
+void bf16_widen(const uint16_t* x, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_widen_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
+    check("bf16_widen");
+}
+
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);

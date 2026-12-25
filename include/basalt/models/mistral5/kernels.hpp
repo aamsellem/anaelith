@@ -62,6 +62,8 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
 /// Split rows as the prompt router reads them, in one pass. The first n values are hi = bf16(x),
 /// the next n are bf16(x - hi) for the correction product.
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
+/// out[i] = bf16 x[i] widened: a prompt piece's streams as they cross between two nodes.
+void bf16_widen(const uint16_t* x, float* out, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

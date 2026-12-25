@@ -388,6 +388,9 @@ bool Mistral5Model::shared_init(std::string& err) {
 }
 
 Session::~Session() {
+    if (pf_run_.valid()) pf_run_.wait();
+    if (node_send_.valid()) node_send_.wait();
+    if (pf_in_ev_) cudaEventDestroy(pf_in_ev_);
     if (stream_) cudaStreamSynchronize(stream_);
     if (chain_gs_) cudaFree(chain_gs_);
     if (chain_gconv_) cudaFree(chain_gconv_);

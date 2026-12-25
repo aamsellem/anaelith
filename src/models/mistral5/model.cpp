@@ -767,7 +767,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     if (node_role_ != 0) {   // a window's or a prompt piece's streams where the cut stands, on their way to or from the link
-        const size_t bytes = (size_t) PromptPath::kMaxChunk * kStreams * pack_.geo.n_embd * sizeof(float);
+        const size_t bytes = node_rows_bytes_ = (size_t) PromptPath::kMaxChunk * kStreams * pack_.geo.n_embd * sizeof(uint16_t);
         if (cudaHostAlloc((void**) &node_rows_, bytes, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             node_rows_ = nullptr;

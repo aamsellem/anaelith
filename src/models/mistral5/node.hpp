@@ -6,8 +6,8 @@
 // code on its blocks with the streams in place of the embedding.
 //   kNodeDecode -> kNodeDecodeReply   a decode window: NodeDecode, tokens, [sampling], [histories], the streams
 //   kNodePrefill -> kNodeAck          a prompt read opens: NodePrefill, its tokens (none for a picture)
-//   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows (the master sends the next piece
-//                                     before it reads this one's answer)
+//   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows. The worker receives a piece while it runs
+//                                     the one before, and answers that one then: the master is two answers behind at most
 //   kNodePrefillEnd -> kNodeAck       the read ends: NodeStep (rows: the tokens read)
 //   kNodeDraftBegin                   the drafter's chain: NodeDraft (no answer)
 //   kNodeDraftEnd -> kNodeDraftReply  its drafts: NodeDraft (n: the most wanted) -> NodeDraftReply, ids, confidences
@@ -62,6 +62,7 @@ struct NodePrefill {
 struct NodeStep {
     int32_t session, rows;
     int64_t pos0;
+    int32_t bytes, pad;   // of a value of its streams: 4 (floats), or 2 (BF16, a prompt chunk's)
 };
 struct NodeAck {
     int32_t status, msg_bytes;   // the message follows

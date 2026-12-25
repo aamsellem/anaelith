@@ -2,6 +2,7 @@
 // slice and link, the master session's calls through the link, and the worker's loop that runs them on its blocks.
 #include "models/mistral5/node.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/node_answers.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -23,50 +24,6 @@ namespace {
 // The MoE layer a two-node run cuts before when BASALT_NODE_CUT does not say: the worker also holds the head and the MTP
 // block (whose experts all sit on its card), so the master takes one MoE layer more than half.
 int default_cut(int n_moe) { return n_moe / 2 + 1; }
-
-double ms_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-model::Result status_of(int32_t status, std::string msg) {
-    model::Result r;
-    r.status = (model::Status) status;
-    r.message = std::move(msg);
-    return r;
-}
-
-// The next frame, which must be of type `want`: the worker's error text otherwise (false, `err`).
-bool wait_frame(platform::NodeLink& link, uint16_t want, platform::LinkFrame& f, std::string& err) {
-    if (!link.recv_head(f, err)) return false;
-    if (f.type == want) return true;
-    if (f.type == kNodeError) {
-        std::string t((size_t) f.bytes, '\0');
-        if (f.bytes > 0 && !link.recv_body(t.data(), (size_t) f.bytes, err)) return false;
-        err = "the worker: " + t;
-        return false;
-    }
-    err = "the worker answered with a frame of type " + std::to_string(f.type) + " where " + std::to_string(want) + " was due";
-    return false;
-}
-
-// An answer with a status and its message (kNodeAck): the status's result, or an Error when the link failed.
-model::Result read_ack(platform::NodeLink& link, double* ms = nullptr) {
-    platform::LinkFrame f;
-    std::string err;
-    NodeAck a{};
-    if (!wait_frame(link, kNodeAck, f, err) || f.bytes < sizeof a || !link.recv_body(&a, sizeof a, err))
-        return {model::Status::Error, "mistral5: the link: " + (err.empty() ? std::string("a short answer") : err)};
-    std::string msg((size_t) a.msg_bytes, '\0');
-    if (a.msg_bytes > 0 && !link.recv_body(msg.data(), msg.size(), err)) return {model::Status::Error, "mistral5: the link: " + err};
-    if (ms) *ms = a.ms;
-    return status_of(a.status, msg);
-}
-
-bool send_ack(platform::NodeLink& link, const model::Result& r, double ms, std::string& err) {
-    const NodeAck a{(int32_t) r.status, (int32_t) r.message.size(), (float) ms, 0.f};
-    const platform::LinkPart parts[2] = {{&a, sizeof a}, {r.message.data(), r.message.size()}};
-    return link.send_parts(kNodeAck, parts, 2, err);
-}
 
 }  // namespace
 
@@ -126,7 +83,7 @@ std::string Mistral5Model::node_hello(const char* role) const {
     const char* id = std::getenv("BASALT_NODE_PACK_ID");
     const std::string pack = id != nullptr && *id ? std::string(id)
                                                   : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
-    return std::string("basalt node 1 mistral5 ") + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
+    return std::string("basalt node 2 mistral5 ") + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
            " cut=" + std::to_string(cut_moe_) + " n_embd=" + std::to_string(pack_.geo.n_embd) + " context=" + std::to_string(ctx_) +
            " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_);
 }
@@ -545,69 +502,6 @@ bool Session::chain_take(const model::DecodeRequest& r, model::Result& res) {
     return true;
 }
 
-// A prompt read (tokens, or a picture's rows `embeds` on the host): this node's blocks a piece at a time, each piece's
-// streams sent before the next one runs, so the worker runs a piece while this node runs the next.
-model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r) {
-    if (stale_ && pos > 0) return stale();
-    if (n_tokens < 1) return {model::Status::Error, "mistral5: an empty read"};
-    if (pos + n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
-    if (model::Result b = ensured(pos + n_tokens); !b.ok()) return b;
-    std::string err;
-    platform::NodeLink* l = link(err);
-    if (!l) return {model::Status::Error, err};
-    const NodePrefill h{0, n_tokens, tokens == nullptr, 0, pos};
-    const platform::LinkPart open[2] = {{&h, sizeof h}, {tokens, tokens ? (size_t) n_tokens * 4 : 0}};
-    if (!l->send_parts(kNodePrefill, open, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
-    if (model::Result a = read_ack(*l); !a.ok()) return a;
-    stale_ = true;
-    if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
-    hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-    const int E = g_.n_embd;
-    int done = 0;
-    bool windows = false, pending = false;
-    const auto wait = [&]() -> model::Result {
-        pending = false;
-        return read_ack(*l);
-    };
-    for (int t0 = 0; t0 < n_tokens;) {
-        if (r && r->stop && r->stop()) break;
-        const int64_t at = pos + t0;
-        int n = std::min(PromptPath::kMaxChunk, n_tokens - t0);
-        if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        node_at_ = at;
-        const auto t_run = std::chrono::steady_clock::now();
-        if (!prefill_step(tokens ? tokens + t0 : nullptr, embeds ? embeds + (size_t) t0 * E : nullptr, n, at, windows, err))
-            return {model::Status::Error, "mistral5: " + err};
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
-        const double run_ms = ms_since(t_run);
-        const auto t_wait = std::chrono::steady_clock::now();
-        if (pending)
-            if (model::Result a = wait(); !a.ok()) return a;
-        const double wait_ms = ms_since(t_wait);
-        const auto t_send = std::chrono::steady_clock::now();
-        const NodeStep st{0, n, at};
-        const platform::LinkPart parts[2] = {{&st, sizeof st}, {m_.node_rows(), (size_t) n * kStreams * E * 4}};
-        if (!l->send_parts(kNodeStep, parts, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
-        basalt::log::info("basalt node", "prompt piece: %d rows at %lld: run %.0f ms, the worker waited for %.0f, sent in %.0f", n, (long long) at,
-                          run_ms, wait_ms, ms_since(t_send));
-        pending = true;
-        if (tokens) hist_.insert(hist_.end(), tokens + t0, tokens + t0 + n);
-        else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
-        t0 += n;
-        done = t0;
-        if (r && r->progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == n_tokens)) r->progress(t0);
-    }
-    if (pending)
-        if (model::Result a = wait(); !a.ok()) return a;
-    const NodeStep end{0, done, pos};
-    if (!l->send(kNodePrefillEnd, &end, sizeof end, err)) return {model::Status::Error, "mistral5: the link: " + err};
-    if (model::Result a = read_ack(*l); !a.ok()) return a;
-    head_rows_ = 0;
-    if (done == n_tokens) stale_ = false;
-    prof_prompt_log(" (master)");
-    return {};
-}
-
 // One of the head's or the cells' calls: the reply's floats to `out` (at most `out_n`), its token and value when given.
 model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,
                                  int32_t* token, int64_t* value, bool answer, std::vector<uint8_t>* out_vec) {
@@ -676,6 +570,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     const size_t rest = (size_t) f.bytes - sizeof(int32_t);   // the session's index was read
     const int E = g_.n_embd, V = g_.n_vocab;
     const auto body = [&](void* dst, size_t bytes) { return bytes == 0 || l.recv_body(dst, bytes, err); };
+    if (pf_run_.valid() && f.type != kNodeStep && f.type != kNodePrefillEnd) pf_run_.get();   // a read whose master went away
     switch (f.type) {
     case kNodeDecode: {
         NodeDecode h{};
@@ -683,7 +578,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         if (rest < hb || !body((char*) &h + 4, hb)) return false;
         const size_t want = hb + (size_t) h.n_tokens * 4 + (h.has_sampling ? sizeof(kernels::SamplerParams) : 0) +
                             (size_t) h.n_tokens * h.hist_len * 4 + (size_t) h.n_tokens * kStreams * E * 4;
-        if (h.n_tokens < 1 || h.n_tokens > PromptPath::kMaxChunk || h.hist_len < 0 || rest != want) {
+        if (h.n_tokens < 1 || (size_t) h.n_tokens * kStreams * E * 4 > m_.node_rows_bytes() || h.hist_len < 0 || rest != want) {
             err = "a malformed window";
             return false;
         }
@@ -722,6 +617,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         r.history = h.hist_len > 0 ? hist.data() : nullptr;
         r.history_len = h.hist_len;
         node_at_ = h.pos;
+        node_bytes_ = 4;
         const model::Result res = decode_window(r);
         NodeDecodeReply rep{};
         rep.status = (int32_t) res.status;
@@ -760,84 +656,9 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         last_pos_ = -1;
         return true;
     }
-    case kNodePrefill: {
-        NodePrefill h{};
-        const size_t hb = sizeof h - 4;
-        if (rest < hb || !body((char*) &h + 4, hb)) return false;
-        if (h.n_tokens < 1 || rest != hb + (h.pic ? 0 : (size_t) h.n_tokens * 4)) {
-            err = "a malformed read";
-            return false;
-        }
-        pf_tokens_.assign(h.pic ? 0 : (size_t) h.n_tokens, 0);
-        if (!body(pf_tokens_.data(), pf_tokens_.size() * 4)) return false;
-        pf_pos_ = h.pos;
-        pf_n_ = h.n_tokens;
-        pf_windows_ = false;
-        model::Result res;
-        std::string e;
-        if (stale_ && h.pos > 0) res = stale();
-        else if (h.pos + h.n_tokens > m_.context()) res = {model::Status::Refused, "mistral5: the prompt runs past the context"};
-        else res = ensured(h.pos + h.n_tokens);
-        if (res.ok()) {
-            stale_ = true;
-            if (!settle(h.pos, e)) res = {model::Status::Error, "mistral5: " + e};
-            hist_.resize((size_t) std::min<int64_t>(h.pos, (int64_t) hist_.size()));
-            if (!h.pic) m_.draft_ctx(pf_tokens_.data(), h.n_tokens, -1, stream_);
-            feat_begin(h.pos, h.pic ? fd_.cap + 1 : h.n_tokens);   // a picture's rows are not dumped
-        }
-        return send_ack(l, res, 0, err);
-    }
-    case kNodeStep: {
-        NodeStep h{};
-        const size_t hb = sizeof h - 4;
-        if (rest < hb || !body((char*) &h + 4, hb)) return false;
-        if (h.rows < 1 || h.rows > PromptPath::kMaxChunk || h.pos0 < pf_pos_ || h.pos0 + h.rows > pf_pos_ + pf_n_ ||
-            rest != hb + (size_t) h.rows * kStreams * E * 4) {
-            err = "a malformed piece of a read";
-            return false;
-        }
-        const auto t_in = std::chrono::steady_clock::now();
-        if (!body(m_.node_rows(), (size_t) h.rows * kStreams * E * 4)) return false;
-        const double in_ms = ms_since(t_in);
-        const auto t0 = std::chrono::steady_clock::now();
-        node_at_ = h.pos0;
-        std::string e;
-        bool ok = h.pos0 == pf_pos_ || settle(h.pos0, e);
-        for (int done = 0; ok && done < h.rows;) {
-            const int64_t at = h.pos0 + done;
-            int n = h.rows - done;
-            if (done > 0 && !settle(at, e)) {
-                ok = false;
-                break;
-            }
-            const int32_t* tk = pf_tokens_.empty() ? nullptr : pf_tokens_.data() + (at - pf_pos_);
-            ok = prefill_step(tk, nullptr, n, at, pf_windows_, e);
-            if (!ok) break;
-            if (tk) hist_.insert(hist_.end(), tk, tk + n);
-            else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
-            done += n;
-        }
-        if (ok && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            ok = false;
-            e = "the prompt failed";
-        }
-        const model::Result res = ok ? model::Result{} : model::Result{model::Status::Error, "mistral5: " + e};
-        basalt::log::info("basalt node", "prompt piece: %d rows at %lld: received in %.0f ms, run %.0f", h.rows, (long long) h.pos0, in_ms, ms_since(t0));
-        return send_ack(l, res, ms_since(t0), err);
-    }
-    case kNodePrefillEnd: {
-        NodeStep h{};
-        const size_t hb = sizeof h - 4;
-        if (rest != hb || !body((char*) &h + 4, hb)) return false;
-        head_rows_ = 0;
-        model::Result res;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) res = {model::Status::Error, "mistral5: the prompt failed"};
-        else if (h.rows == pf_n_) stale_ = false;
-        feat_end(pf_tokens_.empty() ? nullptr : pf_tokens_.data(), res.ok() ? h.rows : -1);
-        prof_prompt_log("");
-        pf_tokens_.clear();
-        return send_ack(l, res, 0, err);
-    }
+    case kNodePrefill:
+    case kNodeStep:
+    case kNodePrefillEnd: return node_prompt_frame(l, f, err);
     case kNodeDraftBegin: {
         NodeDraft h{};
         const size_t hb = sizeof h - 4;

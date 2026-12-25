@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -45,10 +46,24 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
 }
 
 void Session::cut_rows(Work& w, int rows, int64_t pos0, bool out) {
-    float* h = m_.node_rows() + (size_t) (pos0 - node_at_) * kStreams * g_.n_embd;
-    const size_t bytes = (size_t) rows * kStreams * g_.n_embd * 4;
-    if (out) cudaMemcpyAsync(h, w.streams, bytes, cudaMemcpyDeviceToHost, stream_);
-    else cudaMemcpyAsync(w.streams, h, bytes, cudaMemcpyHostToDevice, stream_);
+    if (out) node_bytes_ = w.prompt ? 2 : 4;   // a prompt chunk's rows cross in BF16, a window's whole
+    const int64_t n = (int64_t) rows * kStreams * g_.n_embd;
+    uint8_t* h = m_.node_rows() + (size_t) (pos0 - node_at_) * kStreams * g_.n_embd * node_bytes_;
+    const size_t bytes = (size_t) n * node_bytes_;
+    auto* half = reinterpret_cast<uint16_t*>(w.proj);   // free before the first block and after the last
+    if (out) {
+        if (node_bytes_ == 2) bk::f32_to_bf16_bulk(w.streams, half, n, stream_);
+        if (node_send_.valid()) node_send_err_ = node_send_.get();   // a prompt's piece before may still be leaving from there
+        cudaMemcpyAsync(h, node_bytes_ == 2 ? (const void*) half : w.streams, bytes, cudaMemcpyDeviceToHost, stream_);
+        return;
+    }
+    cudaMemcpyAsync(node_bytes_ == 2 ? (void*) half : w.streams, h, bytes, cudaMemcpyHostToDevice, stream_);
+    if (pf_in_end_ >= 0 && pos0 + rows == pf_in_end_) {   // a prompt's piece is on its way: the next one can be received after it
+        cudaEventRecord(pf_in_ev_, stream_);
+        pf_in_end_ = -1;
+        pf_in_.set_value();
+    }
+    if (node_bytes_ == 2) bf16_widen(half, w.streams, n, stream_);
 }
 
 bool Session::check(std::string& err) {

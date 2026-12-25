@@ -1,0 +1,237 @@
+// src/models/mistral5/session_node_prompt.cpp - a prompt read on two nodes (node.hpp): the master's pieces and the worker's, each node a
+// piece ahead of or behind the other.
+#include "models/mistral5/node_answers.hpp"
+#include "models/mistral5/prompt.hpp"
+#include "models/mistral5/session_internal.hpp"
+
+#include "basalt/log.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <future>
+
+namespace basalt::models::mistral5 {
+
+// A prompt read (tokens, or a picture's rows `embeds` on the host): this node's blocks a piece at a time, each piece's
+// streams sent before the next one runs, so the worker runs a piece while this node runs the next.
+model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r) {
+    if (stale_ && pos > 0) return stale();
+    if (n_tokens < 1) return {model::Status::Error, "mistral5: an empty read"};
+    if (pos + n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+    if (model::Result b = ensured(pos + n_tokens); !b.ok()) return b;
+    std::string err;
+    platform::NodeLink* l = link(err);
+    if (!l) return {model::Status::Error, err};
+    const NodePrefill h{0, n_tokens, tokens == nullptr, 0, pos};
+    const platform::LinkPart open[2] = {{&h, sizeof h}, {tokens, tokens ? (size_t) n_tokens * 4 : 0}};
+    if (!l->send_parts(kNodePrefill, open, 2, err)) return {model::Status::Error, "mistral5: the link: " + err};
+    if (model::Result a = read_ack(*l); !a.ok()) return a;
+    stale_ = true;
+    if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+    hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
+    const int E = g_.n_embd;
+    int done = 0, owed = 0;   // `owed`: the pieces whose answers are still to be read
+    bool windows = false;
+    model::Result res;
+    const auto sent = [&]() -> bool {   // the piece before has left
+        const std::string e = node_send_.valid() ? node_send_.get() : std::exchange(node_send_err_, {});
+        if (!e.empty()) res = {model::Status::Error, "mistral5: the link: " + e};
+        return e.empty();
+    };
+    // A piece crosses while this node runs the next one, and the worker takes it in while it runs the one before (cut_rows waits for
+    // the rows' buffer on both sides). The worker answers a piece once it has the next one, so two answers are out at most.
+    for (int t0 = 0; t0 < n_tokens && res.ok();) {
+        if (r && r->stop && r->stop()) break;
+        const int64_t at = pos + t0;
+        int n = std::min(PromptPath::kMaxChunk, n_tokens - t0);
+        const auto t_run = std::chrono::steady_clock::now();
+        if (t0 > 0 && !settle(at, err)) {
+            res = {model::Status::Error, "mistral5: " + err};
+            break;
+        }
+        node_at_ = at;
+        prompt_->more(n_tokens - t0 - n > chunk_from());
+        if (!prefill_step(tokens ? tokens + t0 : nullptr, embeds ? embeds + (size_t) t0 * E : nullptr, n, at, windows, err) ||
+            cudaStreamSynchronize(stream_) != cudaSuccess) {
+            res = {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the prompt failed") : err)};
+            break;
+        }
+        const double run_ms = ms_since(t_run);
+        const auto t_wait = std::chrono::steady_clock::now();
+        if (!sent()) break;
+        for (; owed > 1 && res.ok(); --owed) res = read_ack(*l);
+        if (!res.ok()) break;
+        const double wait_ms = ms_since(t_wait);
+        const auto send = [l, st = NodeStep{0, n, at, node_bytes_, 0}, rows = m_.node_rows(), bytes = (size_t) n * kStreams * E * node_bytes_]() -> std::string {
+            const auto t = std::chrono::steady_clock::now();
+            const platform::LinkPart parts[2] = {{&st, sizeof st}, {rows, bytes}};
+            std::string e;
+            if (!l->send_parts(kNodeStep, parts, 2, e)) return e.empty() ? "a piece was not sent" : e;
+            if (st.rows > kRows) basalt::log::info("basalt node", "prompt piece at %lld: sent in %.0f ms", (long long) st.pos0, ms_since(t));
+            return {};
+        };
+        ++owed;
+        if (n > chunk_from()) node_send_ = std::async(std::launch::async, send);
+        else node_send_err_ = send();
+        if (n > chunk_from())
+            basalt::log::info("basalt node", "prompt piece: %d rows at %lld: run %.0f ms, the worker waited for %.0f", n, (long long) at, run_ms, wait_ms);
+        if (tokens) hist_.insert(hist_.end(), tokens + t0, tokens + t0 + n);
+        else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
+        t0 += n;
+        done = t0;
+        if (r && r->progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == n_tokens)) r->progress(t0);
+    }
+    const model::Result first = res;   // what went wrong first; the read is closed on both nodes whatever it was
+    if (!sent()) return res;
+    const NodeStep end{0, done, pos, 0, 0};
+    if (!l->send(kNodePrefillEnd, &end, sizeof end, err)) return {model::Status::Error, "mistral5: the link: " + err};
+    for (++owed; owed > 0; --owed)
+        if (model::Result a = read_ack(*l); !a.ok() && res.ok()) res = a;
+    if (!first.ok()) return first;
+    if (!res.ok()) return res;
+    head_rows_ = 0;
+    if (done == n_tokens) stale_ = false;
+    prof_prompt_log(" (master)");
+    return {};
+}
+
+// A piece of a read (its rows in m_.node_rows()) through this node's blocks.
+model::Result Session::node_step(int64_t pos0, int rows, int bytes) {
+    node_at_ = pos0;
+    node_bytes_ = bytes;
+    std::string e;
+    bool ok = pos0 == pf_pos_ || settle(pos0, e);
+    for (int done = 0; ok && done < rows;) {
+        const int64_t at = pos0 + done;
+        int n = rows - done;
+        if (done > 0 && !settle(at, e)) {
+            ok = false;
+            break;
+        }
+        const int32_t* tk = pf_tokens_.empty() ? nullptr : pf_tokens_.data() + (at - pf_pos_);
+        prompt_->more(pf_pos_ + pf_n_ - (at + n) > chunk_from());
+        ok = prefill_step(tk, nullptr, n, at, pf_windows_, e);
+        if (!ok) break;
+        if (tk) hist_.insert(hist_.end(), tk, tk + n);
+        else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
+        done += n;
+    }
+    if (ok && cudaStreamSynchronize(stream_) != cudaSuccess) {
+        ok = false;
+        e = "the prompt failed";
+    }
+    return ok ? model::Result{} : model::Result{model::Status::Error, "mistral5: " + e};
+}
+
+// The answer of the piece that ran beside the link, if one did.
+bool Session::node_step_answer(platform::NodeLink& l, std::string& err) {
+    if (!pf_run_.valid()) return true;
+    const model::Result res = pf_run_.get();
+    pf_failed_ = !res.ok();
+    return send_ack(l, res, 0, err);
+}
+
+// The frames of a read on the worker.
+bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err) {
+    const size_t rest = (size_t) f.bytes - sizeof(int32_t);   // the session's index was read
+    const int E = g_.n_embd;
+    const auto body = [&](void* dst, size_t bytes) { return bytes == 0 || l.recv_body(dst, bytes, err); };
+    switch (f.type) {
+    case kNodePrefill: {
+        NodePrefill h{};
+        const size_t hb = sizeof h - 4;
+        if (rest < hb || !body((char*) &h + 4, hb)) return false;
+        if (h.n_tokens < 1 || rest != hb + (h.pic ? 0 : (size_t) h.n_tokens * 4)) {
+            err = "a malformed read";
+            return false;
+        }
+        pf_tokens_.assign(h.pic ? 0 : (size_t) h.n_tokens, 0);
+        if (!body(pf_tokens_.data(), pf_tokens_.size() * 4)) return false;
+        pf_pos_ = h.pos;
+        pf_n_ = h.n_tokens;
+        pf_windows_ = pf_failed_ = false;
+        model::Result res;
+        std::string e;
+        if (stale_ && h.pos > 0) res = stale();
+        else if (h.pos + h.n_tokens > m_.context()) res = {model::Status::Refused, "mistral5: the prompt runs past the context"};
+        else res = ensured(h.pos + h.n_tokens);
+        if (res.ok()) {
+            stale_ = true;
+            if (!settle(h.pos, e)) res = {model::Status::Error, "mistral5: " + e};
+            hist_.resize((size_t) std::min<int64_t>(h.pos, (int64_t) hist_.size()));
+            if (!h.pic) m_.draft_ctx(pf_tokens_.data(), h.n_tokens, -1, stream_);
+            feat_begin(h.pos, h.pic ? fd_.cap + 1 : h.n_tokens);   // a picture's rows are not dumped
+        }
+        if (!send_ack(l, res, 0, err)) return false;
+        // the prompt path opens and its first experts come in while the master runs the first piece
+        const int first = std::min(PromptPath::kMaxChunk, h.n_tokens);
+        if (res.ok() && first > chunk_from()) {
+            try {
+                if (!prompt_->begin(stream_, first, pf_windows_, e)) pf_failed_ = true;
+                else if (!pf_windows_) prompt_->start(stream_);
+            } catch (const std::exception& x) {
+                pf_failed_ = true, e = x.what();
+            }
+            if (pf_failed_) basalt::log::warn("basalt node", "worker: the prompt path did not open: %s", e.c_str());
+        }
+        return true;
+    }
+    case kNodeStep: {
+        NodeStep h{};
+        const size_t hb = sizeof h - 4;
+        if (rest < hb || !body((char*) &h + 4, hb)) return false;
+        const size_t want = (size_t) std::max(h.rows, 0) * kStreams * E * (size_t) std::max(h.bytes, 0);
+        if (h.rows < 1 || h.rows > PromptPath::kMaxChunk || h.pos0 < pf_pos_ || h.pos0 + h.rows > pf_pos_ + pf_n_ ||
+            (h.bytes != 2 && h.bytes != 4) || rest != hb + want || want > m_.node_rows_bytes()) {
+            err = "a malformed piece of a read";
+            return false;
+        }
+        // the buffer is free once the piece in hand has its rows on the card; this one crosses while that one runs
+        if (pf_run_.valid()) {
+            pf_in_.get_future().wait();
+            cudaEventSynchronize(pf_in_ev_);
+        }
+        const auto t_in = std::chrono::steady_clock::now();
+        if (!body(m_.node_rows(), want)) return false;
+        const double in_ms = ms_since(t_in);
+        if (!node_step_answer(l, err)) return false;
+        if (pf_failed_) return send_ack(l, stale(), 0, err);
+        pf_in_ = std::promise<void>();
+        pf_in_end_ = h.pos0 + h.rows;
+        if (h.rows > chunk_from() && (pf_in_ev_ || cudaEventCreateWithFlags(&pf_in_ev_, cudaEventDisableTiming) == cudaSuccess)) {
+            pf_run_ = std::async(std::launch::async, [this, h, in_ms] {
+                cudaSetDevice(m_.device());
+                const auto t = std::chrono::steady_clock::now();
+                model::Result res = node_step(h.pos0, h.rows, h.bytes);
+                if (pf_in_end_ >= 0) pf_in_end_ = -1, pf_in_.set_value();   // it failed before its rows were in
+                basalt::log::info("basalt node", "prompt piece: %d rows at %lld: received in %.0f ms, run %.0f", h.rows, (long long) h.pos0, in_ms, ms_since(t));
+                return res;
+            });
+            return true;   // answered with the next frame
+        }
+        pf_in_end_ = -1;
+        const auto t0 = std::chrono::steady_clock::now();
+        const model::Result res = node_step(h.pos0, h.rows, h.bytes);
+        pf_failed_ = !res.ok();
+        return send_ack(l, res, ms_since(t0), err);
+    }
+    case kNodePrefillEnd: {
+        NodeStep h{};
+        const size_t hb = sizeof h - 4;
+        if (rest != hb || !body((char*) &h + 4, hb)) return false;
+        if (!node_step_answer(l, err)) return false;
+        head_rows_ = 0;
+        model::Result res;
+        if (pf_failed_) res = stale();
+        else if (cudaStreamSynchronize(stream_) != cudaSuccess) res = {model::Status::Error, "mistral5: the prompt failed"};
+        else if (h.rows == pf_n_) stale_ = false;
+        feat_end(pf_tokens_.empty() ? nullptr : pf_tokens_.data(), res.ok() ? h.rows : -1);
+        prof_prompt_log("");
+        pf_tokens_.clear();
+        return send_ack(l, res, 0, err);
+    }
+    default: return false;
+    }
+}
+
+}  // namespace basalt::models::mistral5
