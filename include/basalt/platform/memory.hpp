@@ -505,8 +505,9 @@ void ram_guard_reclaim_now();
 /// inactive file pages. MemAvailable also counts the active ones, which a file read twice fills. 0 without a MemFree line.
 uint64_t node_free_memory(const std::string& meminfo);
 
-/// Linux: a thread that hands the cached pages of a mapped file's bytes [off, off + bytes) back to the system whenever
-/// node_free_memory is below `keep`; they are read again when needed. For an engine in a pod, which the kubelet evicts by
+/// Linux: a thread that hands the cached pages of a file back to the system whenever node_free_memory is below `keep`; they are read
+/// again when needed. The view's bytes [off, off + bytes) are unmapped first; the rest of the file goes too: a pack started again and
+/// again leaves its weights in active pages, 5 GB for Flash's. For an engine in a pod, which the kubelet evicts by
 /// that count. `base` maps the file from offset 0. The destructor joins the thread: destroy it before unmapping.
 class FileViewKeeper {
 public:

@@ -397,6 +397,8 @@ bk::RouterArgs Session::router_args(const Work& w, const MoeWeights& mw, int row
         } else if (m_.route_prior() > 0.f && mw.layer < g_.n_moe) {
             ra.prior = m_.route_prior(), ra.held.add(m_.experts()->held(mw.layer));
         }
+    } else if (m_.prompt_prior() > 0.f && prompt_->routed()) {
+        ra.prior = m_.prompt_prior(), ra.held.add(m_.experts()->held(mw.layer));
     }
     return ra;
 }
@@ -597,7 +599,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
+    // Two nodes: a stop is looked for every few blocks of a lone prompt chunk. The host waits for the card's look before the last one only:
+    // waiting for the card itself would leave the link without the copies of the layers that follow.
+    const bool looks = only_block < 0 && !fork && !beside && stop_ && *stop_ && m_.node_role() != 0;
     for (size_t bi = first; bi < end; ++bi) {
+        if (looks && bi > 0 && bi % kStopEvery == 0) {
+            const size_t k = bi / kStopEvery;
+            for (cudaEvent_t& e : stop_ev_)
+                if (!e) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+            if (k > 1) cudaEventSynchronize(stop_ev_[(k - 1) % 2]);
+            cudaEventRecord(stop_ev_[k % 2], stream_);
+            if ((*stop_)()) {
+                halted_ = true;
+                return;
+            }
+        }
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);

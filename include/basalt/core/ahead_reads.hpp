@@ -30,6 +30,12 @@ public:
     /// Starts reading `order` from its first blob, over and over. False (nothing started) where the file cannot be read
     /// around the file cache or the ring cannot be pinned. The ring stays allocated for the next start.
     bool start(int fd, std::vector<Blob> order);
+    /// Opens the readers with nothing to read yet: blobs of at most `most` bytes are queued as they become known, each read once, and
+    /// taken in the order they were queued (`take`'s index counts every blob queued since). At most kSlots may be queued and not taken.
+    bool open(int fd, uint64_t most);
+    size_t queue(const Blob& b);   ///< its index
+    size_t waiting();              ///< the blobs queued and not taken, those passed over among them
+    static constexpr int most_queued() { return kSlots; }
     bool running() const { return !readers_.empty(); }
     /// Blob `i` of the order, waiting for its read; the ones before it that were not taken are let go. The bytes hold until
     /// `release_after`'s work on `st` has run. Null when a read failed.
@@ -43,6 +49,7 @@ public:
 
 private:
     static constexpr int kSlots = 64, kReaders = 4;
+    bool begin(int fd, uint64_t most);
     static constexpr uint64_t kPage = 4096;
     struct Slot {
         AheadReads* owner = nullptr;
@@ -62,6 +69,7 @@ private:
     uint64_t next_read_ = 0, next_take_ = 0, taken_ = 0;
     int fd_ = -1;
     bool quit_ = false, failed_ = false;
+    bool cyclic_ = true;   // start()'s order over and over; false: queue()'s, once
 };
 
 }  // namespace basalt::core

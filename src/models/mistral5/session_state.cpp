@@ -197,7 +197,8 @@ int64_t Session::worker_running_bytes() {
     if (worker_running_ < 0) {
         const NodeCall c{0, kNodeCallRunningBytes, 0, 0, 0, 0, 0};
         int64_t v = -1;
-        if (node_call(c, nullptr, 0, nullptr, 0, nullptr, &v).ok()) worker_running_ = v;
+        int32_t cells = 0;
+        if (node_call(c, nullptr, 0, nullptr, 0, &cells, &v).ok()) worker_running_ = v, worker_cells_ = cells;
     }
     return worker_running_;
 }
@@ -351,28 +352,76 @@ bool Session::graft_cells(uint8_t* host, int64_t pos, int64_t n, bool to_host) {
     return true;
 }
 
+void Session::hold_prompt(bool on) {
+    if (on == hold_prompt_) return;
+    hold_prompt_ = on;
+    if (!master()) return;
+    drop_ahead(__func__);
+    const NodeCall c{0, kNodeCallHold, on, 0, 0, 0, 0};
+    (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
+}
+
+void Session::cells_lost() {
+    if (m_.node_role() == 0) return;   // one machine: the server drops the conversation itself
+    stale_ = true;
+    if (!master()) return;
+    const NodeCall c{0, kNodeCallLost, 0, 0, 0, 0, 0};
+    (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
+}
+
+// The cells of a stretch: this node's, then the worker's behind them (splice_bytes).
 model::Result Session::cells_out(int64_t pos, int64_t n, uint8_t* host) {
+    drop_ahead(__func__);
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     if (pos < 0 || pos + n > backed_ || !graft_cells(host, pos, n, true)) return {model::Status::Error, "mistral5: cannot copy the cells out"};
-    return {};
+    if (!master()) return {};
+    if (worker_running_bytes() < 0 || worker_cells_ <= 0) return {model::Status::Error, "mistral5: the worker did not say its cells' size"};
+    const NodeCall c{0, kNodeCallCellsOut, (int32_t) n, 0, 0, 0, pos};
+    return node_call(c, nullptr, 0, host + (size_t) n * (size_t) cs_, (uint64_t) n * (uint64_t) worker_cells_, nullptr, nullptr);
 }
 
+// On two nodes the worker's go first, once this node has the room: refused there, nothing has moved anywhere.
 model::Result Session::move_cells(const std::vector<CellMove>& moves) {
     if (moves.empty()) return {};
+    drop_ahead(__func__);
     if (model::Result r = ensured(moves.back().to + moves.back().n); !r.ok()) return r;
+    if (master()) {
+        if (worker_running_bytes() < 0) return {model::Status::Refused, "mistral5: the worker did not say its cells' size"};
+        std::vector<NodeMove> there;
+        for (const CellMove& m : moves) there.push_back({m.from, m.to, m.n});
+        const NodeCall c{0, kNodeCallCellsMove, (int32_t) there.size(), 0, 0, 0, 0};
+        const platform::LinkPart p{there.data(), there.size() * sizeof(NodeMove)};
+        if (model::Result r = node_call(c, &p, 1, nullptr, 0, nullptr, nullptr); !r.ok()) {
+            if (r.status != model::Status::Refused) cells_lost();
+            return r;
+        }
+    }
     const core::CellsMoved r = core::cells_move(cells_, (size_t) cs_, moves, stream_);
-    if (r == core::CellsMoved::Refused) return {model::Status::Refused, "mistral5: no room to move the cells"};
-    if (r == core::CellsMoved::Broken) return {model::Status::Error, "mistral5: cannot move the cells"};
+    if (r == core::CellsMoved::Refused && !master()) return {model::Status::Refused, "mistral5: no room to move the cells"};
+    if (r != core::CellsMoved::Done) {   // (a master refused here has moved the worker's)
+        cells_lost();
+        return {model::Status::Error, "mistral5: cannot move the cells"};
+    }
     return {};
 }
 
 model::Result Session::cells_in(int64_t pos, int64_t n, const uint8_t* host) {
+    drop_ahead(__func__);
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     if (model::Result r = ensured(pos + n); !r.ok()) return r;
-    if (!graft_cells(const_cast<uint8_t*>(host), pos, n, false)) return {model::Status::Error, "mistral5: cannot copy the cells in"};
-    return {};
+    if (!graft_cells(const_cast<uint8_t*>(host), pos, n, false)) {
+        cells_lost();
+        return {model::Status::Error, "mistral5: cannot copy the cells in"};
+    }
+    if (!master()) return {};
+    if (worker_cells_ <= 0) return {model::Status::Error, "mistral5: the worker did not say its cells' size"};
+    const NodeCall c{0, kNodeCallCellsIn, (int32_t) n, 0, 0, 0, pos};
+    const platform::LinkPart p{host + (size_t) n * (size_t) cs_, (size_t) n * (size_t) worker_cells_};
+    model::Result r = node_call(c, &p, 1, nullptr, 0, nullptr, nullptr);
+    if (!r.ok()) cells_lost();
+    return r;
 }
 
 bool Session::graft_probe(const float* p0, const float* p1) {

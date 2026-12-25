@@ -147,6 +147,8 @@ public:
     /// had this much more (on the logit for Flash, on the score for Nano). BASALT_DRAFT_PRIOR: the same for the drafter's
     /// own expert set (mtp_experts.hpp), which changes only the drafts (default 0: measured level on Flash).
     float route_prior() const { return route_prior_; }
+    /// BASALT_PROMPT_PRIOR (opt-in, changes the output): the same lean in a prompt's routed reads. A pass routes as the model does.
+    float prompt_prior() const { return prompt_prior_; }
     float draft_prior() const { return draft_prior_; }
     /// Every trunk expert layer is MXFP4: the prompt path's W4A8 products run them. Otherwise a prompt is read in windows.
     bool prompt_experts() const { return prompt_experts_; }
@@ -253,7 +255,7 @@ private:
     std::unique_ptr<MtpExperts> mtp_ex_;
     ExpertLayer mtp_layer_{};
     int mtp_slots_ = 0;   // the drafter's experts outside the tier: its slots on the card (0: in the tier)
-    float route_prior_ = 0.f, draft_prior_ = 0.f;
+    float route_prior_ = 0.f, draft_prior_ = 0.f, prompt_prior_ = 0.f;
     bool prompt_experts_ = true;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;

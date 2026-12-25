@@ -75,6 +75,12 @@ public:
         return routed_split(order_, expected_, room, job_rows, copy_ms, job_ms);
     }
 
+    /// The rows of a read of `rows` that are expected to choose expert `e` of layer `l`.
+    double expected(int l, int e, int rows) const {
+        const double* n = &rows_[(size_t) l];
+        return *n > 0 ? chosen_[(size_t) l * experts_ + e] / *n * rows : 0;
+    }
+
     /// The `n` experts off the card that layer `l`'s next rows are the likeliest to choose, from the reads before (none before the first),
     /// into `out`; those that fewer than one row in two reads chose are left out.
     void likely(int l, const uint8_t* const* off, int n, std::vector<int>& out) {

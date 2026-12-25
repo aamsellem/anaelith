@@ -16,7 +16,8 @@ bool SessionRuntime::can_splice() const { return sessions_[0]->splices_cells() &
 
 SpliceRules SessionRuntime::splice_rules_of() const {
     const basalt::model::ModelSession& s = *sessions_[0];
-    return splice_rules(s.splice_run_up(), s.splice_window(), 1000.0 * s.splice_read_rate(), s.splice_few());
+    const basalt::model::ModelSession::SpliceCosts c = s.splice_costs();
+    return splice_rules(s.splice_run_up(), s.splice_window(), 1000.0 * s.splice_read_rate(), s.splice_few(), c.open, c.few_open, c.few_row);
 }
 
 SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,
@@ -59,7 +60,10 @@ int64_t SessionRequest::user_turn_at() const {
     if (!rt_.can_splice()) return -1;
     const int64_t at = rt_.session().last_user_turn(ids.data(), n, read_from);
     // where the first one opens every chat of this system prompt begins: no turn end of this one (root_at keeps a long one)
-    return at >= 0 && at == rt_.session().first_user_turn(ids32.data(), n) ? -1 : at;
+    if (at >= 0 && at == rt_.session().first_user_turn(ids32.data(), n)) return -1;
+    // where opening a read is dear a stop between two long parts costs more than a state made there later
+    if (const SpliceRules rules = rt_.splice_rules_of(); rules.dear() && at - read_from > rules.few && n - at > rules.few) return -1;
+    return at;
 }
 
 bool SessionRequest::splice_live(bool parked_one) {

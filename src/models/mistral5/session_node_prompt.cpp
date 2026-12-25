@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <future>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 
@@ -30,9 +32,26 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
-    int done = 0, owed = 0;   // `owed`: the pieces whose answers are still to be read
-    bool windows = false;
+    prompt_->judge_routed();   // (the worker judges its own half, at the opening frame)
+    int done = 0, owed = 0;    // `owed`: the pieces whose answers are still to be read
+    bool windows = false, halted = false;
     model::Result res;
+    struct StopScope {
+        const std::function<bool()>*& p;
+        ~StopScope() { p = nullptr; }
+    } stop_scope{stop_};
+    stop_ = r && r->stop ? &r->stop : nullptr;
+    const auto halt = [&] {   // the read is no longer wanted: neither the piece the worker runs nor the one behind it
+        const int32_t session = 0;
+        if (std::exchange(halted, true) || owed == 0) return;
+        if (!l->send(kNodeStop, &session, sizeof session, err) && res.ok()) res = {model::Status::Error, "mistral5: the link: " + err};
+    };
+    const auto answer = [&]() -> model::Result {   // the next answer due; a stop asked for meanwhile goes to the worker
+        uint16_t type = 0;
+        while (stop_ && !halted && !l->ready(20, type))
+            if ((*stop_)()) halt();
+        return read_ack(*l);
+    };
     const auto sent = [&]() -> bool {   // the piece before has left
         const std::string e = node_send_.valid() ? node_send_.get() : std::exchange(node_send_err_, {});
         if (!e.empty()) res = {model::Status::Error, "mistral5: the link: " + e};
@@ -41,7 +60,10 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
     // A piece crosses while this node runs the next one, and the worker takes it in while it runs the one before (cut_rows waits for
     // the rows' buffer on both sides). The worker answers a piece once it has the next one, so two answers are out at most.
     for (int t0 = 0; t0 < n_tokens && res.ok();) {
-        if (r && r->stop && r->stop()) break;
+        if (stop_ && (*stop_)()) {
+            halt();
+            break;
+        }
         const int64_t at = pos + t0;
         int n = std::min(PromptPath::kMaxChunk, n_tokens - t0);
         const auto t_run = std::chrono::steady_clock::now();
@@ -56,11 +78,15 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
             res = {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the prompt failed") : err)};
             break;
         }
+        if (n == 0) {   // stopped inside the pass: its rows are not in
+            halt();
+            break;
+        }
         const double run_ms = ms_since(t_run);
         const auto t_wait = std::chrono::steady_clock::now();
         if (!sent()) break;
-        for (; owed > 1 && res.ok(); --owed) res = read_ack(*l);
-        if (!res.ok()) break;
+        for (; owed > 1 && res.ok(); --owed) res = answer();
+        if (!res.ok() || halted) break;
         const double wait_ms = ms_since(t_wait);
         const auto send = [l, st = NodeStep{0, n, at, node_bytes_, 0}, rows = m_.node_rows(), bytes = (size_t) n * kStreams * E * node_bytes_]() -> std::string {
             const auto t = std::chrono::steady_clock::now();
@@ -71,9 +97,9 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
             return {};
         };
         ++owed;
-        if (n > chunk_from()) node_send_ = std::async(std::launch::async, send);
+        if (n > kRows) node_send_ = std::async(std::launch::async, send);
         else node_send_err_ = send();
-        if (n > chunk_from())
+        if (n > kRows)
             basalt::log::info("basalt node", "prompt piece: %d rows at %lld: run %.0f ms, the worker waited for %.0f", n, (long long) at, run_ms, wait_ms);
         if (tokens) hist_.insert(hist_.end(), tokens + t0, tokens + t0 + n);
         else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
@@ -83,14 +109,14 @@ model::Result Session::node_prefill(const int32_t* tokens, const float* embeds, 
     }
     const model::Result first = res;   // what went wrong first; the read is closed on both nodes whatever it was
     if (!sent()) return res;
-    const NodeStep end{0, done, pos, 0, 0};
+    const NodeStep end{0, halted ? 0 : done, pos, 0, 0};
     if (!l->send(kNodePrefillEnd, &end, sizeof end, err)) return {model::Status::Error, "mistral5: the link: " + err};
     for (++owed; owed > 0; --owed)
-        if (model::Result a = read_ack(*l); !a.ok() && res.ok()) res = a;
+        if (model::Result a = answer(); !a.ok() && res.ok()) res = a;
     if (!first.ok()) return first;
     if (!res.ok()) return res;
     head_rows_ = 0;
-    if (done == n_tokens) stale_ = false;
+    if (done == n_tokens && !halted) stale_ = false;
     prof_prompt_log(" (master)");
     return {};
 }
@@ -100,6 +126,11 @@ model::Result Session::node_step(int64_t pos0, int rows, int bytes) {
     node_at_ = pos0;
     node_bytes_ = bytes;
     std::string e;
+    struct StopScope {
+        const std::function<bool()>*& p;
+        ~StopScope() { p = nullptr; }
+    } stop_scope{stop_};
+    stop_ = &pf_stop_fn_;
     bool ok = pos0 == pf_pos_ || settle(pos0, e);
     for (int done = 0; ok && done < rows;) {
         const int64_t at = pos0 + done;
@@ -111,7 +142,7 @@ model::Result Session::node_step(int64_t pos0, int rows, int bytes) {
         const int32_t* tk = pf_tokens_.empty() ? nullptr : pf_tokens_.data() + (at - pf_pos_);
         prompt_->more(pf_pos_ + pf_n_ - (at + n) > chunk_from());
         ok = prefill_step(tk, nullptr, n, at, pf_windows_, e);
-        if (!ok) break;
+        if (!ok || n == 0) break;   // (no rows: stopped)
         if (tk) hist_.insert(hist_.end(), tk, tk + n);
         else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         done += n;
@@ -126,6 +157,9 @@ model::Result Session::node_step(int64_t pos0, int rows, int bytes) {
 // The answer of the piece that ran beside the link, if one did.
 bool Session::node_step_answer(platform::NodeLink& l, std::string& err) {
     if (!pf_run_.valid()) return true;
+    uint16_t type = 0;
+    while (pf_run_.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)   // (a stop that came is read as a frame after it)
+        if (!pf_stop_ && l.ready(0, type) && type == kNodeStop) pf_stop_ = true;
     const model::Result res = pf_run_.get();
     pf_failed_ = !res.ok();
     return send_ack(l, res, 0, err);
@@ -150,6 +184,7 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         pf_pos_ = h.pos;
         pf_n_ = h.n_tokens;
         pf_windows_ = pf_failed_ = false;
+        pf_stop_ = false;
         model::Result res;
         std::string e;
         if (stale_ && h.pos > 0) res = stale();
@@ -157,6 +192,7 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         else res = ensured(h.pos + h.n_tokens);
         if (res.ok()) {
             stale_ = true;
+            prompt_->judge_routed();
             if (!settle(h.pos, e)) res = {model::Status::Error, "mistral5: " + e};
             hist_.resize((size_t) std::min<int64_t>(h.pos, (int64_t) hist_.size()));
             if (!h.pic) m_.draft_ctx(pf_tokens_.data(), h.n_tokens, -1, stream_);
@@ -165,9 +201,10 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         if (!send_ack(l, res, 0, err)) return false;
         // the prompt path opens and its first experts come in while the master runs the first piece
         const int first = std::min(PromptPath::kMaxChunk, h.n_tokens);
-        if (res.ok() && first > chunk_from()) {
+        if (res.ok() && !in_windows(h.n_tokens)) {
             try {
-                if (!prompt_->begin(stream_, first, pf_windows_, e)) pf_failed_ = true;
+                if (!prompt_->begin(stream_, first, pf_windows_, e, h.n_tokens <= chunk_from())) pf_failed_ = true;
+                else if (prompt_->routed()) prompt_->warm(first);
                 else if (!pf_windows_) prompt_->start(stream_);
             } catch (const std::exception& x) {
                 pf_failed_ = true, e = x.what();
@@ -196,9 +233,10 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         const double in_ms = ms_since(t_in);
         if (!node_step_answer(l, err)) return false;
         if (pf_failed_) return send_ack(l, stale(), 0, err);
+        if (pf_stop_) return send_ack(l, {}, 0, err);   // its rows are not run, and the read ends without them
         pf_in_ = std::promise<void>();
         pf_in_end_ = h.pos0 + h.rows;
-        if (h.rows > chunk_from() && (pf_in_ev_ || cudaEventCreateWithFlags(&pf_in_ev_, cudaEventDisableTiming) == cudaSuccess)) {
+        if (h.rows > kRows && (pf_in_ev_ || cudaEventCreateWithFlags(&pf_in_ev_, cudaEventDisableTiming) == cudaSuccess)) {
             pf_run_ = std::async(std::launch::async, [this, h, in_ms] {
                 cudaSetDevice(m_.device());
                 const auto t = std::chrono::steady_clock::now();
@@ -215,6 +253,9 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         pf_failed_ = !res.ok();
         return send_ack(l, res, ms_since(t0), err);
     }
+    case kNodeStop:   // of the piece that runs; nothing when it was done
+        pf_stop_ = true;
+        return true;
     case kNodePrefillEnd: {
         NodeStep h{};
         const size_t hb = sizeof h - 4;

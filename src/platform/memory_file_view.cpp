@@ -43,7 +43,7 @@ FileViewKeeper::FileViewKeeper(int fd, const uint8_t* base, uint64_t off, uint64
             if (now == 0 || now >= keep || (after != UINT64_MAX && now + kAgain > after)) continue;
             for (uint64_t at = lo; at < hi && !stop_; at += kChunk)
                 (void) madvise(const_cast<uint8_t*>(base) + at, (size_t) std::min(kChunk, hi - at), MADV_DONTNEED);
-            advise_dontneed(fd, lo, hi - lo);
+            advise_dontneed(fd, 0, 0);   // the whole file: what a load read through the cache beside those bytes counts as much
             after = reading();
             if (!said)
                 basalt::log::info("basalt", "file experts: cached pages given back at %llu MiB free (%llu after), %llu MiB kept free",

@@ -39,6 +39,7 @@ public:
         return out_->send_parts(type, parts, n_parts, err);
     }
     bool recv_head(LinkFrame& f, std::string& err) override { return in_->recv_head(f, err); }
+    bool ready(int wait_ms, uint16_t& type) override { return in_->ready(wait_ms, type); }
     bool recv_body(void* dst, size_t bytes, std::string& err) override { return in_->recv_body(dst, bytes, err); }
     LinkCounts counts() const override {
         const LinkCounts o = out_->counts(), i = in_->counts();
@@ -262,6 +263,32 @@ public:
             f.seq = h.seq;
             f.bytes = h.bytes;
             return true;
+        }
+    }
+
+    bool ready(int wait_ms, uint16_t& type) override {
+        type = 0;
+        const Clock::time_point t0 = Clock::now();
+        for (;;) {
+            WireHead h{};
+            const ssize_t r = body_left_ == 0 ? ::recv(fd_, &h, sizeof h, MSG_PEEK | MSG_DONTWAIT) : 0;
+            if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return true;
+            const bool whole = r == (ssize_t) sizeof h;
+            if (whole && h.type == kPing && h.seq == kPingSeq && h.bytes == 0) {
+                std::string e;
+                if (!read_exact(&h, sizeof h, e)) return true;
+                ++n_.pings_in;
+                continue;
+            }
+            if (whole) {
+                type = h.magic == kMagic && h.version == kVersion ? h.type : 0;
+                return true;
+            }
+            const int64_t left = wait_ms - us_since(t0) / 1000;
+            if (left <= 0) return false;
+            pollfd pf{fd_, POLLIN, 0};
+            if (r > 0) std::this_thread::sleep_for(std::chrono::microseconds(50));   // a header cut in two: poll would not wait for its rest
+            else (void) ::poll(&pf, 1, (int) left);
         }
     }
 

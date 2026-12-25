@@ -83,7 +83,7 @@ std::string Mistral5Model::node_hello(const char* role) const {
     const char* id = std::getenv("BASALT_NODE_PACK_ID");
     const std::string pack = id != nullptr && *id ? std::string(id)
                                                   : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
-    return std::string("basalt node 2 mistral5 ") + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
+    return "basalt node " + std::to_string(kNodeProtocol) + " mistral5 " + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
            " cut=" + std::to_string(cut_moe_) + " n_embd=" + std::to_string(pack_.geo.n_embd) + " context=" + std::to_string(ctx_) +
            " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_);
 }
@@ -156,6 +156,7 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
             continue;
         }
         basalt::log::info("basalt node", "worker: serving %s", link->peer().c_str());
+        for (auto& s : sessions) static_cast<Session*>(s.get())->node_opened();
         uint64_t frames = 0;
         for (;;) {
             platform::LinkFrame f;
@@ -183,11 +184,14 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
 
 // ---- the master's session: its calls through the link
 
+void Session::drop_ahead(const char* by) {
+    if (!chain_.pending) return;
+    if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", by);
+    chain_drop();
+}
+
 platform::NodeLink* Session::link(std::string& err) {
-    if (chain_.pending) {   // anything else the server asks: the window run ahead goes
-        if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by link");
-        chain_drop();
-    }
+    drop_ahead(__func__);   // anything else the server asks: the window run ahead goes
     platform::NodeLink* l = m_.node_link(err);
     if (!l) err = "mistral5: " + err;
     return l;
@@ -570,7 +574,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     const size_t rest = (size_t) f.bytes - sizeof(int32_t);   // the session's index was read
     const int E = g_.n_embd, V = g_.n_vocab;
     const auto body = [&](void* dst, size_t bytes) { return bytes == 0 || l.recv_body(dst, bytes, err); };
-    if (pf_run_.valid() && f.type != kNodeStep && f.type != kNodePrefillEnd) pf_run_.get();   // a read whose master went away
+    if (pf_run_.valid() && f.type != kNodeStep && f.type != kNodePrefillEnd && f.type != kNodeStop) pf_run_.get();   // a read whose master went away
     switch (f.type) {
     case kNodeDecode: {
         NodeDecode h{};
@@ -658,6 +662,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     }
     case kNodePrefill:
     case kNodeStep:
+    case kNodeStop:
     case kNodePrefillEnd: return node_prompt_frame(l, f, err);
     case kNodeDraftBegin: {
         NodeDraft h{};
@@ -729,7 +734,36 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         case kNodeCallKvBack: res = kv_back(c.pos); break;
         case kNodeCallKvTrim: kv_trim(c.pos); return true;   // no answer
         case kNodeCallLowMemory: res = set_low_memory(c.a != 0, value); break;
-        case kNodeCallRunningBytes: value = (int64_t) running_bytes(); break;
+        case kNodeCallRunningBytes: value = (int64_t) running_bytes(), token = (int32_t) cs_; break;
+        case kNodeCallHold: hold_prompt(c.a != 0); return true;   // no answer
+        case kNodeCallLost: cells_lost(); return true;            // no answer
+        case kNodeCallCellsMove: {
+            std::vector<NodeMove> m(c.a > 0 && more == (size_t) c.a * sizeof(NodeMove) ? (size_t) c.a : 0);
+            if (!m.empty()) std::memcpy(m.data(), payload.data(), more);
+            if (!node_moves_ok(m.data(), m.size(), m_.context())) {
+                res = {model::Status::Error, "mistral5: malformed moves"};
+                break;
+            }
+            std::vector<CellMove> moves;
+            for (const NodeMove& x : m) moves.push_back({x.from, x.to, x.n});
+            res = move_cells(moves);
+            break;
+        }
+        case kNodeCallCellsOut:
+            if (c.a < 1 || c.pos < 0 || c.pos > m_.context() - c.a) {
+                res = {model::Status::Error, "mistral5: cells outside the context"};
+                break;
+            }
+            raw.resize((size_t) c.a * (size_t) cs_);
+            res = cells_out(c.pos, c.a, raw.data());
+            break;
+        case kNodeCallCellsIn:
+            if (c.a < 1 || c.pos < 0 || c.pos > m_.context() - c.a || more != (size_t) c.a * (size_t) cs_) {
+                res = {model::Status::Error, "mistral5: cells of another size"};
+                break;
+            }
+            res = cells_in(c.pos, c.a, payload.data());
+            break;
         case kNodeCallRunningSave:
         case kNodeCallRunningRestore: {
             core::RunningState st;

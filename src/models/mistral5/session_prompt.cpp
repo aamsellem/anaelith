@@ -17,7 +17,6 @@
 namespace basalt::models::mistral5 {
 
 namespace {
-constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 }
 
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
@@ -27,6 +26,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const int E = g_.n_embd;
     const bool tail = in_windows(rows);
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err, rows <= chunk_from())) return false;
+    // two nodes: the experts a pass borrowed room from go back before a tail of several windows, not after it (a pass that follows would
+    // open the path again in any case)
+    if (tail && m_.node_role() != 0 && prompt_->began() && !prompt_->routed() && (worker() ? pf_pos_ + pf_n_ - pos0 : rows) > 2 * kRows &&
+        !prompt_->end(stream_, err))
+        return false;
     if (windows || tail) {
         prompt_->windows_ran();
         rows = std::min(kRows, rows);
@@ -42,6 +46,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (prompt_->routed()) rows = std::min(rows, R);   // a chunk at a time: nothing is copied in for more than one
     const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
     rows = std::min(rows, S * R);
+    const bool by_block = S > 1;   // where several chunks share a layer's experts; body() looks for a stop inside a lone chunk (two nodes)
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
@@ -60,9 +65,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->start(stream_);
         if (fd_.on) feat_row0_ = (int) (pos0 - fd_.pos0);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, kVheadNone, pos0 + rows);
-        bool stopped = false;
-        for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+        halted_ = false;
+        if (!by_block) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, kVheadNone, pos0 + rows);
+        bool stopped = halted_;
+        for (int bi = 0; by_block && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
@@ -84,7 +90,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (stopped) {   // the next layers' copies may still be on their way to the staging: close the path
             prompt_->use(0);
             rows = 0;
-            return prompt_end(err);
+            return m_.node_role() != 0 ? prompt_->end(stream_, err) : prompt_end(err);
         }
         if (master()) {   // the streams at the cut, on their way to the worker
             for (int s = 0; s < S; ++s) {
@@ -101,7 +107,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             const int n = n_of(s);
             const int64_t p0 = at(s);
             const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
-            if (S > 1) {
+            if (by_block) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
                 if (fd_.on) feat_final(w, w.hn, (int) (p0 - fd_.pos0), n);
@@ -147,10 +153,15 @@ int Session::chunk_from() const {
 }
 
 // Whether a read of `rows` rows runs in windows: a routed read copies in only what its rows choose, so where one pays it takes
-// about what kRoutedFrom rows take in windows.
+// about what `from` rows take in windows.
 bool Session::in_windows(int rows) const {
-    constexpr int kRoutedFrom = 96;
-    return rows <= std::min(kRoutedFrom, chunk_from()) || (rows <= chunk_from() && !prompt_->routed_pays(rows));
+    return rows <= windows_to() || (rows <= chunk_from() && !prompt_->routed_pays(rows));
+}
+
+// (on two nodes the windows of a read overlap, one node's beside the other's, and a routed read's halves do not: it has to be longer)
+int Session::windows_to() const {
+    static const int set = [] { const char* e = std::getenv("BASALT_ROUTED_FROM"); return e && *e ? std::atoi(e) : 0; }();
+    return std::min(set > 0 ? set : dear_reads() ? 256 : 96, chunk_from());
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

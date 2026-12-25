@@ -22,6 +22,34 @@ wherever the token now stands, so they can move. What does hold a place is small
    prompt does not hold.
 5. While no request waits, the conversation is read again in place, a second's worth at a time. At the end its memory is a whole read's.
 
+## On two machines
+
+A Mistral 5 model split over two nodes ([two nodes](two-node.md)) keeps a changed conversation the same way, `BASALT_SPLICE` set on the
+master. Each step is a call of the master's session that the worker carries out on its own layers and the drafter's: the cells move (the
+worker's first, so a refusal there leaves both as they were), the run-up's cells are saved and put back with the worker's half behind the
+master's, the state set down or saved has both halves, and the prompt path stays open on both between short reads. A failure on either
+side leaves the conversation unknown on both, and the prompt is read from what comes before the change.
+
+For Mistral 5 Flash opening a read costs about 1.7 s (each layer's chosen experts cross the link on one machine after the other) where
+Nano takes 0.25 s, so its rules differ (`ModelSession::splice_costs`): the short reads made only for a state stay within the 256 rows
+that go row by row, a stretch between two changes stays only when it pays for a second read, a long read does not stop along its way for
+states, and the read at rest goes 16,384 tokens at a time. A request that arrives stops that read within a few layers on either machine.
+
+Flash on two Olares Ones, conversations of about 40,000 tokens (EXL3 experts, route prior 1, `--ram-reserve-mib 14336` on the master),
+the first token after a change, joined against read whole in the same run, and the right answers after it:
+
+| changed | joined | whole | right, joined | right, whole |
+|---|---:|---:|---:|---:|
+| the clock in the system prompt | 0.43 s | 31.8 s | 12/12 | 12/12 |
+| an old file cleared | 2.2 s | 30.4 s | 12/12 | 12/12 |
+| two files replaced | 8.6 s | 30.3 s | 9/9 | 9/9 |
+| 20 values that later notes rely on (before routed reads) | 10.4 s | 31.7 s | 19/20 | 19/20 |
+| two edits a turn, one in the last file, 5 turns | 8.1 to 12.9 s | 30.7 to 31.0 s | 15/15 | 15/15 |
+
+What a message removed from the conversation said can still be answered until the read at rest is over: in one run Flash gave a deleted
+name when asked at once, and no longer did after it (42 s for 40,000 tokens).
+The master needs more RAM than without it: the states along a conversation (63 MiB each, both halves) and a parked copy of it.
+
 ## What is approximate, and for how long
 
 Kept cells and the end state were computed with the old text before them. A reply can therefore differ from the one a whole read gives
@@ -33,7 +61,7 @@ until step 5 has finished. The engine bounds this:
 - with the disk tier on, nothing is spliced (its files do not carry the mark).
 
 `BASALT_SPLICE_REST=S` waits S seconds after a request before step 5 (2; 0 turns it off). `BASALT_SPLICE_GAIN` is the least number of seconds
-a splice must save (1).
+a splice must save (1). `BASALT_SPLICE_OPEN=S` sets, for measurements, the seconds opening a read costs in place of the model's own figure.
 
 ## Prior work
 

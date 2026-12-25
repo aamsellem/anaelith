@@ -225,7 +225,9 @@ public:
     /// Whether a prompt that changed in its middle keeps what follows the change, and how `prompt` would be joined from `held` with
     /// that conversation's checkpoints, read from `resume` on otherwise (program/splice_plan.hpp).
     virtual bool can_splice() const { return false; }
-    int rungs() const { return can_splice() ? (int) basalt::program::conv_cache::kRungs : 0; }
+    /// Whether a long read stops along its way for the states a later change starts from: not where every stop costs seconds.
+    virtual bool splice_stops() const { return false; }
+    int rungs() const { return splice_stops() ? (int) basalt::program::conv_cache::kRungs : 0; }
     /// The read at rest of a spliced conversation (session_settle.cpp): milliseconds until it may go on, -1 when none is due; one piece
     /// of it, false when it cannot.
     virtual int settle_due_ms() { return -1; }

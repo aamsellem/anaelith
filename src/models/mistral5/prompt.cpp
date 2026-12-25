@@ -310,7 +310,8 @@ cudaError_t PromptPath::alloc_all() {
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
-    next_.clear(), next_at_.clear();
+    if (drive_) cudaStreamSynchronize(drive_);
+    next_.clear(), next_at_.clear(), next_file_.clear();
     next_layer_ = -1;
     ring_close();
     ahead_.stop();
@@ -410,13 +411,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         routed_ = routed;
         ring_ = ring_pack && !routed;
         if (!ring_pack) return;
-        shared_pass = false, pass_k = 1;
+        shared_pass = routed, pass_k = 1;   // (neither has a pass of several chunks; a routed read asks for its need alone)
         own = work_bytes(rows_) + kMargin - (ring_ ? savings() : 0);
     };
     const int staged_layers = tier->peers().empty() ? 4 : 2;
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
     off_pin_.assign((size_t) NL * NE, 0);
+    off_file_.assign((size_t) NL * NE, -1);
     way(most > 0 && rows <= rows_ && routed_pays(rows) && routed_open(st));
     if (routed_only && !routed_) return fallback();
     bool shrunk = false;
@@ -617,6 +619,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 off_host_[(size_t) l * NE + e] = tier->host_blob(l, e);
                 off_pin_[(size_t) l * NE + e] = tier->pinned_blob(l, e) != nullptr;
+                off_file_[(size_t) l * NE + e] = off_host_[(size_t) l * NE + e] ? tier->file_offset(l, e) : -1;
                 if (routed_) dev = staging_;   // no pair reads the entry before the layer that stages it writes it
             }
             if (!dev) {
@@ -680,6 +683,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     static const bool ahead_on = [] { const char* v = std::getenv("BASALT_PROMPT_AHEAD"); return !v || *v != '0'; }();
     const size_t filed_n = filed.size();
+    if (routed_ && std::any_of(off_file_.begin(), off_file_.end(), [](int64_t o) { return o >= 0; }) &&
+        !ahead_.open(tier->file_fd(), m_.pack().experts[0].blob_bytes)) {
+        free_all();
+        err = "the pack cannot be read around the file cache";
+        return false;
+    }
     if (ahead_on && !filed.empty() && ahead_.start(tier->file_fd(), filed))
         basalt::log::info("basalt mistral5", "prompt path: %zu experts a pass read ahead from the pack", filed.size());
     if (reused)
@@ -714,10 +723,10 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (cpu_pending_) cpu_fut_.wait(), cpu_pending_ = false;
     if (r_layers_)
         basalt::log::info("basalt mistral5", "prompt path: a routed read, %.0f experts a layer copied in, the pool computed %.0f of the %.0f pairs "
-                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back), %.0f sent ahead, %.0f of them chosen",
+                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back), %.0f sent ahead, %.0f of them chosen, %.0f read from the pack (%.0f read ahead)",
                           (double) r_copies_ / r_layers_, (double) r_cpu_ / r_layers_, (double) r_off_ / r_layers_, copy_ms_, job_ms_,
-                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0., (double) r_ahead_ / r_layers_, (double) r_hit_ / r_layers_);
-    r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_hit_ = 0;
+                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0., (double) r_ahead_ / r_layers_, (double) r_hit_ / r_layers_, (double) r_file_ / r_layers_, (double) r_file_ahead_ / r_layers_);
+    r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_hit_ = r_file_ = r_file_ahead_ = 0;
     routed_ = false;
     cudaStreamSynchronize(st);
     free_all();
@@ -1113,9 +1122,10 @@ bool PromptPath::exl3_layers() const {
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    if (!exl3_layer(l)) mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (exl3_layer(l)) exl3_rows(lat, rows, st);
+    else mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (mark) mark(12);
-    lat_f32_ = lat;   // anaelith: MMQ and EXL3 layers read the float rows
+    lat_f32_ = lat;   // anaelith: MMQ layers read the float rows they gather
     if (staging_ && routed_) {
         ask(lat, ids, rows, st);
         return experts_routed(l, rows, out, st);

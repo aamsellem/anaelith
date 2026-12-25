@@ -121,7 +121,7 @@ Flow Request::read_prompt() {
     user_at = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? user_turn_at() : -1;
     std::vector<int64_t> stops{root_at, document_at, user_at, media_prefix_at, media_at, turn_at, n - 1};
     // unset, a model that joins a changed conversation keeps a few states along it: one inside a kept stretch is where the join ends
-    const int64_t every = runtime_.o.prompt_cache_stride < 0 && runtime_.can_splice() ? basalt::program::conv_cache::kRungEvery : runtime_.o.prompt_cache_stride;
+    const int64_t every = runtime_.o.prompt_cache_stride < 0 && runtime_.splice_stops() ? basalt::program::conv_cache::kRungEvery : runtime_.o.prompt_cache_stride;
     if (const int64_t stride = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? every : 0; stride > 0) {
         constexpr int64_t kStrideChunk = 4096, kStrideTail = 512, kStrideLeast = 32768;
         const auto add = [&](int64_t p, int64_t clear) {

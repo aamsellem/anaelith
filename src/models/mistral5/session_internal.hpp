@@ -24,7 +24,9 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
+#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -194,12 +196,17 @@ public:
     }
     // [INST] [/INST] [AVAILABLE_TOOLS] [TOOL_RESULTS] [TOOL_CALLS] [SYSTEM_PROMPT]
     bool opens_message(int32_t t) const override { return t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 17; }
-    bool splices_cells() const override { return m_.node_role() == 0; }
-    int splice_few() const override { return 320; }   // chunk_from(): a routed read of fewer costs no more
+    bool splices_cells() const override { return !worker(); }   // (a worker's cells move as its master says)
+    int splice_few() const override { return dear_reads() ? windows_to() : 320; }   // 320: a routed read of fewer costs no more
     int splice_run_up() const override { return 192; }
+    // Flash on two Olares Ones: 350 tokens in 1.9 s, 1,400 in 3.2, 5,000 in 5.5 (routed reads, both halves), 40,000 in 31; row by row 50
+    // tokens in 0.6 s and 363 in 2.5, the states and cells that cross the link with them
+    double splice_read_rate() const override { return dear_reads() ? 1.35 : 7.0; }
+    SpliceCosts splice_costs() const override { return dear_reads() ? SpliceCosts{1.7, 0.3, 0.0065} : SpliceCosts{}; }
+    size_t splice_bytes(int64_t n) const override { return (size_t) n * (size_t) (cs_ + (master() ? worker_cells_ : 0)); }
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
-    void hold_prompt(bool on) override { hold_prompt_ = on; }
+    void hold_prompt(bool on) override;
     model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
     size_t graft_state_floats() const { return gs_floats_; }
     bool graft_state(float* host, bool to_host);
@@ -237,6 +244,8 @@ public:
     // session_node.cpp: a worker runs the master's frame `f` (its session index read) and answers it; false: the link is
     // broken (`err`)
     bool node_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
+    /// A master has just connected: what the one before asked to last is over.
+    void node_opened() { hold_prompt_ = false, last_pos_ = -1, draft_status_ = {}; }
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -305,6 +314,7 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    int windows_to() const;   // the rows up to which a read always runs in windows
     bool in_windows(int rows) const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
@@ -323,7 +333,13 @@ private:
     // session_node.cpp: the master's calls through the link
     bool master() const { return m_.node_role() == 1; }
     bool worker() const { return m_.node_role() == 2; }
+    /// A model as large as Flash over two machines: every read copies in the experts off both cards, one machine after the other.
+    bool dear_reads() const { return master() && g_.n_embd > 4096; }
     platform::NodeLink* link(std::string& err);
+    /// Before anything that is not a window: one run ahead goes (--node-chain).
+    void drop_ahead(const char* by);
+    /// The conversation's cells are half moved: nothing goes on from them, here and on the other node, until a state is restored.
+    void cells_lost();
     model::Result node_decode(const model::DecodeRequest& r);
     model::Result node_recv_window(platform::NodeLink& l, const model::DecodeRequest& r, bool chained);
     // --node-chain (a master, one conversation): when a window repeats earlier text, the window that would follow runs on
@@ -360,7 +376,8 @@ private:
     /// `out`: the reply's bytes (at most `out_bytes`; `out_vec` instead: as many as come).
     model::Result node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,
                             int32_t* token, int64_t* value, bool answer = true, std::vector<uint8_t>* out_vec = nullptr);
-    int64_t worker_running_ = -1;   // the worker's running state's bytes (asked once)
+    int64_t worker_running_ = -1;   // the worker's running state's bytes and those of a position's cells there (asked once)
+    int64_t worker_cells_ = 0;
     int64_t worker_running_bytes();
     model::Result restore_local(const core::ConversationKv& k, int64_t positions);
     model::Result node_draft_begin(int32_t anchor, int64_t pos, int n);
@@ -402,6 +419,11 @@ private:
     // a worker: the piece that runs while the next one is received. pf_in_ is set once its last rows' copy to the card is launched
     // (pf_in_ev_ after it), pf_in_end_ the position after them until then
     std::future<model::Result> pf_run_;
+    std::atomic<bool> pf_stop_{false};   // the master no longer wants the read (kNodeStop)
+    const std::function<bool()> pf_stop_fn_ = [this] { return pf_stop_.load(); };
+    static constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
+    cudaEvent_t stop_ev_[2] = {};
+    bool halted_ = false;                  // the last lone chunk stopped on its way
     std::promise<void> pf_in_;
     cudaEvent_t pf_in_ev_ = nullptr;
     int64_t pf_in_end_ = -1;

@@ -168,11 +168,19 @@ public:
     // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
-    static int routed_stage(int rows);          // the experts a staging half holds then: the layer in hand and the copies ahead share the two
+    // EXL3 experts (Flash) are streamed (experts_streamed): decoding an expert costs the card about what the link takes to bring it, so a
+    // layer's experts are put in the order they arrive - on the card, over the link, off the drive - and each kEx3Batch of them is decoded
+    // and multiplied once it is there, while the link and the pool go on. The pool reads the float rows as they are. An expert only the
+    // pack holds is read around the file cache, always for the card (the pool would fault it in a page at a time).
+    int routed_stage(int rows) const;           // the experts a staging half holds then: the layer in hand and the copies ahead share the two
+    int routed_most() const { return exl3_layers() ? 6144 : kMaxChunk; }   // the widest routed read: its page-locked rows (EXL3: 6 KB each, twice)
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
     void judge_routed() { judged_rows_ = -1; }
+    /// The path is open for a streamed read whose rows are still to come (another node computes them): the first layer's likeliest experts
+    /// are brought meanwhile.
+    void warm(int rows);
     bool routed() const { return routed_; }
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
@@ -259,6 +267,7 @@ private:
     uint8_t* x3_a_ = nullptr;
     float* x3_l_ = nullptr;
     static uint64_t ex3_bytes(int64_t rows, int64_t pairs, int64_t LT);
+    void exl3_rows(const float* lat, int rows, cudaStream_t st);
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
@@ -311,7 +320,7 @@ private:
     // While the card works up to a layer's choices the link has nothing to carry: the experts that layer's rows are the likeliest to choose,
     // from the reads before, cross then (send_ahead). The staging's slots are shared out layer by layer: those of the layer in hand and of
     // the copies ahead of the next one never meet.
-    void send_ahead(int l, int rows);
+    void send_ahead(int l, int rows, bool idle = false);
     static int ahead_most();                        // copies ahead of a layer at most (BASALT_ROUTED_AHEAD, 0: none)
     std::vector<int> next_, next_at_;               // the experts sent ahead for layer next_layer_ and their slots
     int next_layer_ = -1;
@@ -326,6 +335,20 @@ private:
     std::future<double> cpu_fut_;                   // the pool's milliseconds
     std::vector<const uint8_t*> off_host_;          // [n_moe * n_expert] RAM copy of an expert off the card, else null
     std::vector<uint8_t> off_pin_;                  // [n_moe * n_expert] page-locked
+    std::vector<int64_t> off_file_;                 // [n_moe * n_expert] its place in the pack where only the pack holds it, else -1
+    void experts_streamed(int l, int rows, float* out, cudaStream_t st);
+    void exl3_batch(int l, int e0, int nb, int rows, float* out, cudaStream_t st);   // experts [e0, e0 + nb) of the layer's table and sort
+    struct Filed {
+        int e;
+        size_t read;   // its index in ahead_
+    };
+    std::vector<Filed> own_file_, next_file_;       // the layer's chosen experts only the pack holds; the next layer's likely ones
+    std::vector<int> line_;                         // the layer's experts in the order they are computed
+    std::vector<const uint8_t*> line_at_;           // and their addresses
+    std::vector<cudaEvent_t> come_;                 // [batch] its experts are there
+    cudaStream_t drive_ = nullptr;                  // the copies of what the drive brought, beside those sent ahead on copy_
+    std::vector<const uint8_t*> filed_;             // a layer's experts only the pack holds, else null
+    uint64_t r_file_ = 0, r_file_ahead_ = 0;
     std::vector<const void*> up_h_, dn_h_;          // the tables as begin() wrote them
     int32_t* ids_h_ = nullptr;                      // pinned [3][kMaxChunk * n_used] the choices, then the card's first and last pairs
     int32_t* dst_h_ = nullptr;                      // pinned [rows * n_used] the pair of each of the pool's rows
