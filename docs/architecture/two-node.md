@@ -14,6 +14,8 @@ fit one One's RAM; DeepSeek-V4.1-Flash is the second ([below](#deepseek-v41-flas
 A plain split has one flaw: a window runs on the first machine, then on the second, so each card waits half the time. The plan ends
 with both cards working at once (step 4).
 
+To join two machines with a Thunderbolt cable, step by step: [thunderbolt.md](../thunderbolt.md).
+
 ## The roles
 
 Flash-Next's split gives each stage its own verifier (`core::Verifier`, `set_stage`), chained with `set_next`: the first stage's

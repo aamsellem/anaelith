@@ -145,7 +145,7 @@ What makes it fast:
 - **State kept whole on the master.** Checkpoints and parked conversations carry the worker's half, so the prompt cache
   works as on one machine.
 
-Details: [docs/architecture/two-node.md](docs/architecture/two-node.md).
+Set up the cable: [docs/thunderbolt.md](docs/thunderbolt.md). Details: [docs/architecture/two-node.md](docs/architecture/two-node.md).
 
 ## Long conversations on a 24 GB card
 
