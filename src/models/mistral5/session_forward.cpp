@@ -196,10 +196,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
-        // the scan's blocks go between its output and the records, both in xa when they share it (lay_work)
+        // the scan's blocks go after its output in xa, up to the records when they are there too (lay_work)
         const uintptr_t xa = reinterpret_cast<uintptr_t>(w.xa), rec = reinterpret_cast<uintptr_t>(ab);
         const uintptr_t from = (xa + (size_t) rows * s.out_cols() * sizeof(float) + 15) & ~(uintptr_t) 15;
-        const uintptr_t to = rec >= xa && rec < xa + (size_t) w.R * E * sizeof(float) ? rec : 0;
+        const uintptr_t end = xa + (size_t) w.R * E * sizeof(float), to = rec >= xa && rec < end ? rec : end;
         const size_t room = w.go == w.xa && to > from ? to - from : 0;
         void* blocks = room ? reinterpret_cast<void*>(from) : nullptr;
         // q and k from the projection straight into the blocks; the scan reads the rows before the first in w.conv before its

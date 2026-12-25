@@ -152,6 +152,8 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// More rows of the same read follow the step in hand: a ring goes on with the next pass's first experts meanwhile.
+    void more(bool m) { ring_more_ = m; }
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     /// A routed read whose experts' rows have room of their own: ask() sends a layer's choices to the host in the place of
@@ -250,6 +252,8 @@ private:
     bool exl3_layers() const;
     void experts_mmq(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void ring_wait(int l, int b, cudaStream_t st);   // batch b of layer l is in for the work on `st` from here on
+    void ring_read(int l, int b, cudaStream_t st);   // its experts have been read by the work on `st` so far
     // EXL3: kEx3Batch experts' ups, then their downs, decoded to block_mxfp8 for the W8A8 products
     static constexpr int kEx3Batch = 32;
     uint8_t* x3_w_ = nullptr;           // kEx3Batch matrices and a tail pad
@@ -267,6 +271,30 @@ private:
     int tail_rows_ = 0;
     int ride_ = 0;                      // the rows of the read's short last piece (ride())
     bool hold_ = false, first_pending_ = false;
+    // ---- a ring (prompt_ring.cpp): a pack whose expert layers are all EXL3 runs them kEx3Batch at a time, so the staging need not
+    // hold whole layers. Its slots serve the experts off the card in the order a pass reads them, batch after batch, pass after
+    // pass: a batch is copied in as soon as the products are launched that read the experts its slots held, so the link runs
+    // while the dense blocks do, and the room two layers took goes to wider chunks and to the copies the tier keeps.
+    static constexpr int kRingMost = 320;           // slots
+    struct RingBatch {
+        int first = 0, n = 0;                       // its experts in ring_x_
+        uint64_t end = 0;                           // the pass's slots taken up to its last one
+        cudaEvent_t in = nullptr, read = nullptr;   // its copies are in; its experts have been decoded
+    };
+    bool ring_ = false, ring_more_ = false;
+    int ring_n_ = 0;                                // slots
+    uint64_t ring_pass_n_ = 0;                      // the slots a pass takes, rounded up to whole turns of the ring
+    std::vector<Staged> ring_x_;
+    std::vector<RingBatch> ring_b_;                 // [n_moe * batches a layer], in the order of a pass
+    uint64_t ring_in_ = 0, ring_out_ = 0;           // batches copied in and read since the path was opened, over every pass
+    uint64_t ring_end_ = 0;                         // the batches at the end of the pass in hand
+    static int ring_most();                         // kRingMost, or BASALT_PROMPT_RING (0: whole layers)
+    bool ring_layers() const;                       // the pack and the tier allow it
+    bool ring_cut() const { return ring_ && ring_out_ % ring_b_.size() != 0; }   // the last pass failed on the way: its batches are out of step
+    void ring_open();
+    void ring_start(cudaStream_t st);
+    void ring_pump(cudaStream_t st, uint64_t until);
+    void ring_close();
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

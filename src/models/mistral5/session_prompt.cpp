@@ -211,6 +211,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+        prompt_->more(r.n_tokens - t0 - n > chunk_from());
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);

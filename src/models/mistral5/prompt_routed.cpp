@@ -64,7 +64,7 @@ int PromptPath::ahead_most() {
     return n;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, routed_stage(rows_)) : off; }
+int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, routed_stage(rows_)) : ring_ ? std::min(off, ring_most() / 2) : off; }
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file).
 bool PromptPath::routed_fits() const {

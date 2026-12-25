@@ -44,7 +44,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // shrinking the budget itself would change which experts decode on the CPU after the prompt.
     const bool share = chunk && reuse;
     const int64_t hidden = R * E;
-    const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
+    size_t proj = (size_t) R * proj_width(g) * sizeof(float);
     const size_t planes = chunk ? ExpertBufs::hidden_bytes(g, R) : 0;
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
@@ -55,6 +55,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t prefix = std::max(att + (int64_t) 2 * R * g.head_dim, 2 * hidden);
     const int64_t front = std::max((int64_t) ((planes + 255) / 256 * 64), prefix);
     const int64_t tail = std::max({att, pairs, hidden});
+    // Flash's experts' rows do not fit behind the hidden planes: a projection wide enough for both is less than two buffers
+    if (share && front % 64 == 0) proj = std::max(proj, (size_t) (front + tail) * sizeof(float));
     const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
     // The router and MLP finish reading their inputs before their products write the hidden planes.
     // Keep xr beyond QKV and the MTP concat, before the final rows. The two indexer buffers then share xa.

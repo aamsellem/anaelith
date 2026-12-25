@@ -34,6 +34,8 @@ public:
     /// Blob `i` of the order, waiting for its read; the ones before it that were not taken are let go. The bytes hold until
     /// `release_after`'s work on `st` has run. Null when a read failed.
     const uint8_t* take(size_t i);
+    /// Whether take(i) would return at once: blob `i` and the ones before it still to be taken are read.
+    bool ready(size_t i);
     /// Gives the last taken blob's place back once the work already on `st` is done.
     bool release_after(cudaStream_t st);
     /// Joins the readers. Every stream given to release_after has to be done.

@@ -102,6 +102,16 @@ const uint8_t* AheadReads::take(size_t i) {
     }
 }
 
+bool AheadReads::ready(size_t i) {
+    if (!running() || i >= order_.size()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint64_t n = next_take_;; ++n) {
+        if (failed_) return true;   // take() reports it
+        if (n >= next_read_ || n >= next_take_ + kSlots || !slots_[n % kSlots].loaded) return false;
+        if (n % order_.size() == i) return true;
+    }
+}
+
 bool AheadReads::release_after(cudaStream_t st) {
     return cudaLaunchHostFunc(st, [](void* p) {
         Slot* s = static_cast<Slot*>(p);
