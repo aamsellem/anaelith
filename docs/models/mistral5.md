@@ -85,6 +85,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   only the pack holds are read around the file cache once chosen, the likely ones while the layer before is computed. On two nodes the
   worker opens its path at the read's opening frame, and a read goes row by row up to 256 rows (`BASALT_ROUTED_FROM=N` moves that), since
   the windows of the two nodes overlap and the halves of a routed read do not.
+  Flash on two Olares Ones, exact routing, new tokens on a chat of 60,000: 1,424 in 3.0 s (5.4 as a pass), 4,744 in 4.7 (6.1); on one of
+  12,000: 340 in 2.0, 690 in 2.8, 2,986 in 4.8.
   `BASALT_PROMPT_ROUTED=0` turns routed reads off. `BASALT_PROMPT_PRIOR=X` (opt-in, changes the output; both nodes) makes their routers
   lean by X towards the experts the card holds, as `BASALT_ROUTE_PRIOR` does in decode windows; a pass always routes as the model does.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the

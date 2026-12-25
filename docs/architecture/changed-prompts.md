@@ -30,22 +30,24 @@ worker's first, so a refusal there leaves both as they were), the run-up's cells
 master's, the state set down or saved has both halves, and the prompt path stays open on both between short reads. A failure on either
 side leaves the conversation unknown on both, and the prompt is read from what comes before the change.
 
-For Mistral 5 Flash opening a read costs about 4 s (the experts off both cards are copied in, one machine after the other) where Nano
-takes 0.25 s, so its rules differ (`ModelSession::splice_costs`): the short reads made only for a state stay within the 320 rows that go
-row by row, a stretch between two changes stays only when it pays for a second read, a long read does not stop along its way for states,
-and the read at rest goes 16,384 tokens at a time. A request that arrives stops that read within a few layers on either machine.
+For Mistral 5 Flash opening a read costs about 1.7 s (each layer's chosen experts cross the link on one machine after the other) where
+Nano takes 0.25 s, so its rules differ (`ModelSession::splice_costs`): the short reads made only for a state stay within the 256 rows
+that go row by row, a stretch between two changes stays only when it pays for a second read, a long read does not stop along its way for
+states, and the read at rest goes 16,384 tokens at a time. A request that arrives stops that read within a few layers on either machine.
 
 Flash on two Olares Ones, conversations of about 40,000 tokens (EXL3 experts, route prior 1, `--ram-reserve-mib 14336` on the master),
 the first token after a change, joined against read whole in the same run, and the right answers after it:
 
 | changed | joined | whole | right, joined | right, whole |
 |---|---:|---:|---:|---:|
-| the clock in the system prompt | 0.74 s | 31.2 s | 12/12 | 12/12 |
-| an old file cleared | 2.5 s | 30.2 s | 12/12 | 12/12 |
-| two files replaced | 12.2 s | 30.5 s | 9/9 | 9/9 |
-| 20 values that later notes rely on | 10.4 s | 31.7 s | 19/20 | 19/20 |
-| two edits a turn, one in the last file, 5 turns | 11.3 to 16.9 s | 30.7 to 31.0 s | 15/15 | 15/15 |
+| the clock in the system prompt | 0.43 s | 31.8 s | 12/12 | 12/12 |
+| an old file cleared | 2.2 s | 30.4 s | 12/12 | 12/12 |
+| two files replaced | 8.6 s | 30.3 s | 9/9 | 9/9 |
+| 20 values that later notes rely on (before routed reads) | 10.4 s | 31.7 s | 19/20 | 19/20 |
+| two edits a turn, one in the last file, 5 turns | 8.1 to 12.9 s | 30.7 to 31.0 s | 15/15 | 15/15 |
 
+What a message removed from the conversation said can still be answered until the read at rest is over: in one run Flash gave a deleted
+name when asked at once, and no longer did after it (42 s for 40,000 tokens).
 The master needs more RAM than without it: the states along a conversation (63 MiB each, both halves) and a parked copy of it.
 
 ## What is approximate, and for how long
