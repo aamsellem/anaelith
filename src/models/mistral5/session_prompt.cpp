@@ -126,6 +126,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->use(0);
     } catch (const std::exception& e) {
         prompt_->hold(false);
+        prompt_->windows_ran();   // the next read opens the path again: what failed (the pack's reads) may have stayed failed in it
         err = e.what();
         return false;
     }
@@ -158,10 +159,11 @@ bool Session::in_windows(int rows) const {
     return rows <= windows_to() || (rows <= chunk_from() && !prompt_->routed_pays(rows));
 }
 
-// (on two nodes the windows of a read overlap, one node's beside the other's, and a routed read's halves do not: it has to be longer)
+// (on two nodes the windows of a read overlap, one node's beside the other's, and a routed read's halves do not: it has to be longer;
+// both nodes answer the same, or the worker opens its prompt path for a read the master sends in windows)
 int Session::windows_to() const {
     static const int set = [] { const char* e = std::getenv("BASALT_ROUTED_FROM"); return e && *e ? std::atoi(e) : 0; }();
-    return std::min(set > 0 ? set : dear_reads() ? 256 : 96, chunk_from());
+    return std::min(set > 0 ? set : m_.node_role() != 0 && g_.n_embd > 4096 ? 256 : 96, chunk_from());
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

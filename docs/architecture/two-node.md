@@ -368,7 +368,7 @@ the master, 426 on the worker.
 - One conversation at a time (`--max-running 1`); a worker runs as the engine alone (`basalt --serve`), not under the
   Python server.
 - A prompt that changed in its middle keeps the rest on both nodes ([changed prompts](changed-prompts.md)): `kNodeCallCellsMove`,
-  `CellsOut`, `CellsIn`, `Hold` and `Lost` beside the state's calls. The hellos carry the frames' version (`kNodeProtocol`, 2): a node of
+  `CellsOut`, `CellsIn`, `Hold` and `Lost` beside the state's calls. The hellos carry the frames' version (`kNodeProtocol`, 3): a node of
   an older build is refused at the first contact, so both are updated together.
 - A read that is no longer wanted ends within a few layers: the master looks between its blocks and while it waits for the worker, and
   sends `kNodeStop`, which the worker looks for between its own (`NodeLink::ready`).

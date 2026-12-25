@@ -240,7 +240,12 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
             pf_run_ = std::async(std::launch::async, [this, h, in_ms] {
                 cudaSetDevice(m_.device());
                 const auto t = std::chrono::steady_clock::now();
-                model::Result res = node_step(h.pos0, h.rows, h.bytes);
+                model::Result res;
+                try {
+                    res = node_step(h.pos0, h.rows, h.bytes);
+                } catch (const std::exception& x) {   // answered as a failure: the link's thread waits for this piece's rows
+                    res = {model::Status::Error, std::string("mistral5: ") + x.what()};
+                }
                 if (pf_in_end_ >= 0) pf_in_end_ = -1, pf_in_.set_value();   // it failed before its rows were in
                 basalt::log::info("basalt node", "prompt piece: %d rows at %lld: received in %.0f ms, run %.0f", h.rows, (long long) h.pos0, in_ms, ms_since(t));
                 return res;
@@ -265,7 +270,7 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         model::Result res;
         if (pf_failed_) res = stale();
         else if (cudaStreamSynchronize(stream_) != cudaSuccess) res = {model::Status::Error, "mistral5: the prompt failed"};
-        else if (h.rows == pf_n_) stale_ = false;
+        else if (h.rows == pf_n_ && !pf_stop_) stale_ = false;   // (a stop that came behind the end may have cut the last piece)
         feat_end(pf_tokens_.empty() ? nullptr : pf_tokens_.data(), res.ok() ? h.rows : -1);
         prof_prompt_log("");
         pf_tokens_.clear();

@@ -313,6 +313,10 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         return false;
     }
     m = {nullptr, rows, K, K % 128 == 0 && rows % 16 == 0 ? narrow_.bits(name, true) : 16};
+    if (m.bits != 16 && !name.ends_with("moe_lat_down") && !name.ends_with("moe_lat_up")) {
+        err = "BASALT_NARROW: " + name + " is only read as BF16";
+        return false;
+    }
     const uint64_t bytes = m.bits == 16 ? t->bytes : kernels::native_narrow_bytes(m.bits, (int) K, (int) rows);
     void* p = device_buf(bytes);
     if (!p) {

@@ -689,11 +689,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     static const bool ahead_on = [] { const char* v = std::getenv("BASALT_PROMPT_AHEAD"); return !v || *v != '0'; }();
     const size_t filed_n = filed.size();
     if (routed_ && std::any_of(off_file_.begin(), off_file_.end(), [](int64_t o) { return o >= 0; }) &&
-        !ahead_.open(tier->file_fd(), m_.pack().experts[0].blob_bytes)) {
-        free_all();
-        err = "the pack cannot be read around the file cache";
-        return false;
-    }
+        !ahead_.open(tier->file_fd(), m_.stage_slot()))   // (a layer's experts may be larger than the first one's)
+        basalt::log::warn("basalt mistral5", "prompt path: the pack is not read around the file cache: its experts come through it");
     if (ahead_on && !filed.empty() && ahead_.start(tier->file_fd(), filed))
         basalt::log::info("basalt mistral5", "prompt path: %zu experts a pass read ahead from the pack", filed.size());
     if (reused)
