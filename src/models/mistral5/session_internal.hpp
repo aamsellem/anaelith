@@ -60,6 +60,7 @@ struct Work {
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
     int32_t* ids = nullptr;
     void* exq = nullptr;
+    void* latq = nullptr;                                       // a window's codes of the latent projections' inputs, when those are narrow
     unsigned long long* ex_ptr = nullptr;
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
@@ -298,6 +299,7 @@ private:
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
+    void latent(Work& w, const Bf16& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = kVheadNone, int64_t prompt_end = 0);

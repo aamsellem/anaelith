@@ -186,7 +186,11 @@ public:
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
 
+    /// The weights of a latent projection for bf16() and route(): the matrix's own, or widened into the scratch wide() has.
+    const uint16_t* wide(const Bf16& m, cudaStream_t st);
+
 private:
+    Mx8 wide(const Mx8& m, cudaStream_t st);
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
@@ -219,6 +223,7 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
+    uint8_t* wide_ = nullptr;           // a matrix kept in fewer bits, in MXFP8 for its product
     int stage_n_ = 0;
     struct Staged {
         int k;

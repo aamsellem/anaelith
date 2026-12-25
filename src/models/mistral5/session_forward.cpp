@@ -144,17 +144,21 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
 }
 
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
-    if (w.prompt_rows(rows)) {   // a prompt chunk: the tensor cores
+    if (w.prompt_rows(rows) && !(m.bits != 8 && m.w == m_.head().w)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+    if (m.bits != 8) {
+        bk::native_narrow_mmvq(m.bits, m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
                                               (size_t) w.score_cap * sizeof(float), stream_))
         return;
     if (m.paired) {
         if (rows > 32) throw std::runtime_error("mistral5 decode: paired MXFP8 weight exceeds 32 rows");
-        bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
+        bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
         return;
     }
     if (rows > kRows && w.xp) {   // a batch window of more than one tile of columns: one pass over the activations, then the product reads them packed
@@ -171,6 +175,16 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
         return;
     }
     bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
+}
+
+// A latent projection: BF16's product, or the narrow one's on the rows' q8_1 codes.
+void Session::latent(Work& w, const Bf16& m, const float* x, int rows, float* y) {
+    if (m.bits == 16 || w.prompt_rows(rows)) {
+        bf16(w, w.prompt_rows(rows) ? prompt_->wide(m, stream_) : m.w, m.rows, m.K, x, rows, y, m.rows);
+        return;
+    }
+    bk::native_quantize_q8_1(x, w.latq, (int) m.K, rows, stream_);
+    bk::native_narrow_mmvq(m.bits, m.w, w.latq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
@@ -406,7 +420,7 @@ bk::RouterArgs Session::router_args(const Work& w, const MoeWeights& mw, int row
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const bk::RouterArgs ra = router_args(w, mw, rows);
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores (x: two BF16 terms), every expert on the card or staged
-        prompt_->route(reinterpret_cast<const uint16_t*>(x), rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+        prompt_->route(reinterpret_cast<const uint16_t*>(x), rows, mw.router.w, mw.bias, ra, prompt_->wide(mw.lat_down, stream_), w.rlog, w.ids, w.rw, w.lat, stream_);
         if (prompt_->beside()) return prompt_->ask(w.lat, w.ids, rows, stream_);   // moe_finish computes them
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -424,11 +438,11 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     }
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+                            warm ? (size_t) warm->bytes() : 0);
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    latent(w, mw.lat_up, w.latn, rows, out);
 }
 
 // A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
@@ -442,7 +456,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     if (!w.prompt_rows(rows) && ra.prior == 0.f && ra.prior_rows == nullptr && !ra.bias_on_logits &&   // anaelith: the fused path takes neither
-        bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+        bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 && mw.lat_down.bits == 16 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
@@ -452,7 +466,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         bk::router_select_latent(w.rlog, mw.bias, rows, ra.weight_scale, ids, w.rw, x, mw.lat_down.w, w.lat, stream_);
     } else {
         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
-        bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+        latent(w, mw.lat_down, x, rows, w.lat);
     }
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
@@ -468,11 +482,11 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     TierExperts& ex = *m_.experts();
     if (MtpExperts* mx = m_.mtp_experts(); mx && mw.layer == g_.n_moe) count_picks(ids, rows * k, mx->hist(), stream_);   // the drafter's picks
     bk::NativeExpertLayout L = m_.expert_layout(mw.layer);   // its types: MXFP4, a GGUF's or EXL3 (anaelith)
-    const bool mx4 = L.gu_type == 39 && L.d_type == 39;
-    if (mx4 && rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {
-        moe_plan_q8(ids, rows, m_.expert_tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    const bool mx4 = L.gu_type == 39 && L.d_type == 39, exl3 = bk::cpu::exl3_supported(L.gu_type);
+    if (mx4 && rows <= kSoloRows && moe_plan_q8_fits(rows, k, g_.n_expert, LT)) {
+        moe_plan_q8(ids, rows, LT, m_.expert_tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     } else {
-        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+        if (!exl3) bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
         bk::moe_plan(ids, rows, k, g_.n_expert, m_.expert_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
     if (mx4) {
@@ -482,7 +496,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     }
     (void) ex;
     const int pairs = rows * k;
-    if (bk::cpu::exl3_supported(L.gu_type))   // EXL3: the floats, each expert transforms them itself
+    if (exl3)   // the floats, each expert transforms them itself
         bk::exl3_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.lat,
                                 w.ex_scr, w.ex_rows, stream_, 0);
     else
@@ -498,8 +512,10 @@ void Session::glu(Work& w, float* h, int64_t n) {
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
     if (!up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
-        bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
-        if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);
+        if (up.bits != 8) bk::native_narrow_mmvq_relu2_q8_1(up.bits, up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        else bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        if (down.bits != 8) bk::native_narrow_mmvq(down.bits, down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
+        else if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         else bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         return;
     }

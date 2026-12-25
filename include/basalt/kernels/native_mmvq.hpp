@@ -177,11 +177,14 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
 size_t native_mxfp8_packed_bytes(int n_in, int ncols);
 void native_mxfp8_pack_act(const void* x_q8_1, void* packed, int n_in, int ncols, void* stream);
 void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y, int n_in, int n_out, int ncols, void* stream);
-/// Rearrange a 3072 x {2048, 4096, 6144, 12288} MXFP8 matrix in place into 16-row paired tiles using temporary device
-/// scratch (size + 4 bytes). Leaves weights untouched with packed=false if any non-finite E4M3 code is found.
-bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed);
-/// Paired-layout MXFP8 MMVQ (3072 output rows, K in {2048, 4096, 6144, 12288}, ncols 1..32; skips zero pairs at 1..4).
-void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int ncols, void* stream);
+/// Whether an n_out x n_in MXFP8 matrix has a paired layout: 3072 x {2048, 4096, 6144, 12288} and 5632 x {7168, 22528}.
+bool native_mxfp8_pairs_fit(int n_in, int n_out);
+/// Rearrange such a matrix in place into 16-row paired tiles using temporary device scratch (size + 4 bytes). Leaves
+/// weights untouched with packed=false for other shapes or if any non-finite E4M3 code is found.
+bool native_mxfp8_pairs(uint8_t* weights, int n_in, int n_out, void* scratch, size_t bytes, bool& packed);
+/// Paired-layout MXFP8 MMVQ (a shape native_mxfp8_pairs_fit takes, ncols 1..32; skips zero pairs at 1..4), every column
+/// bitwise equal to native_mxfp8_mmvq's on the unpaired matrix.
+void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 /// Single-pass 32-column packed-activation MXFP8 GEMV using 128B-aligned disjoint scratch (>= K * 36 bytes).
 bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int rows, bool paired,
                          void* scratch, size_t bytes, void* stream);
@@ -212,6 +215,20 @@ inline constexpr int kMxEpiMaxCols = 16;
 /// multiple of 128, n_out of 32, ncols 1..kMxEpiMaxCols; q_out must not overlap x_q8_1.
 void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
                                   float cap, void* stream);
+
+/// An MXFP8 matrix kept in 6, 5 or 4 bits a weight (anaelith): E2M3, E2M2 or E2M1 codes under a UE8M0 scale every 32, so
+/// 6.25, 5.25 or 4.25 bits with the scales in place of 8.25. native_narrow_pack rounds each block to the nearest codes under
+/// the scale of the least squared error (`err`, device, may be null: the squared error and the squares are added to its two
+/// values). native_narrow_widen writes the same weights back as MXFP8 rows, exactly, and native_narrow_mmvq gives the bits
+/// native_mxfp8_mmvq gives on those. `bf16`: the wide weights are BF16 rows instead. n_in a multiple of 128, n_out of 16 for a product (32 with the fused epilogue), 4-byte
+/// aligned weights.
+std::size_t native_narrow_bytes(int bits, int n_in, int n_out);
+void native_narrow_pack(int bits, const void* weights, bool bf16, void* narrow, int n_in, int n_out, double* err, void* stream);
+void native_narrow_widen(int bits, const void* narrow, void* weights, bool bf16, int n_in, int n_out, void* stream);
+void native_narrow_mmvq(int bits, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// The bits of native_mxfp8_mmvq_relu2_q8_1 on the widened matrix.
+void native_narrow_mmvq_relu2_q8_1(int bits, const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                   float cap, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
