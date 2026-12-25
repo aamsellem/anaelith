@@ -114,6 +114,14 @@ inline void tile_step_nt(const uint8_t* tp, size_t tile, const Chunk& lo, const 
     }
 }
 
+// A block whose activations are all zero adds exact zeros: its tiles need not be read (an expert's hidden blocks that the
+// squared ReLU left empty).
+inline bool empty_block(const Exl3Act* const* a, int nt, int b) {
+    for (int t = 0; t < nt; ++t)
+        if (a[t]->d[b] != 0.0f) return false;
+    return true;
+}
+
 template<int NT, int SH>
 void rows_nt(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
     const Tables& tb = tables(k2);
@@ -126,6 +134,7 @@ void rows_nt(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, float*
         __m256 facc[NT][2];
         for (int t = 0; t < NT; ++t) facc[t][0] = facc[t][1] = _mm256_setzero_ps();
         for (int b = 0; b < kt_n / 8; ++b) {
+            if (empty_block(a, NT, b)) continue;
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             const int16_t* qp_b[NT];
             for (int t = 0; t < NT; ++t) qp_b[t] = a[t]->qp[8 * b];
@@ -185,6 +194,7 @@ void rows_nt1(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* out, 
         const uint8_t* wb = w + (size_t) band * kt_n * tile;
         __m256 facc0 = _mm256_setzero_ps(), facc1 = _mm256_setzero_ps();
         for (int b = 0; b < kt_n / 8; ++b) {
+            if (empty_block(&a, 1, b)) continue;
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             const int16_t* qp_b = a->qp[8 * b];
             __m256i blk[8];
@@ -275,6 +285,7 @@ void rows_nt1_pre(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* o
         const uint8_t* wb = w + (size_t) band * band_bytes;
         __m256 facc0 = _mm256_setzero_ps(), facc1 = _mm256_setzero_ps();
         for (int b = 0; b < n_blk; ++b) {
+            if (empty_block(&a, 1, b)) continue;
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             const auto& qd = qd_all[b];
             __m256i blk[8];
@@ -323,6 +334,7 @@ void rows_nt1_tiled(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float*
         __m256 facc[kBandGroup][2];
         for (int j = 0; j < nb; ++j) facc[j][0] = facc[j][1] = _mm256_setzero_ps();
         for (int b = 0; b < n_blk; ++b) {
+            if (empty_block(&a, 1, b)) continue;
             alignas(32) __m256i qd[8][4];
             build_qd_block(a, b, qd);
             const __m256 d = _mm256_set1_ps(a->d[b]);
@@ -369,6 +381,100 @@ void rows_nt1(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* out, 
 }
 #endif
 
+// ---- 3 bits a weight (K2 = 6), in 16-bit lanes.
+//
+// A tile's step 8 T + j ends at stream bit 24 T + 3 (j + 1): the steps of one j lie three bytes apart, so one shift aligns a whole
+// register of their states. Four groups of twelve bytes (T = 4 g .. 4 g + 3, output g for j < 4 and g + 8 above, inputs
+// 2 (T % 4) + {0, 1, 8, 9}[j % 4]) fill sixteen lanes, and the 32-bit product of a 16-bit state is two 16-bit words:
+// low = s * M0, high = mulhi(s, M0) + s * M1 (M = M1 : M0). The integers are weights8's, so every sum is too.
+
+// The big-endian 16-bit words at stream bytes 3 q + k (q = 0 .. 3) of a group, from the 16 tile bytes that start four before it:
+// k = -2 (words 0 .. 3) and -1 (4 .. 7) in `a`, 0 and 1 in `b`; both lanes the same.
+struct Words3 {
+    alignas(32) uint8_t a[32], b[32];
+    Words3() {
+        for (int i = 0; i < 64; ++i) {
+            const int lane16 = i % 16, word = lane16 / 2, k = word / 4 - 2 + (i < 32 ? 0 : 2);
+            const int at = 4 + 3 * (word % 4) + k + (lane16 % 2 == 0);   // the low byte is the later one
+            (i < 32 ? a : b)[i % 32] = (uint8_t) (at / 4 * 4 + 3 - at % 4);
+        }
+    }
+};
+
+inline __m256i weights16(__m256i s, __m256i m0, __m256i m1, __m256i ones8) {
+    const __m256i lo = _mm256_mullo_epi16(s, m0);
+    const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(s, m0), _mm256_mullo_epi16(s, m1));
+    return _mm256_add_epi16(_mm256_maddubs_epi16(lo, ones8), _mm256_maddubs_epi16(hi, ones8));
+}
+
+template<int NT>
+void rows3(const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
+    static const Words3 words;
+    constexpr size_t tile = 96;
+    const int kt_n = n_in / 16;
+    const __m256i m0 = _mm256_set1_epi16((short) (kExl3Mul1 & 0xffffu)), m1 = _mm256_set1_epi16((short) (kExl3Mul1 >> 16));
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i wa = _mm256_load_si256((const __m256i*) words.a), wb = _mm256_load_si256((const __m256i*) words.b);
+    const auto load = [](const uint8_t* p) { return _mm_loadu_si128((const __m128i*) p); };
+    for (int band = r0 / 16; band < r1 / 16; ++band) {
+        const uint8_t* bw = w + (size_t) band * kt_n * tile;
+        __m256 facc[NT][2];
+        for (int t = 0; t < NT; ++t) facc[t][0] = facc[t][1] = _mm256_setzero_ps();
+        for (int b = 0; b < kt_n / 8; ++b) {
+            if (empty_block(a, NT, b)) continue;
+            __m256i blk[NT][2][2];
+            for (int u = 0; u < 2; ++u) {   // outputs 4 u .. 4 u + 3 and 8 more
+                __m256i acc[NT][2];
+                for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();
+                const uint8_t* tp = bw + (size_t) 8 * b * tile;
+                for (int i = 0; i < 8; ++i, tp += tile) {
+                    const uint8_t* g = tp + 48 * u;
+                    const __m128i first = u ? load(g - 4) : _mm_alignr_epi8(load(tp), load(tp + tile - 16), 12);   // the tile's end wraps
+                    const __m256i p = _mm256_inserti128_si256(_mm256_castsi128_si256(first), load(g + 20), 1);
+                    const __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(load(g + 8)), load(g + 32), 1);
+                    const __m256i pa = _mm256_shuffle_epi8(p, wa), qa = _mm256_shuffle_epi8(q, wa);
+                    const __m256i pb = _mm256_shuffle_epi8(p, wb), qb = _mm256_shuffle_epi8(q, wb);
+                    const __m256i w2 = _mm256_unpacklo_epi64(pa, qa), w1 = _mm256_unpackhi_epi64(pa, qa);   // bytes -2 and -1
+                    const __m256i w0 = _mm256_unpacklo_epi64(pb, qb), n1 = _mm256_unpackhi_epi64(pb, qb);   // 0 and 1
+                    const auto step = [&](int j, __m256i s) {
+                        const __m256i v = weights16(s, m0, m1, ones8);
+                        for (int t = 0; t < NT; ++t) {
+                            long long x;
+                            std::memcpy(&x, a[t]->q4[8 * b + i] + 4 * (j % 4), 8);
+                            acc[t][j / 4] = exl3_dpwssd(acc[t][j / 4], v, _mm256_set1_epi64x(x));
+                        }
+                    };
+                    const auto state = [](__m256i x, __m256i y, int off) {   // the overlap holds the same bits
+                        return _mm256_or_si256(_mm256_slli_epi16(x, off), _mm256_srli_epi16(y, 8 - off));
+                    };
+                    step(0, state(w2, w1, 3));
+                    step(1, state(w2, w1, 6));
+                    step(2, state(w1, w0, 1));
+                    step(3, state(w1, w0, 4));
+                    step(4, state(w1, w0, 7));
+                    step(5, state(w0, n1, 2));
+                    step(6, state(w0, n1, 5));
+                    step(7, n1);
+                }
+                for (int t = 0; t < NT; ++t) blk[t][u][0] = acc[t][0], blk[t][u][1] = acc[t][1];
+            }
+            for (int t = 0; t < NT; ++t) {
+                const __m256 d = _mm256_set1_ps(a[t]->d[b]);
+                const __m256i c510 = _mm256_set1_epi32((int) ((uint32_t) a[t]->qs[b] * 510u));
+                for (int h = 0; h < 2; ++h) {   // (the adds wrap as reduce8's: the difference is exact)
+                    const __m256i s = _mm256_permute4x64_epi64(_mm256_hadd_epi32(blk[t][0][h], blk[t][1][h]), 0xD8);
+                    facc[t][h] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(s, c510)), d, facc[t][h]);
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const __m256 kinv = _mm256_set1_ps(kExl3KInv), off = _mm256_set1_ps(a[t]->off);
+            _mm256_storeu_ps(out[t] + 16 * band, _mm256_fmadd_ps(facc[t][0], kinv, off));
+            _mm256_storeu_ps(out[t] + 16 * band + 8, _mm256_fmadd_ps(facc[t][1], kinv, off));
+        }
+    }
+}
+
 template<int SH>
 void rows_sh(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
     switch (nt) {
@@ -387,6 +493,13 @@ void rows_sh(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt
 
 void BASALT_EXL3_EXPORT(rows_avx2)(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
                                    int r0, int r1) {
+    if (k2 == 6 && nt <= 4) {
+        if (nt == 1) rows3<1>(w, n_in, a, out, r0, r1);
+        else if (nt == 2) rows3<2>(w, n_in, a, out, r0, r1);
+        else if (nt == 3) rows3<3>(w, n_in, a, out, r0, r1);
+        else rows3<4>(w, n_in, a, out, r0, r1);
+        return;
+    }
     const int sh = tables(k2).share;
     if (sh == 4) rows_sh<4>(k2, w, n_in, a, nt, out, r0, r1);
     else if (sh == 2) rows_sh<2>(k2, w, n_in, a, nt, out, r0, r1);

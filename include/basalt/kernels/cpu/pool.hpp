@@ -232,7 +232,7 @@ private:
     /// tasks to faster cores, when only those are).
     int claim(uint32_t epoch, uint32_t leave = 0);
     int down_split_ = 0;             ///< ... and its down parts are this many rows of a Hadamard block (0: whole blocks)
-    bool gu_finish_parts_ = false;   ///< a gateless EXL3 batch: each up part finishes its own rows (Hadamard blocks, squared ReLU)
+    bool gu_finish_parts_ = false;   ///< a gateless EXL3 batch: the up parts finish their rows (Hadamard blocks, squared ReLU)
     int n_fast_ = 0;              ///< hybrid CPU: the workers [0, n_fast_) are pinned to P-cores, the rest to E-cores
     uint32_t slow_leave_ = 0;     ///< ... and those leave a batch's last tasks to the P-cores (0: they take any)
     /// claim() on `head`, and only an index below `limit`.
@@ -325,6 +325,8 @@ private:
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
         static constexpr int kDownBlocks = 48;
+        static constexpr int kUpBlocks = 64;
+        std::atomic<int32_t> u_left[kUpBlocks] = {};     // gu_finish_parts_: the up rows each Hadamard block waits for
         std::atomic<int32_t> d_left[kDownBlocks] = {};   // down_split_ rows a part: the parts each Hadamard block waits for
     };
     std::unique_ptr<FusedExpert[]> fused_;

@@ -648,7 +648,12 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
             for (int t0 = 0; ra < rb && t0 < j.nt; t0 += kExl3MaxTokens)
                 exl3_rows(isa, jf.gu_type, j.blob + jf.up_off, (int) jf.n_embd, ga + t0, (std::min)(j.nt - t0, kExl3MaxTokens),
                           gp + t0, ra, rb);
-            if (gu_finish_parts_ && ra < rb) exl3_u_finish_relu2(isa, jf, j.blob, j.nt, gp, ra, rb);
+            for (int at = ra; gu_finish_parts_ && at < rb;) {   // the part that makes a Hadamard block's last rows finishes it
+                const int b = at / kExl3Had, to = (std::min)(rb, (b + 1) * kExl3Had);
+                if (fused_[(size_t) e].u_left[b].fetch_sub(to - at, std::memory_order_acq_rel) == to - at)
+                    exl3_u_finish_relu2(isa, jf, j.blob, j.nt, gp, b * kExl3Had, (b + 1) * kExl3Had);
+                at = to;
+            }
             return;
         }
         if (stq_pair_supported(jf.gu_type))
@@ -902,12 +907,14 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     }
     if (any_exl3) {
         fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
-        // anaelith: gateless EXL3 (Mistral 5): up parts of whole Hadamard blocks, each finished where it was made, so the squared
+        // anaelith: gateless EXL3 (Mistral 5): the up's Hadamard blocks are finished where their last rows were made, so the squared
         // ReLU of thousands of rows is no single thread's work between the two products
         gu_finish_parts_ = f.relu2_cap > 0.f && exl3_supported(f.gu_type) && f.n_ff % kExl3Had == 0 && n_groups_ <= 0;
         for (int e = 0; gu_finish_parts_ && e < nb; ++e)
             gu_finish_parts_ = !jobs[e].fmt || (jobs[e].fmt->relu2_cap > 0.f && exl3_supported(jobs[e].fmt->gu_type) && jobs[e].fmt->n_ff == f.n_ff);
-        if (gu_finish_parts_) fused_gu_gran_ = kExl3Had;
+        gu_finish_parts_ = gu_finish_parts_ && f.n_ff / kExl3Had <= FusedExpert::kUpBlocks;
+        // up parts of quarter blocks: a layer of one or two experts has too few whole ones for the cores to end together
+        if (gu_finish_parts_) fused_gu_gran_ = kExl3Had / 4;
         fused_d_gran_ = kExl3Had;
         const int gu_blks = (std::max)(1, (int) f.n_ff / fused_gu_gran_);
         const int d_blks = (std::max)(1, (int) f.n_embd / fused_d_gran_);
@@ -916,7 +923,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_d_parts_ = d_blks;
         // ... and down parts of a quarter block: 12 whole blocks are too few for 24 cores, and an E-core's last one is long
         if (gu_finish_parts_ && exl3_supported(f.d_type) && d_blks <= FusedExpert::kDownBlocks && f.n_embd % kExl3Had == 0) {
-            down_split_ = kExl3Had / 4;
+            down_split_ = nb == 1 ? kExl3Had / 8 : kExl3Had / 4;
             fused_d_gran_ = down_split_;
             fused_d_parts_ = (int) f.n_embd / down_split_;
         }
@@ -943,6 +950,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+        for (int b = 0; gu_finish_parts_ && b < (int) f.n_ff / kExl3Had; ++b)
+            fused_[(size_t) e].u_left[b].store(kExl3Had, std::memory_order_relaxed);
         for (int b = 0; down_split_ > 0 && b < (int) f.n_embd / kExl3Had; ++b)
             fused_[(size_t) e].d_left[b].store(kExl3Had / down_split_, std::memory_order_relaxed);
     }

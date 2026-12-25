@@ -74,6 +74,8 @@ struct Exl3Act {
     /// the same 16 values in input order (0 .. 15): the PAIR1 codebook's weight is the value itself, so its kernels
     /// meet the inputs one by one instead of through the mul1 slot pairs
     alignas(64) int16_t qi[kExl3MaxN];
+    /// per tile, the inputs r + 0, 2, 4, 6 side by side for r = 0, 1, 8, 9: the order the 3-bit AVX2 kernel meets them in
+    alignas(64) int16_t q4[kExl3MaxN / 16][16];
     alignas(64) float d[kExl3MaxN / kExl3Had];
     alignas(64) int32_t qs[kExl3MaxN / kExl3Had];   ///< per block, the sum of its int16 values
     float off;
