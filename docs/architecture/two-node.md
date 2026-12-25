@@ -418,10 +418,22 @@ between its windows (the clock rises, the window does not move: memory-bound).
 Flash's routed experts can come from an ExLlamaV3 checkpoint (`flash_node_pack.py --experts-exl3`, Mia-AiLab's 3.0 bpw
 mul1 set): each expert's blob is `[up | down | suh_up svh_up 0 0 suh_down svh_down]`, the six fp16 vectors of an EXL3 blob
 with the gateless up's in the gate's place. The CPU pool and the GPU grouped call (`exl3_mid_relu2_kernel`) run the up
-alone and the squared ReLU with the model's clamp. A prompt's experts are decoded to fp16 once a chunk
-(`exl3_dequant_*_f16_multi`) and multiplied on cuBLAS; passes of several chunks share the copies of the experts off the
-card, and when the card is short the pass shrinks before the chunk does. Two Ones, the same text as the IQ3_XXS set on
-the checks, 30K tokens read in 22.9 s and 60K in 40.2 s (IQ3_XXS 19.4 / 34.8).
+alone and the squared ReLU with the model's clamp. Two Ones, the same text as the IQ3_XXS set on the checks.
+
+A prompt runs these experts 32 at a time. Three things keep a read of thousands of tokens at the speed of its slowest part:
+
+- **The experts off the card cross through a ring** (`prompt_ring.cpp`) of 320 slots, in the order the batches read them, one layer after
+  another and one pass after another. A batch is copied in as soon as the products that read its slots' last holders are launched, so the
+  link runs while the dense blocks do. The staging of two whole layers it replaces (up to 7 GiB) left room for chunks of 4,096 or 8,192 rows
+  only; a chunk is now a whole piece of 16,384, and each expert is copied in once for all of its rows. The experts only the pack holds are
+  read ahead in the same order. `BASALT_PROMPT_RING=N` sets the slots; 0 goes back to whole layers.
+- **Both nodes run at once** (`session_node_prompt.cpp`). A piece's rows cross in BF16 (33 KB a row in place of 66) while the master runs the
+  next piece; the worker takes a piece in while it runs the one before, and answers that one then. It opens its prompt path when the read
+  opens, and copies its first experts in before the first rows arrive.
+- **No matrix is rebuilt** (`prefill/exl3_experts.hpp`). An EXL3 matrix is a trellis of codebook values between two Hadamard transforms.
+  Undoing the transforms on the weights cost fourteen butterflies a weight, and three times the trellis' bytes to write and read back,
+  whatever the rows. The product now decodes the trellis beside the tensor cores, a 128 x 128 block at a time, and the transforms run on the
+  rows. A layer of synthetic experts takes 53 ms in place of 122 at 16,384 rows and 16 in place of 86 at 2,048.
 
 `--node-chain` (on by default on a master with one conversation) runs windows ahead as on DeepSeek: when a window's end
 stands 16 tokens or more earlier in the conversation, the master runs the window that would follow on the state the

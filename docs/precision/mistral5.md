@@ -41,6 +41,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   product summed in FP32, but the state's copy that enters the products, q, k and the steps' coupling are rounded to BF16. In the
   kernel test its outputs and state are within 5e-3 (relative RMS) of the FP32 prompt scan, which slices of under 64 rows still
   run; that one and a window's scan are within 1e-6 of an FP64 reference.
+- **Mistral 5 Flash's EXL3 experts in a prompt** run in their Hadamard basis: the trellis' values rounded to E4M3 under one scale, the up's
+  input rows and the down's (the squared ReLU's values) transformed in FP32 and then rounded to E4M3 per 32 values. On random weights a
+  pair's output is 0.057 (relative RMS) from the FP32 result, as with matrices rebuilt and rounded to MXFP8 (`exl3_prompt_bench`).
+- **Two nodes:** the three residual streams of a prompt piece cross between the nodes rounded to BF16; a decode window's cross in FP32.
 - **Squared ReLU in a prompt:** the soft clamp of the hidden rows a prompt's products write as MXFP8 uses the card's approximate
   tanh. A decode window's uses the full FP32 one.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention

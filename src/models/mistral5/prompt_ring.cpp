@@ -1,14 +1,20 @@
-// src/models/mistral5/prompt_ring.cpp - the prompt path's ring (PromptPath::ring_layers): EXL3 experts off the card copied in a
-// batch at a time, in the order the products read them, through slots reused as soon as they have been read.
+// src/models/mistral5/prompt_ring.cpp - the prompt path's EXL3 experts: their products, and the ring (PromptPath::ring_layers) that copies those
+// off the card in a batch at a time, in the order the products read them, through slots reused as soon as they have been read.
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/prefill/exl3_experts.hpp"
+#include "models/mistral5/experts.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
+namespace bk = basalt::kernels;
 
 int PromptPath::ring_most() {
     static const int n = [] {
@@ -119,6 +125,30 @@ void PromptPath::ring_read(int l, int b, cudaStream_t st) {
     cudaEventRecord(ring_b_[at].read, st);
     ++ring_out_;
     ring_pump(st, ring_out_);
+}
+
+// EXL3 experts: the pairs sorted by expert, then kEx3Batch experts at a time through prefill::exl3::experts, which takes the trellis' codes to
+// the tensor cores and the Hadamard transforms to the rows. Nothing is read back, so the layer runs ahead on the stream like an MXFP4 one.
+void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent;
+    cudaMemcpyAsync(x3_l_, lat_f32_, (size_t) rows * LT * sizeof(float), cudaMemcpyDeviceToDevice, st);   // the hidden planes can lie over them
+    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+    basalt::prefill::exl3::Batch b;
+    b.L = &m_.expert_layout(l);
+    b.blk = eb_.blk, b.tok = eb_.tok, b.dst_ids = eb_.dst;
+    b.lat = x3_l_, b.out = out;
+    b.pairs = (int64_t) rows * g.n_used;
+    b.in = x3_a_, b.hidden = eb_.xq_h;
+    for (int e0 = 0; e0 < NE; e0 += kEx3Batch) {
+        b.n = std::min(kEx3Batch, NE - e0);
+        b.blobs = up_ptrs_ + (size_t) l * NE + e0, b.bounds = eb_.bounds + e0;
+        if (ring_) ring_wait(l, e0 / kEx3Batch, st);
+        if (ring_ && mark) mark(13);
+        basalt::prefill::exl3::experts(b, st);
+        if (ring_) ring_read(l, e0 / kEx3Batch, st);
+        if (mark) mark(3);
+    }
 }
 
 }  // namespace basalt::models::mistral5

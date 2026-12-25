@@ -254,13 +254,11 @@ private:
     void experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     void ring_wait(int l, int b, cudaStream_t st);   // batch b of layer l is in for the work on `st` from here on
     void ring_read(int l, int b, cudaStream_t st);   // its experts have been read by the work on `st` so far
-    // EXL3: kEx3Batch experts' ups, then their downs, decoded to block_mxfp8 for the W8A8 products
+    // EXL3 (prefill/exl3_experts.hpp): kEx3Batch experts at a time; the pairs' input planes, the latent rows
     static constexpr int kEx3Batch = 32;
-    uint8_t* x3_w_ = nullptr;           // kEx3Batch matrices and a tail pad
-    static uint64_t ex3_bytes(int64_t LT, int64_t F) {
-        const uint64_t up = (uint64_t) F * (uint64_t) (LT / 128) * 132, dn = (uint64_t) LT * (uint64_t) (F / 128) * 132;
-        return (uint64_t) kEx3Batch * std::max(up, dn) + 256;
-    }
+    uint8_t* x3_a_ = nullptr;
+    float* x3_l_ = nullptr;
+    static uint64_t ex3_bytes(int64_t rows, int64_t pairs, int64_t LT);
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
@@ -279,7 +277,7 @@ private:
     struct RingBatch {
         int first = 0, n = 0;                       // its experts in ring_x_
         uint64_t end = 0;                           // the pass's slots taken up to its last one
-        cudaEvent_t in = nullptr, read = nullptr;   // its copies are in; its experts have been decoded
+        cudaEvent_t in = nullptr, read = nullptr;   // its copies are in; its experts have been read
     };
     bool ring_ = false, ring_more_ = false;
     int ring_n_ = 0;                                // slots

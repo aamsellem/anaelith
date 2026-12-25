@@ -116,7 +116,7 @@ SOFTWARE.
 
 ================================================================================
 ExLlamaV3 (https://github.com/turboderp-org/exllamav3), commit bd1f519172406a9560bd5c90e61000691bb69a07: the EXL3 weight format (trellis layout, mul1
-codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu and its exl3_*.cuh parts
+codebook, tile order) read by tools/convert/exl3.py, src/kernels/cpu/exl3_*.cpp and src/kernels/cuda/exl3_kernels.cu, its exl3_*.cuh parts and src/prefill/exl3_experts.cu
 ================================================================================
 
 MIT License

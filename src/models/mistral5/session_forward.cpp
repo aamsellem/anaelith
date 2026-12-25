@@ -550,8 +550,8 @@ void Session::prof_prompt_log(const char* who) {
     if (prof_rows_ <= 0) return;
     const double* p = prof_ms_;
     basalt::log::info("basalt mistral5", "prompt prof%s: %lld rows: streams %.0f ms, gdp in %.0f, conv %.0f, recurrence %.0f, gate and out %.0f, "
-                      "attention keys %.0f, selection %.0f, attention %.0f, mlp %.0f, experts %.0f, shared %.0f, router %.0f, copies %.0f, decoded %.0f", who, (long long) prof_rows_,
-                      p[8], p[0], p[9], p[6], p[7], p[10], p[11], p[1], p[2], p[3], p[4], p[12], p[13], p[14]);
+                      "attention keys %.0f, selection %.0f, attention %.0f, mlp %.0f, experts %.0f, shared %.0f, router %.0f, copies %.0f", who, (long long) prof_rows_,
+                      p[8], p[0], p[9], p[6], p[7], p[10], p[11], p[1], p[2], p[3], p[4], p[12], p[13]);
     prof_rows_ = 0;
     std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
 }

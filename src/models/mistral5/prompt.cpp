@@ -216,8 +216,8 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
-    if (k.exl3 || k.mmq) sum += (uint64_t) R * g.n_embd * 2;   // anaelith: the fp16 rows the EXL3 and MMQ products read
-    if (k.exl3) sum += ex3_bytes(LT, g.n_ff_exp);
+    if (k.mmq) sum += (uint64_t) R * g.n_embd * 2;   // anaelith: the fp16 rows the MMQ products read
+    if (k.exl3) sum += ex3_bytes(R, P, LT);
     if (k.mmq)
         sum += mmq::q8_bytes(P, LT) + (uint64_t) kMmqSlice * g.n_ff_exp * 4 + mmq::q8_bytes(kMmqSlice, g.n_ff_exp) + (uint64_t) P * 4 +
                (uint64_t) (2 * g.n_expert + 2) * 4 + 5 * 256;
@@ -226,6 +226,10 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
 
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, Kinds k) {
     return buffer_bytes(g, context, kHomeChunk, k) + kMargin;
+}
+
+uint64_t PromptPath::ex3_bytes(int64_t rows, int64_t pairs, int64_t LT) {
+    return mx::act_bytes(pairs, LT) + (uint64_t) rows * LT * 4 + 2 * 256;
 }
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows, kinds(m_)); }
@@ -279,7 +283,10 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
-    if (exl3_layers()) x3_w_ = (uint8_t*) a((size_t) ex3_bytes(LT, g.n_ff_exp));
+    if (exl3_layers()) {
+        x3_a_ = (uint8_t*) a(mx::act_bytes(P, LT));
+        x3_l_ = (float*) a((size_t) R * LT * 4);
+    }
     if (mmq_layers()) {
         mq_a_ = a(mmq::q8_bytes(P, LT));
         mq_h_ = (float*) a((size_t) kMmqSlice * g.n_ff_exp * 4);
@@ -384,7 +391,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // and EXL3 layers' chunks are narrow (kMmqChunk): the chunks of a pass share each layer's copies, so the tier lends the room
     // for a pass of the read's chunks too (up to 16, a node's piece)
     // (of the chunks the piece takes at the width it ends up with: a narrower chunk makes a pass of more of them)
-    ring_ = ring_layers();   // (a chunk a pass, as wide as the card allows: each expert is copied in and decoded once for all its rows)
+    ring_ = ring_layers();   // (a chunk a pass, as wide as the card allows: each expert is copied in once for all its rows)
     bool shared_pass = !ring_ && (mmq_layers() || exl3_layers());
     // When the card is short, a smaller pass comes before a narrower chunk: a narrower chunk decodes and multiplies every
     // expert again, a smaller pass only copies the experts off the card once more.
@@ -1103,69 +1110,12 @@ bool PromptPath::exl3_layers() const {
     return false;
 }
 
-// EXL3 experts (upstream's #3710): the pairs sorted by expert, then kEx3Batch experts at a time: their ups decoded straight
-// to MXFP8 (exl3_dequant_*_mxfp8_batch, from the device's own table and bounds, an expert with no pair skipped), the up
-// product into the squared ReLU's MXFP8 rows, the downs over the same buffer, the down product to each pair's row of `out`.
-// Nothing is read back, so the layer runs ahead on the stream like an MXFP4 one.
-void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
-    const Geometry& g = m_.geo();
-    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    const int64_t max_pairs = (int64_t) rows * g.n_used;
-    const bk::NativeExpertLayout& L = m_.expert_layout(l);
-    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
-    for (int e0 = 0; e0 < NE; e0 += kEx3Batch) {
-        const int nb = std::min(kEx3Batch, NE - e0);
-        if (ring_) ring_wait(l, e0 / kEx3Batch, st);
-        if (ring_ && mark) mark(13);
-        const void* const* blobs = up_ptrs_ + (size_t) l * NE + e0;
-        mx::plan_blocks(eb_.bounds + e0, nb, eb_.blk, st);
-        bk::exl3_dequant_gu_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
-        if (mark) mark(14);
-        mx::Product up;
-        up.base = x3_w_;
-        up.stride = bk::exl3_mxfp8_matrix_bytes(F, LT);
-        up.w_rows = F;
-        up.w_cols = LT;
-        up.n = nb;
-        up.act = route_act_;
-        up.act_rows = rows;
-        up.bounds = eb_.bounds + e0;
-        up.blk_off = eb_.blk;
-        up.blocks = mx::max_blocks(max_pairs, nb);
-        up.ids = eb_.tok;
-        up.relu2_act = eb_.xq_h;
-        up.relu2_rows = max_pairs;
-        up.relu2_cap = g.clamp;
-        mx::run(up, st);
-        if (mark) mark(3);
-        bk::exl3_dequant_down_mxfp8_batch(L, blobs, eb_.bounds + e0, x3_w_, nb, st);
-        if (ring_) ring_read(l, e0 / kEx3Batch, st);
-        if (mark) mark(14);
-        mx::Product dn;
-        dn.base = x3_w_;
-        dn.stride = bk::exl3_mxfp8_matrix_bytes(LT, F);
-        dn.w_rows = LT;
-        dn.w_cols = F;
-        dn.n = nb;
-        dn.act = eb_.xq_h;
-        dn.act_rows = max_pairs;
-        dn.bounds = eb_.bounds + e0;
-        dn.blk_off = eb_.blk;
-        dn.blocks = up.blocks;
-        dn.dst_ids = eb_.dst;
-        dn.dst = out;
-        dn.ld_dst = LT;
-        mx::run(dn, st);
-        if (mark) mark(3);
-    }
-}
-
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (!exl3_layer(l)) mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (mark) mark(12);
-    lat_f32_ = lat;   // anaelith: MMQ layers read the float rows they gather
+    lat_f32_ = lat;   // anaelith: MMQ and EXL3 layers read the float rows
     if (staging_ && routed_) {
         ask(lat, ids, rows, st);
         return experts_routed(l, rows, out, st);
