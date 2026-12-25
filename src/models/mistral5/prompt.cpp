@@ -13,6 +13,8 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -203,6 +205,7 @@ PromptPath::Kinds PromptPath::kinds(const Mistral5Model& m) {
         if (bk::cpu::exl3_supported(t)) k.exl3 = true;
         else if (t != kTypeMxfp4) k.mmq = true;
     }
+    k.wide = m.wide_bytes();
     return k;
 }
 
@@ -217,6 +220,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
     sum += kBlasWorkspace;
     if (k.exl3 || k.mmq) sum += (uint64_t) R * g.n_embd * 2;   // anaelith: the fp16 rows the EXL3 and MMQ products read
     if (k.exl3) sum += ex3_bytes(LT, g.n_ff_exp);
+    sum += k.wide;
     if (k.mmq)
         sum += mmq::q8_bytes(P, LT) + (uint64_t) kMmqSlice * g.n_ff_exp * 4 + mmq::q8_bytes(kMmqSlice, g.n_ff_exp) + (uint64_t) P * 4 +
                (uint64_t) (2 * g.n_expert + 2) * 4 + 5 * 256;
@@ -278,6 +282,7 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    wide_ = m_.wide_bytes() > 0 ? (uint8_t*) a(m_.wide_bytes()) : nullptr;
     if (exl3_layers()) x3_w_ = (uint8_t*) a((size_t) ex3_bytes(LT, g.n_ff_exp));
     if (mmq_layers()) {
         mq_a_ = a(mmq::q8_bytes(P, LT));
@@ -860,7 +865,22 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
 }
 
-void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
+// A matrix kept in fewer bits as the same weights in MXFP8, in the prompt's scratch until the next one; any other as it is.
+Mx8 PromptPath::wide(const Mx8& m, cudaStream_t st) {
+    if (m.bits == 8) return m;
+    bk::native_narrow_widen(m.bits, m.w, wide_, false, (int) m.K, (int) m.rows, st);
+    bk::pdl_state().plain = std::max(bk::pdl_state().plain, 1);   // the product may read its weights before it waits
+    return {wide_, m.rows, m.K};
+}
+const uint16_t* PromptPath::wide(const Bf16& m, cudaStream_t st) {
+    if (m.bits == 16) return m.w;
+    bk::native_narrow_widen(m.bits, m.w, wide_, true, (int) m.K, (int) m.rows, st);
+    bk::pdl_state().plain = std::max(bk::pdl_state().plain, 1);
+    return reinterpret_cast<const uint16_t*>(wide_);
+}
+
+void PromptPath::mx8_planes(const Mx8& narrow, const void* planes, int rows, float* y, cudaStream_t st) {
+    const Mx8 m = wide(narrow, st);
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
     if (m.paired) {
         if (!mx::dense_paired_fits(m.K, d))
@@ -879,7 +899,8 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
     mx::run(p, st);
 }
 
-void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
+void PromptPath::mlp(const Mx8& narrow_up, const Mx8& narrow_down, int rows, float* y, cudaStream_t st) {
+    const Mx8 up = wide(narrow_up, st);
     if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
         mx::dense_relu2_mxfp8(up.w, up.rows, up.K, input_planes(), rows, m_.geo().clamp, eb_.xq_h, st);
     } else {
@@ -890,6 +911,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
         u.relu2_cap = m_.geo().clamp;
         mx::run(u, st);
     }
+    const Mx8 down = wide(narrow_down, st);
     const mx::DenseOut dd{down.w, down.rows, y, down.rows};
     if (down.paired) {
         if (!mx::dense_paired_fits(down.K, dd))

@@ -102,6 +102,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.latn = overlay && fit ? w.xr : share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
+    w.latq = a(q8_bytes(RW, E));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
     w.ex_start = (int32_t*) a((size_t) (P + 2) * 4);
     w.ex_ng = (int32_t*) a(4);

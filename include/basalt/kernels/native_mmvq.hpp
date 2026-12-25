@@ -216,6 +216,20 @@ inline constexpr int kMxEpiMaxCols = 16;
 void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
                                   float cap, void* stream);
 
+/// An MXFP8 matrix kept in 6, 5 or 4 bits a weight (anaelith): E2M3, E2M2 or E2M1 codes under a UE8M0 scale every 32, so
+/// 6.25, 5.25 or 4.25 bits with the scales in place of 8.25. native_narrow_pack rounds each block to the nearest codes under
+/// the scale of the least squared error (`err`, device, may be null: the squared error and the squares are added to its two
+/// values). native_narrow_widen writes the same weights back as MXFP8 rows, exactly, and native_narrow_mmvq gives the bits
+/// native_mxfp8_mmvq gives on those. `bf16`: the wide weights are BF16 rows instead. n_in a multiple of 128, n_out of 16 for a product (32 with the fused epilogue), 4-byte
+/// aligned weights.
+std::size_t native_narrow_bytes(int bits, int n_in, int n_out);
+void native_narrow_pack(int bits, const void* weights, bool bf16, void* narrow, int n_in, int n_out, double* err, void* stream);
+void native_narrow_widen(int bits, const void* narrow, void* weights, bool bf16, int n_in, int n_out, void* stream);
+void native_narrow_mmvq(int bits, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// The bits of native_mxfp8_mmvq_relu2_q8_1 on the widened matrix.
+void native_narrow_mmvq_relu2_q8_1(int bits, const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                   float cap, void* stream);
+
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

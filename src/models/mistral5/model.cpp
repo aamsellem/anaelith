@@ -63,6 +63,7 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
+constexpr const char* kNodeNarrow = "6";
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -206,7 +207,8 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
     ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
     const int64_t n = (int64_t) ids.size(), K = head_.K;
-    auto* w = static_cast<uint8_t*>(device_buf(mx8_bytes(n, K)));
+    dhead_ = {nullptr, n, K, false, head_.bits};
+    auto* w = static_cast<uint8_t*>(device_buf(dhead_.bytes()));
     auto* map = static_cast<int32_t*>(device_buf((uint64_t) n * 4));
     if (!w || !map || cudaMemcpy(map, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "out of device memory for the draft head";
@@ -217,10 +219,10 @@ bool Mistral5Model::draft_vocab(std::string& err) {
         err = "out of device memory for the draft head";
         return false;
     }
-    dhead_ = {w, n, K};
+    dhead_.w = w;
     dmap_ = map;
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
-                      (double) mx8_bytes(n, K) / 1048576.0);
+                      (double) dhead_.bytes() / 1048576.0);
     return true;
 }
 
@@ -232,7 +234,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     const int64_t at = dbase_ + dctx_.rows();
     const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
     if (ids.empty()) return;
-    const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_.K);
+    const int64_t k = (int64_t) ids.size(), rb = (int64_t) (head_.bytes() / (uint64_t) head_.rows);
     const cudaStream_t s = (cudaStream_t) stream;
     // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
@@ -281,10 +283,17 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    m = {nullptr, rows, K, false, narrow_.bits(name)};
+    void* p = device_buf(m.bytes());
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
+    }
+    m.w = static_cast<const uint8_t*>(p);
+    weight_bytes_ += m.bytes();
+    if (m.bits != 8) {   // read and packed here, before the rest of the plan sizes the card
+        if (name != "output") wide_ = std::max(wide_, t->bytes);   // the head's rows are always a window's
+        return narrow_.load(fd_, t->offset, rows, K, false, m.bits, name, p, err);
     }
     core::LoadItem it;
     it.file = file;
@@ -293,8 +302,6 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
     return true;
 }
 
@@ -305,10 +312,18 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    m = {nullptr, rows, K, K % 128 == 0 && rows % 16 == 0 ? narrow_.bits(name, true) : 16};
+    const uint64_t bytes = m.bits == 16 ? t->bytes : kernels::native_narrow_bytes(m.bits, (int) K, (int) rows);
+    void* p = device_buf(bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
+    }
+    m.w = static_cast<const uint16_t*>(p);
+    weight_bytes_ += bytes;
+    if (m.bits != 16) {
+        wide_ = std::max(wide_, t->bytes);
+        return narrow_.load(fd_, t->offset, rows, K, true, m.bits, name, p, err);
     }
     core::LoadItem it;
     it.file = file;
@@ -317,8 +332,6 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint16_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
     return true;
 }
 
@@ -415,6 +428,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
+    // the dense weights in fewer bits (anaelith): by default on the nodes of a two-node run, whose windows the card's memory bounds
+    const char* nw = std::getenv("BASALT_NARROW");
+    if (!narrow_.parse(nw != nullptr ? nw : node_role_ != 0 ? kNodeNarrow : "", err)) return fail("BASALT_NARROW: " + err);
+    if (basalt::kernels::mx_vhead_supported((int) E, (int) V, 1)) narrow_.keep("output");   // read through its 2-bit copy, whose rows near the top are MXFP8's
     // the head and the readout: the worker's on two nodes
     if (node_role_ != 1 && (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
                             !(readout_ = small("readout", kStreams, reads, file, err))))
@@ -487,6 +504,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         // the MTP keeps its own depth, so --spec above it only lengthens the copies
         lookup_rows_ = std::min(req.spec, kRows);
     }
+    narrow_.close();
     // a two-node worker whose trunk experts are a GGUF's (Flash): the drafter's experts stay out of the tier and its RAM,
     // a set of them on the card following its picks (BASALT_MTP_SLOTS, default 128; 0 keeps them in the tier)
     if (mtp_ && node_role_ == 2 && (int) pack_.experts.size() == g.n_moe + 1) {
@@ -688,7 +706,7 @@ bool Mistral5Model::pack_paired_downs(std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || !kernels::native_mxfp8_pairs_fit((int) m.K, (int) m.rows)) return false;
+        if (!m.w || m.bits != 8 || !kernels::native_mxfp8_pairs_fit((int) m.K, (int) m.rows)) return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;
@@ -753,7 +771,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     (void) req;
     if (dmap_) {   // the head's rows are on the card now
-        kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
+        kernels::gather_rows(head_.w, (int64_t) (head_.bytes() / (uint64_t) head_.rows), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
     }
     if (head_screen_) {   // the draft head is on the card now

@@ -12,6 +12,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/narrow.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
@@ -36,16 +37,19 @@ constexpr int kMaxDrafts = 6;   // anaelith: the chain's longest (BASALT_MTP_DRA
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) [rows][K] on the card, or the same kept in fewer bits (narrow.hpp).
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    int bits = 8;
+    uint64_t bytes() const { return (uint64_t) rows * (uint64_t) (K / 128) * (bits == 8 ? 132 : 4 + 16 * (uint64_t) bits); }
 };
-/// A BF16 matrix [rows][K] on the card.
+/// A BF16 matrix [rows][K] on the card, or (bits 4 to 6) the same kept as an Mx8 is.
 struct Bf16 {
     const uint16_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int bits = 16;
 };
 /// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
 struct Ports {
@@ -94,6 +98,7 @@ class PromptPath;
 /// The pack's kinds of expert layers beside MXFP4 (anaelith): EXL3 (fp16 decode buffers) and GGUF types (MMQ buffers).
 struct PromptKinds {
     bool exl3 = false, mmq = false;
+    uint64_t wide = 0;   ///< the largest matrix kept in fewer bits, in MXFP8 (0: none)
 };
 struct BatchScratch;
 
@@ -195,6 +200,8 @@ public:
     /// Page-locked rows of the streams where the cut stands, [PromptPath::kMaxChunk][kStreams][n_embd]: what a node sends
     /// or receives of a window or a prompt piece.
     float* node_rows() const { return node_rows_; }
+    /// The bytes of the largest matrix kept in fewer bits once it is MXFP8 again: a prompt's scratch.
+    uint64_t wide_bytes() const { return wide_; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -213,6 +220,8 @@ private:
 
     Pack pack_;
     model::ModelDesc desc_;
+    Narrow narrow_;
+    uint64_t wide_ = 0;   // the largest narrow matrix in MXFP8
     int node_role_ = 0;
     int cut_moe_ = 0, cut_block_ = 0, full_blocks_ = 0, full_moe_ = 0;
     std::string path_;

@@ -134,7 +134,8 @@ void Session::feat_final(Work& w, const float* hn, int row0, int rows) {
             for (int i = 0; i < n; i += kRows) {
                 const int k = std::min(kRows, n - i);
                 bk::native_quantize_q8_1(hn + (size_t) (r0 + i) * E, w_.xq, E, k, stream_);
-                bk::native_mxfp8_mmvq(head.w, w_.xq, fd_.top + (size_t) i * head.rows, E, (int) head.rows, k, stream_);
+                if (head.bits != 8) bk::native_narrow_mmvq(head.bits, head.w, w_.xq, fd_.top + (size_t) i * head.rows, E, (int) head.rows, k, stream_);
+                else bk::native_mxfp8_mmvq(head.w, w_.xq, fd_.top + (size_t) i * head.rows, E, (int) head.rows, k, stream_);
             }
         bk::sample_tokens(fd_.top, n, (int) head.rows, nullptr, 0, greedy, fd_.pick + row0 + r0, stream_);
     }
