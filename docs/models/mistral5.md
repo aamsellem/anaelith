@@ -80,6 +80,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   and those in the part of the loan nothing wrote are the tier's again without a copy when the read ends. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
   off-card expert in. A slow link makes that true for most reads, a fast one for short reads only.
+  EXL3 experts (Mistral 5 Flash) take a routed read too, of up to 6,144 rows, streamed: a layer's chosen experts stand in the order they
+  arrive (on the card, over the link, off the drive) and are decoded 32 at a time as they come, while the link and the pool go on. Those
+  only the pack holds are read around the file cache once chosen, the likely ones while the layer before is computed. On two nodes the
+  worker opens its path at the read's opening frame, and a read goes row by row up to 256 rows (`BASALT_ROUTED_FROM=N` moves that), since
+  the windows of the two nodes overlap and the halves of a routed read do not.
+  `BASALT_PROMPT_ROUTED=0` turns routed reads off. `BASALT_PROMPT_PRIOR=X` (opt-in, changes the output; both nodes) makes their routers
+  lean by X towards the experts the card holds, as `BASALT_ROUTE_PRIOR` does in decode windows; a pass always routes as the model does.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
