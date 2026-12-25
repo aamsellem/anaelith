@@ -156,10 +156,13 @@ int Session::chunk_from() const {
 // Whether a read of `rows` rows runs in windows: a routed read copies in only what its rows choose, so where one pays it takes
 // about what `from` rows take in windows.
 bool Session::in_windows(int rows) const {
-    // (on two nodes the windows of a read overlap, one node's beside the other's, and a routed read's halves do not: it has to be longer)
+    return rows <= windows_to() || (rows <= chunk_from() && !prompt_->routed_pays(rows));
+}
+
+// (on two nodes the windows of a read overlap, one node's beside the other's, and a routed read's halves do not: it has to be longer)
+int Session::windows_to() const {
     static const int set = [] { const char* e = std::getenv("BASALT_ROUTED_FROM"); return e && *e ? std::atoi(e) : 0; }();
-    const int from = set > 0 ? set : dear_reads() ? 256 : 96;
-    return rows <= std::min(from, chunk_from()) || (rows <= chunk_from() && !prompt_->routed_pays(rows));
+    return std::min(set > 0 ? set : dear_reads() ? 256 : 96, chunk_from());
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

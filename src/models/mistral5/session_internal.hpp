@@ -194,12 +194,12 @@ public:
     // [INST] [/INST] [AVAILABLE_TOOLS] [TOOL_RESULTS] [TOOL_CALLS] [SYSTEM_PROMPT]
     bool opens_message(int32_t t) const override { return t == 3 || t == 4 || t == 5 || t == 7 || t == 9 || t == 17; }
     bool splices_cells() const override { return !worker(); }   // (a worker's cells move as its master says)
-    int splice_few() const override { return dear_reads() ? chunk_from() : 320; }   // chunk_from(): a routed read of fewer costs no more
+    int splice_few() const override { return dear_reads() ? windows_to() : 320; }   // 320: a routed read of fewer costs no more
     int splice_run_up() const override { return 192; }
-    // Flash on two Olares Ones, joined conversations of 40,000 tokens: a read of 3,250 tokens in 5.5 s, one of 40,000 in 31; row by row 50
+    // Flash on two Olares Ones: 350 tokens in 1.9 s, 1,400 in 3.2, 5,000 in 5.5 (routed reads, both halves), 40,000 in 31; row by row 50
     // tokens in 0.6 s and 363 in 2.5, the states and cells that cross the link with them
-    double splice_read_rate() const override { return dear_reads() ? 1.5 : 7.0; }
-    SpliceCosts splice_costs() const override { return dear_reads() ? SpliceCosts{4.0, 0.3, 0.0065} : SpliceCosts{}; }
+    double splice_read_rate() const override { return dear_reads() ? 1.35 : 7.0; }
+    SpliceCosts splice_costs() const override { return dear_reads() ? SpliceCosts{1.7, 0.3, 0.0065} : SpliceCosts{}; }
     size_t splice_bytes(int64_t n) const override { return (size_t) n * (size_t) (cs_ + (master() ? worker_cells_ : 0)); }
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
@@ -311,6 +311,7 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    int windows_to() const;   // the rows up to which a read always runs in windows
     bool in_windows(int rows) const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
