@@ -102,8 +102,9 @@ bool PromptPath::routed_pays(int rows) {
     if (card_rows_ <= 0) {   // no routed read yet: what the pool's batches took so far, a job an expert's weights read once
         const bk::cpu::ExpertPool* pool = tier->pool();
         const double ms = pool->ms_multi_gu + pool->ms_multi_down;
-        if (pool->multi_bytes <= 0 || ms <= 0) return false;
-        job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
+        const bool none = pool->multi_bytes <= 0 || ms <= 0;
+        if (none && !exl3_layers()) return false;
+        job_ms_ = (double) m_.pack().experts[0].blob_bytes * (none ? 5e-8 : ms / (double) pool->multi_bytes);   // (20 GB/s: EXL3 on 23 cores)
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
     double split = 0, copies = 0;

@@ -69,6 +69,7 @@ int main() {
     const double before = seen.expect(0, off.data(), 4096, 256, JOB, 0.5, 0.07).pool_units;
     seen.saw(0, busy, 4096);
     check(seen.expect(0, off.data(), 4096, 256, JOB, 0.5, 0.07).pool_units < 0.5 * before, "choices that fall on few experts leave the pool little");
+    check(seen.expected(0, 3, 512) > 512 * K / 50.0 && seen.expected(0, 200, 512) == 0, "the rows expected to choose an expert follow the reads before");
     std::vector<uint8_t> held = off;
     for (int e = 0; e < 40; ++e) held[(size_t) e] = 0;
     check(seen.expect(0, held.data(), 4096, 256, JOB, 0.5, 0.07).pool_rows < 4096 * K / 20, "experts on the card are not counted");

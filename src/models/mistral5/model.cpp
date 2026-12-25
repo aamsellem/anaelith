@@ -370,6 +370,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     cudaGetDevice(&device_);
     set_gdp_decay_floor(pack_.geo.decay_floor);   // Flash's -20; Nano's none
     if (const char* e = std::getenv("BASALT_ROUTE_PRIOR"); e != nullptr && *e) route_prior_ = std::max(0.f, (float) std::atof(e));
+    if (const char* e = std::getenv("BASALT_PROMPT_PRIOR"); e != nullptr && *e) prompt_prior_ = std::max(0.f, (float) std::atof(e));
     if (const char* e = std::getenv("BASALT_DRAFT_PRIOR"); e != nullptr && *e) draft_prior_ = std::max(0.f, (float) std::atof(e));
     if (route_prior_ > 0.f)
         basalt::log::info("basalt mistral5", "route prior %.2f: a window's routers prefer the experts on the card (not the exact model)",

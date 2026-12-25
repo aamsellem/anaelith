@@ -374,6 +374,8 @@ bk::RouterArgs Session::router_args(const Work& w, const MoeWeights& mw, int row
         } else if (m_.route_prior() > 0.f && mw.layer < g_.n_moe) {
             ra.prior = m_.route_prior(), ra.held.add(m_.experts()->held(mw.layer));
         }
+    } else if (m_.prompt_prior() > 0.f && prompt_->routed()) {
+        ra.prior = m_.prompt_prior(), ra.held.add(m_.experts()->held(mw.layer));
     }
     return ra;
 }
