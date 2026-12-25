@@ -54,6 +54,7 @@ struct Work {
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
     float* go = nullptr;                                        // [R][gdp out]
+    float* lt = nullptr;                                        // a window's rows between a low-rank addition's two factors
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
@@ -213,6 +214,14 @@ public:
     model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override;
     model::Result move_cells(const std::vector<CellMove>& moves) override;
     void hold_prompt(bool on) override;
+    // the low-rank additions (BASALT_LORA): this conversation's next windows and reads with or without them
+    bool has_cvec() const override { return m_.lora(); }
+    bool cvec_default() const override { return m_.lora_default(); }
+    model::Result set_cvec(bool on) override;
+    bool disk_identity_extra(std::string& out) const override {
+        if (m_.lora()) out = "lora " + m_.lora_id();
+        return true;
+    }
     model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override;
     size_t graft_state_floats() const { return gs_floats_; }
     bool graft_state(float* host, bool to_host);
@@ -267,7 +276,7 @@ public:
     // broken (`err`)
     bool node_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
     /// A master has just connected: what the one before asked to last is over.
-    void node_opened() { hold_prompt_ = false, last_pos_ = -1, draft_status_ = {}; }
+    void node_opened() { lora_on_ = false, hold_prompt_ = false, last_pos_ = -1, draft_status_ = {}; }
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -320,6 +329,8 @@ private:
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
+    void lora(Work& w, const LoraPair& l, int rows, float* y, int64_t ld_y);
+    void undo(const BlockWeights& b, int rows, float* y);
     void latent(Work& w, const Bf16& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
@@ -558,6 +569,7 @@ private:
     float* graft_p_[2] = {};   // device: the probe's states (graft_probe)
     std::vector<float>* graft_q_ = nullptr;
     bool hold_prompt_ = false;
+    bool lora_on_ = m_.node_role() == 0 && m_.lora_default();   // BASALT_LORA: with the additions, or the pack as it is where that is an ablated one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct

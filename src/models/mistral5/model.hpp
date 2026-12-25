@@ -62,13 +62,23 @@ struct Ports {
     const float *read = nullptr, *write = nullptr, *retain = nullptr;
 };
 
+/// A low-rank addition to a matrix (lora.hpp): its first factor in MXFP8 ([kLoraCols] rows, the parts' first, read by the matrix's own products),
+/// its second in BF16. No first factor: none.
+struct LoraPair {
+    Mx8 a;
+    const uint16_t* b = nullptr;
+    LoraParts parts;
+};
+
 struct SdsaWeights {
     Mx8 qkv, out, idx_q;
+    LoraPair add_in, add_out;
     Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };
 struct GdpWeights {
     Mx8 in, out;
+    LoraPair add_in, add_out;
     Bf16 ab;       ///< the decay inputs (heads) and the steps' betas (heads x n)
     const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *norm = nullptr;
 };
@@ -87,6 +97,10 @@ struct BlockWeights {
     SdsaWeights sdsa;
     Mx8 up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
+    /// The pack's ablation of this block (BASALT_LORA's `undo`): the directions taken out of every update it writes, and the factor that
+    /// puts them back for a conversation that wants the original model. Null: none.
+    const float* undo = nullptr;
+    float undo_c = 0.f;
 };
 /// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with BF16 caches, the
 /// routed and shared experts, and its final norm before the model's head.
@@ -265,6 +279,12 @@ public:
     size_t node_rows_bytes() const { return node_rows_bytes_; }
     /// The bytes of the largest matrix kept in fewer bits once it is MXFP8 again: a prompt's scratch.
     uint64_t wide_bytes() const { return wide_; }
+    /// BASALT_LORA=FILE (tools/convert/mistral5_lora.py): low-rank additions to the mixers' projections, switched per conversation
+    /// (Session::set_cvec, a request's `uncensored`). lora_default: a request that does not say (BASALT_LORA_DEFAULT=on|off, on).
+    bool lora() const { return !lora_id_.empty(); }
+    bool lora_default() const { return lora_default_; }
+    const std::string& lora_id() const { return lora_id_; }
+    float* lora_rows() const { return lora_rows_; }   ///< [PromptPath::kMaxChunk][kLoraCols]: a prompt chunk's rows between the two factors
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -275,6 +295,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool pack_paired_downs(std::string& err);
+    bool load_lora(const char* path, std::string& err);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
@@ -285,6 +306,9 @@ private:
     model::ModelDesc desc_;
     Narrow narrow_;
     uint64_t wide_ = 0;   // the largest narrow matrix in MXFP8
+    std::string lora_id_;
+    bool lora_default_ = true;
+    float* lora_rows_ = nullptr;
     int node_role_ = 0;
     int cut_moe_ = 0, cut_block_ = 0, full_blocks_ = 0, full_moe_ = 0;
     std::string path_;

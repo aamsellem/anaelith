@@ -64,6 +64,18 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
 /// out[i] = bf16 x[i] widened: a prompt piece's streams as they cross between two nodes.
 void bf16_widen(const uint16_t* x, float* out, int64_t n, void* stream);
+/// The second half of a low-rank addition (lora.hpp): y[r][o] += sum_k t[r][p kLoraRank + k] b[o][k] over the kLoraRank columns of
+/// b's row o (BF16), p the part `o` falls in: up to 3 stretches of outputs that end at `ends`. t [rows][ld_t], y [rows][ld_y].
+constexpr int kLoraRank = 32;
+constexpr int kLoraCols = 128;   ///< a first factor's rows on the card: a prompt product takes 128 at a time, those past the parts are zeros
+struct LoraParts {
+    int n = 0;
+    int ends[3] = {};
+};
+void lora_add(const float* t, int ld_t, const uint16_t* b, const LoraParts& parts, float* y, int64_t ld_y, int rows, void* stream);
+/// y[r] += c sum_k (y[r] . d_k) d_k over kDirs orthonormal directions `d` [width][kDirs] (zeros: fewer), in place; width a multiple of 256.
+constexpr int kDirs = 3;
+void dirs_scale(const float* d, float c, float* y, int width, int rows, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

@@ -86,7 +86,7 @@ std::string Mistral5Model::node_hello(const char* role) const {
     return "basalt node " + std::to_string(kNodeProtocol) + " mistral5 " + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
            " cut=" + std::to_string(cut_moe_) + " n_embd=" + std::to_string(pack_.geo.n_embd) + " context=" + std::to_string(ctx_) +
            " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_) +
-           (slots_ > 1 ? " slots=" + std::to_string(slots_) : "");
+           (slots_ > 1 ? " slots=" + std::to_string(slots_) : "") + (lora() ? " lora=" + lora_id_ : "");
 }
 
 platform::NodeLink* Mistral5Model::node_link(std::string& err) const {
@@ -760,6 +760,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         case kNodeCallRunningBytes: value = (int64_t) running_bytes(), token = (int32_t) cs_; break;
         case kNodeCallHold: hold_prompt(c.a != 0); return true;   // no answer
         case kNodeCallLost: cells_lost(); return true;            // no answer
+        case kNodeCallLora: (void) set_cvec(c.a != 0); return true;   // no answer
         case kNodeCallCellsMove: {
             std::vector<NodeMove> m(c.a > 0 && more == (size_t) c.a * sizeof(NodeMove) ? (size_t) c.a : 0);
             if (!m.empty()) std::memcpy(m.data(), payload.data(), more);

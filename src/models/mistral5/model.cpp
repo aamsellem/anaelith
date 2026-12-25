@@ -515,6 +515,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         lookup_rows_ = std::min(req.spec, kRows);
     }
     narrow_.close();
+    if (const char* e = std::getenv("BASALT_LORA"); e != nullptr && *e && !load_lora(e, err)) return fail(err);
     // a two-node worker whose trunk experts are a GGUF's (Flash): the drafter's experts stay out of the tier and its RAM,
     // a set of them on the card following its picks (BASALT_MTP_SLOTS, default 128; 0 keeps them in the tier)
     if (mtp_ && node_role_ == 2 && (int) pack_.experts.size() == g.n_moe + 1) {

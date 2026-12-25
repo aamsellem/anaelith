@@ -504,3 +504,11 @@ the other chats).
 ## What is not planned
 
 Experts computed on the other machine, or a layer sharded across both: each would cross the link in every layer of every window.
+
+## A fine-tune switched by conversation (`BASALT_LORA`)
+
+`BASALT_LORA=FILE` on both nodes loads a low-rank change of the attentions' projections beside the pack (`src/models/mistral5/lora.cpp`; the file
+comes from `tools/convert/mistral5_lora.py`). Each node reads its own blocks' factors, and both say the file's id in their hello, so two
+different files refuse each other. A request turns it on or off with `"uncensored": true|false`, at the top level or in
+`chat_template_kwargs`; one that does not say gets `BASALT_LORA_DEFAULT` (`on` or `off`, read on the master). The master tells the worker with
+`kNodeCallLora` before the conversation's next window or read. Conversations kept in one mode are never taken up in the other.

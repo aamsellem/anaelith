@@ -59,6 +59,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
     }
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
+    if (m_.lora()) {   // which segments run the low-rank additions
+        uint64_t on = 0;
+        for (size_t i = 0; i < segs_.size(); ++i) on |= (uint64_t) segs_[i].s->lora_on_ << i;
+        key.push_back(on);
+    }
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;

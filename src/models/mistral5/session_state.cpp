@@ -381,6 +381,15 @@ void Session::hold_prompt(bool on) {
     (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
 }
 
+model::Result Session::set_cvec(bool on) {
+    if (on == lora_on_ || !m_.lora()) return {};
+    drop_ahead(__func__);
+    lora_on_ = on;
+    if (!master()) return {};
+    const NodeCall c{index_, kNodeCallLora, on, 0, 0, 0, 0};
+    return node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
+}
+
 void Session::cells_lost() {
     if (m_.node_role() == 0) return;   // one machine: the server drops the conversation itself
     stale_ = true;

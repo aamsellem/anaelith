@@ -97,7 +97,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead) | (uint64_t) lora_on_ << 63;
             auto it = graphs_.find(key);
             if (it != graphs_.end() && !graft_q_) {
                 ok = it->second.launch(stream_, err);
@@ -170,6 +170,33 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
+// y += the low-rank addition of the rows a product has just read: its first factor on the same codes (w.xq, or the chunk's planes),
+// for the conversations that have it on.
+void Session::lora(Work& w, const LoraPair& l, int rows, float* y, int64_t ld_y) {
+    if (l.b == nullptr) return;
+    if (w.prompt_rows(rows)) {
+        if (lora_on_) prompt_->lora(l, prompt_->last_planes(y == w.upd), rows, y, ld_y, stream_);
+        return;
+    }
+    bool any = segs_.empty() && lora_on_;
+    for (const Seg& sg : segs_) any = any || sg.s->lora_on_;
+    if (!any) return;
+    const int ld = l.parts.n * kLoraRank;   // a window's product needs no more
+    mx8(w, {l.a.w, ld, l.a.K}, nullptr, rows, w.lt);
+    if (segs_.empty()) lora_add(w.lt, ld, l.b, l.parts, y, ld_y, rows, stream_);
+    for (const Seg& sg : segs_)
+        if (sg.s->lora_on_) lora_add(w.lt + (size_t) sg.row0 * ld, ld, l.b, l.parts, y + (size_t) sg.row0 * ld_y, ld_y, sg.rows, stream_);
+}
+
+// The update a block has written, with the directions its pack took out put back: for the conversations that want the original model.
+void Session::undo(const BlockWeights& b, int rows, float* y) {
+    if (b.undo == nullptr) return;
+    const int E = g_.n_embd;
+    if (segs_.empty() && !lora_on_) dirs_scale(b.undo, b.undo_c, y, E, rows, stream_);
+    for (const Seg& sg : segs_)
+        if (!sg.s->lora_on_) dirs_scale(b.undo, b.undo_c, y + (size_t) sg.row0 * E, E, sg.rows, stream_);
+}
+
 void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
     if (work.prompt_rows(rows)) {
         prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
@@ -201,9 +228,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     if (w.prompt_rows(rows)) {
-        prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
+        prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_, lora_on_);
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+        lora(w, b.gdp.add_in, rows, w.proj, P);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
     const bool wp = (window && window_prof() && segs_.empty()) || prof_prompt_;
@@ -246,6 +274,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
+    lora(w, b.gdp.add_out, rows, w.upd, E);
     if (wp) prof_mark(7);
 }
 
@@ -262,6 +291,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
     mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+    lora(w, s.add_in, rows, w.proj, ld);
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -389,6 +419,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
     mx8(w, s.out, use_q8 ? nullptr : att, rows, out);
+    lora(w, s.add_out, rows, out, g_.n_embd);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
@@ -653,6 +684,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
             }
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
+            undo(b, rows, w.routed);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {
@@ -695,6 +727,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 moe_start(w, b.moe, w.xr, rows, true);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                undo(b, rows, w.routed);
                 if (prof_prompt_) prof_mark(3);
             }
         } else {
@@ -703,17 +736,20 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end);
+        undo(b, rows, w.upd);
         if (prof && window && !(b.b.kind == Kind::Gdp && window_prof())) prof_mark(b.b.kind == Kind::Gdp ? 0 : 1);
         if (prof_prompt_ && b.b.kind == Kind::Sdsa) prof_mark(1);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);
+        undo(b, rows, w.upd);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
         } else if (beside) {
             moe_finish(w, b.moe, rows, true, w.routed);
+            undo(b, rows, w.routed);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }

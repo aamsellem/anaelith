@@ -907,10 +907,17 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     mx8_planes(m, planes, rows, y, st);
 }
 
+void PromptPath::lora(const LoraPair& l, const void* planes, int rows, float* y, int64_t ld_y, cudaStream_t st) {
+    if (l.b == nullptr) return;
+    mx8_planes(l.a, planes, rows, m_.lora_rows(), st);
+    lora_add(m_.lora_rows(), (int) l.a.rows, l.b, l.parts, y, ld_y, rows, st);
+}
+
 void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
-                           cudaStream_t st) {
+                           cudaStream_t st, bool add) {
     // The decay records can reuse the MXFP8 planes once the input projection has read them.
     mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
+    if (add) lora(g.add_in, xa + rows * g.in.K, rows, proj, g.in.rows, st);
     gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
 }
 

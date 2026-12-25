@@ -48,8 +48,8 @@ enum : uint16_t {
 };
 /// The frames' version, in both hellos: nodes of different builds refuse each other. 2: conversations changed in their middle, kNodeStop.
 /// 3: a prompt's pieces in BF16, one on its way while the one before runs.
-/// 4: two conversations at once.
-inline constexpr int kNodeProtocol = 4;
+/// 4: two conversations at once. 5: low-rank additions, by conversation.
+inline constexpr int kNodeProtocol = 5;
 
 struct NodeDecode {
     int32_t session, n_tokens;
@@ -116,6 +116,7 @@ enum : int32_t {
     kNodeCallHold,            // a: the prompt path stays open between short reads (no answer)
     kNodeCallLost,            // the conversation's cells are half moved: nothing goes on from them until a state is restored (no answer)
     kNodeCallReadOver,        // the read whose last piece said `more` does not go on now (no answer)
+    kNodeCallLora,            // a: the conversation's next windows and reads run with the low-rank additions (no answer)
 };
 struct NodeMove {
     int64_t from, to, n;

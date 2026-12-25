@@ -681,6 +681,80 @@ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) /
 
 }  // namespace
 
+namespace {
+constexpr int kLoraOuts = 256, kLoraRows = 8;   // a block's outputs (a thread each) and rows
+__global__ void lora_add_kernel(const float* __restrict__ t, int ld_t, const uint16_t* __restrict__ b, LoraParts parts, float* __restrict__ y,
+                                int64_t ld_y, int rows) {
+    __shared__ float ts[kLoraRows][3 * kLoraRank];
+    const int tid = threadIdx.x, o = (int) blockIdx.x * kLoraOuts + tid, n_out = parts.ends[parts.n - 1];
+    const int r0 = (int) blockIdx.y * kLoraRows, nr = min(kLoraRows, rows - r0), cols = parts.n * kLoraRank;
+    float w[kLoraRank];
+    const bool mine = o < n_out;
+    if (mine) {   // the weights: constant, so before the wait
+        const uint4* bw = reinterpret_cast<const uint4*>(b + (size_t) o * kLoraRank);
+        for (int i = 0; i < kLoraRank / 8; ++i) {
+            const uint4 v = bw[i];
+            const uint32_t x[4] = {v.x, v.y, v.z, v.w};
+            for (int j = 0; j < 4; ++j) {
+                w[i * 8 + 2 * j] = __uint_as_float(x[j] << 16);
+                w[i * 8 + 2 * j + 1] = __uint_as_float(x[j] & 0xffff0000u);
+            }
+        }
+    }
+    bk::pdl_wait();
+    for (int i = tid; i < nr * cols; i += kLoraOuts) ts[i / cols][i % cols] = t[(size_t) (r0 + i / cols) * ld_t + i % cols];
+    __syncthreads();
+    if (!mine) return;
+    int p = 0;
+    while (o >= parts.ends[p]) ++p;
+    for (int r = 0; r < nr; ++r) {
+        const float* a = ts[r] + p * kLoraRank;
+        float s = 0.f;
+        for (int k = 0; k < kLoraRank; ++k) s += a[k] * w[k];
+        y[(size_t) (r0 + r) * ld_y + o] += s;
+    }
+}
+
+__global__ void dirs_scale_kernel(const float* __restrict__ d, float c, float* __restrict__ y, int width) {
+    __shared__ float sums[8][kDirs];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float* row = y + (size_t) blockIdx.x * width;
+    bk::pdl_wait();
+    float s[kDirs] = {};
+    for (int i = tid; i < width; i += 256)
+        for (int k = 0; k < kDirs; ++k) s[k] += row[i] * d[(size_t) i * kDirs + k];
+    for (int k = 0; k < kDirs; ++k) {
+        for (int o = 16; o > 0; o >>= 1) s[k] += __shfl_xor_sync(0xffffffffu, s[k], o);
+        if (lane == 0) sums[warp][k] = s[k];
+    }
+    __syncthreads();
+    for (int k = 0; k < kDirs; ++k) {
+        s[k] = 0.f;
+        for (int w = 0; w < 8; ++w) s[k] += sums[w][k];
+        s[k] *= c;
+    }
+    for (int i = tid; i < width; i += 256) {
+        float v = row[i];
+        for (int k = 0; k < kDirs; ++k) v += s[k] * d[(size_t) i * kDirs + k];
+        row[i] = v;
+    }
+}
+}  // namespace
+
+void dirs_scale(const float* d, float c, float* y, int width, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (width % 256) throw std::runtime_error("mistral5 dirs_scale: a width that is no multiple of 256");
+    bk::launch_pdl(dirs_scale_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, d, c, y, width);
+    check("dirs_scale");
+}
+
+void lora_add(const float* t, int ld_t, const uint16_t* b, const LoraParts& parts, float* y, int64_t ld_y, int rows, void* stream) {
+    if (rows <= 0 || parts.n < 1) return;
+    bk::launch_pdl(lora_add_kernel, dim3((unsigned) ((parts.ends[parts.n - 1] + kLoraOuts - 1) / kLoraOuts), (unsigned) ((rows + kLoraRows - 1) / kLoraRows)),
+                   dim3(kLoraOuts), 0, (cudaStream_t) stream, t, ld_t, b, parts, y, ld_y, rows);
+    check("lora_add");
+}
+
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);

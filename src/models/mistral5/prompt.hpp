@@ -135,7 +135,11 @@ public:
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes().
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
-    void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
+    void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st, bool add);
+    /// y += a low-rank addition of the rows whose codes are in `planes` (Session::lora).
+    void lora(const LoraPair& l, const void* planes, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    /// The planes mx8 read last: of an update's product (`out`), or of any other.
+    const void* last_planes(bool out) const { return out ? out_act_ : act_; }
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
