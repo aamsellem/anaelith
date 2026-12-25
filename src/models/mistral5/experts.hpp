@@ -75,12 +75,16 @@ public:
                size_t warm_bytes = 0);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its group's event.
-    void issue_copies();
+    void issue_copies(const void* owner = nullptr);
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
-    void end_window(int rows, cudaStream_t stream);
+    void end_window(int rows, cudaStream_t stream, const void* owner = nullptr);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
     /// the rows of a window nobody settles are never learned.
-    void settle_rows(int row0, int kept);
+    /// `owner` (two nodes, where two conversations' windows run in turn): the window's session, in all three calls.
+    void settle_rows(int row0, int kept, const void* owner = nullptr);
+    /// While on (windows inside another conversation's prompt pass, whose tables point into the tier): windows read the tables as they
+    /// are, and nothing is learned, promoted or refilled.
+    void hold(bool on);
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);

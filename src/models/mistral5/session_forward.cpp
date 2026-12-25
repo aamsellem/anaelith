@@ -48,7 +48,7 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
 void Session::cut_rows(Work& w, int rows, int64_t pos0, bool out) {
     if (out) node_bytes_ = w.prompt ? 2 : 4;   // a prompt chunk's rows cross in BF16, a window's whole
     const int64_t n = (int64_t) rows * kStreams * g_.n_embd;
-    uint8_t* h = m_.node_rows() + (size_t) (pos0 - node_at_) * kStreams * g_.n_embd * node_bytes_;
+    uint8_t* h = (cut_h_ ? reinterpret_cast<uint8_t*>(cut_h_) : m_.node_rows()) + (size_t) (pos0 - node_at_) * kStreams * g_.n_embd * node_bytes_;
     const size_t bytes = (size_t) n * node_bytes_;
     auto* half = reinterpret_cast<uint16_t*>(w.proj);   // free before the first block and after the last
     if (out) {
@@ -131,8 +131,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         ok = false;
     }
     if (master()) cut_rows(w_, rows, pos0, true);
-    ex->issue_copies();
-    ex->end_window(rows, stream_);
+    const void* const owner = m_.node_role() != 0 ? this : nullptr;   // two nodes: two conversations' windows may be in flight
+    ex->issue_copies(owner);
+    ex->end_window(rows, stream_, owner);
     head_exact_ = head == 0 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
@@ -310,7 +311,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             const int64_t spare = (int64_t) w.R * (width - ld - qd) - 32 * kb;
             screen = kb == (1 << 20) && prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
                      nrows >= 2048 && nrows % 32 == 0 && w.pass >= 32 && H == 4 && g_.idx_dim == kIdxDim &&
-                     g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer() && spare > 0 &&
+                     g_.top_k == 2048 && m_.solo_windows() && !m_.experts()->peer() && spare > 0 &&
                      (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows);
             if (screen) {
                 att = w.proj + w.R * ld;
@@ -458,7 +459,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     if (!w.prompt_rows(rows) && ra.prior == 0.f && ra.prior_rows == nullptr && !ra.bias_on_logits &&   // anaelith: the fused path takes neither
         bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 && mw.lat_down.bits == 16 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+        if (ring && rows <= 4 && m_.solo_windows() && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
         else
@@ -784,7 +785,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
     }
     sampling_ = sp;
     if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        *compact = m_.solo_windows() && !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }

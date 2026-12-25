@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <limits>
@@ -94,6 +95,7 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    cudaStream_t on = nullptr;  // the stream the pending chain runs on
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -132,7 +134,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m, int index = 0) : m_(m), g_(m.geo()), index_(index) {}
     ~Session() override;
     bool init(std::string& err);
 
@@ -154,7 +156,7 @@ public:
         // anaelith: a two-node master settles a window by its last kRows block (node_decode), so its windows stay within
         // one block, as the --spec copies did before upstream's 32-row lookups
         if (master()) return std::max(max_window(), std::min(kRows, m_.lookup_rows()));
-        return m_.slots() == 1 && m_.drafts() >= kMtpDrafts ? w_.R : max_window();
+        return m_.solo_windows() && m_.drafts() >= kMtpDrafts ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
@@ -166,7 +168,7 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
-    bool document_checkpoints() const override { return m_.slots() == 1; }
+    bool document_checkpoints() const override { return m_.solo_windows(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -180,6 +182,9 @@ public:
     model::Result kv_back(int64_t positions) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    // two nodes: the worker's card is the short one, and a long read there runs in chunks half as wide beside another slot's
+    // state (Flash: 29K tokens in 35 s against 22)
+    bool prompt_room_pays(int64_t tokens) const override { return pair_h_ != nullptr && tokens >= 4096; }
     void kv_trim(int64_t positions) override;
     void kv_room_take() override;
     std::string kv_pool_line() const override;
@@ -235,12 +240,28 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+    /// On two nodes the windows run inside a piece, so it is as wide there: a narrower one copies in as many experts for fewer rows.
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// Alone it is cut as a read of one conversation would be: the pieces overlap across the calls, and a new chat waits for one.
+    int prefill_alone_min_rows() const override { return master() ? 4096 : 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+
+    // session_node_pair.cpp: two conversations on two nodes: one's window runs on the master while the worker runs the
+    // other's. Stage 0 is the master's blocks, stage 1 the exchange with the worker (on the server's second thread); the
+    // drafter is the worker's, so a window's drafts are made before the other's frame leaves.
+    bool split_pipeline_capable() const override { return pair_h_ != nullptr; }
+    bool split_pipeline_draft_on_stage1() const override { return true; }
+    bool split_pipeline_drafts_ahead() const override { return pair_h_ != nullptr; }
+    model::Result decode_batch_stage0(model::ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override;
+    model::Result decode_batch_stage1(model::ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override;
+    model::Result decode_kept(model::ModelSession* const* peers, const int* kept, int n) override;
+
+    // session_node_read.cpp: the read whose last piece said `more` does not go on now
+    void end_prompt() override;
 
     // session_node.cpp: a worker runs the master's frame `f` (its session index read) and answers it; false: the link is
     // broken (`err`)
@@ -342,6 +363,10 @@ private:
     void drop_ahead(const char* by);
     /// The conversation's cells are half moved: nothing goes on from them, here and on the other node, until a state is restored.
     void cells_lost();
+    /// This node's half of a window: the checks, the settling, the blocks, its streams on the host.
+    model::Result node_front(const model::DecodeRequest& r);
+    bool node_send(platform::NodeLink& l, const model::DecodeRequest& r, const float* rows, std::string& err);
+    static constexpr int64_t kBackAhead = 256;
     model::Result node_decode(const model::DecodeRequest& r);
     model::Result node_recv_window(platform::NodeLink& l, const model::DecodeRequest& r, bool chained);
     // --node-chain (a master, one conversation): when a window repeats earlier text, the window that would follow runs on
@@ -357,6 +382,7 @@ private:
         kernels::SamplerParams sp;
     } chain_;
     float *chain_gs_ = nullptr, *chain_gconv_ = nullptr;
+    bool chain_lone_ = false;   // the window in hand follows enough of this conversation's own (lone_window)
     int chain_wait_ = 0, chain_miss_streak_ = 0;
     uint64_t chain_sent_ = 0, chain_held_ = 0, chain_dropped_ = 0;
     uint64_t chain_why_[5] = {};   // windows not run ahead: shape, sampling, state, waiting after misses, no copy found
@@ -367,6 +393,10 @@ private:
     bool chain_take(const model::DecodeRequest& r, model::Result& res);
     void chain_drop();
     bool chain_restore(std::string& err);
+    void chain_set(bool pending) {
+        chain_.pending = pending;
+        m_.chain_owner() = pending ? this : nullptr;
+    }
     void chain_missed() {
         chain_miss_streak_ = std::min(chain_miss_streak_ + 1, 4);
         chain_wait_ = 1 << chain_miss_streak_;
@@ -384,6 +414,50 @@ private:
     model::Result restore_local(const core::ConversationKv& k, int64_t positions);
     model::Result node_draft_begin(int32_t anchor, int64_t pos, int n);
     model::Result node_draft_end(int32_t* ids, float* conf, int max_n, int& n);
+    /// Drafts asked for ahead of the other conversation's window: read off the link by whoever reads it next.
+    struct Owed {
+        bool ready = false;
+        int n = 0;
+        int32_t ids[kMaxDrafts] = {};
+        float conf[kMaxDrafts] = {};
+        model::Result res;
+    } owed_;
+    bool draft_ahead_ = false;
+    void owed_read(platform::NodeLink& l);
+    void owed_all(platform::NodeLink* l, const std::string& err);
+    /// A worker: whether its drafter can run beside a window (its experts and its buffers are all its own), its chain on the
+    /// pair's stream, and a chain's answer.
+    bool drafts_beside() const;
+    model::Result draft_beside(int32_t anchor, int64_t pos, int n);
+    model::Result draft_launch(int32_t anchor, int64_t pos, int n, bool beside);
+    bool draft_reply(platform::NodeLink& l, int max_n, std::string& err);
+    // session_node_read.cpp: a read on two nodes, and the other conversations' windows inside its passes
+    /// In scope: a window of a conversation runs with another's read open (its experts held in place, its path kept).
+    class Beside {
+    public:
+        explicit Beside(Session& s, bool on = true);
+        ~Beside();
+        Beside(const Beside&) = delete;
+        Beside& operator=(const Beside&) = delete;
+
+    private:
+        Session& s_;
+        const bool on_;
+    };
+    bool windows_beside() const;
+    void piece_log(const char* who, int rows, int64_t at, double run_ms, double wait_ms);
+    bool pauses() const;
+    bool pause(std::string& err);
+    bool serve_beside(std::string& err);
+    model::Result read_answer(platform::NodeLink& l);
+    model::Result node_prefill_beside(const int32_t* tokens, const float* embeds, int n_tokens, int64_t pos, const model::PrefillRequest* r);
+    bool read_settled(std::string& err);
+    bool node_read_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
+    const std::function<bool()>* windows_ = nullptr;   // the server's, while node_prefill runs
+    double beside_ms_ = 0, beside_sync_ms_ = 0;        // a piece: the time in its stops for windows, and waiting for the card before them
+    int beside_n_ = 0, beside_on_ = 0;                 // its stops, and the blocks launched inside a window's wait
+    void read_meanwhile(platform::NodeLink& l);
+    bool read_more_ = false;                           // the worker keeps this session's read open
     /// The streams of a node's rows at the cut go through m_.node_rows(), its row 0 at position node_at_: a master's
     /// forward writes them there, a worker's reads them from there in place of the embedding.
     void cut_rows(Work& w, int rows, int64_t pos0, bool out);
@@ -410,6 +484,10 @@ private:
 
     Mistral5Model& m_;
     const Geometry& g_;
+    const int index_;                  // among the model's sessions: names it to the other node
+    float *pair_h_ = nullptr;          // pinned [kRows][kStreams][n_embd]: a window's streams while two conversations run
+    float *cut_h_ = nullptr;           // where cut_rows puts them (null: the model's node_rows)
+    int64_t worker_backed_ = 0;        // the positions the worker said it backs
     int64_t node_at_ = 0;
     int node_bytes_ = 4;   // of a value of the rows at the cut: 2 while a prompt chunk's cross
     bool draft_sent_ = false;
@@ -432,6 +510,13 @@ private:
     bool pf_failed_ = false;
     model::Result node_step(int64_t pos0, int rows, int bytes);   // session_node_prompt.cpp, as the two below and node_prefill
     bool node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err);
+    /// A master: a read alone left open for its next part: where it started and ends now, the tokens it was opened for behind that, the
+    /// pieces the worker has not answered.
+    struct Ahead {
+        int64_t pos = 0, end = 0;
+        int rest = 0, owed = 0;
+    } pf_ahead_;
+    bool read_closed(std::string& err);
     bool node_step_answer(platform::NodeLink& l, std::string& err);
     int pf_n_ = 0;
     bool pf_windows_ = false;

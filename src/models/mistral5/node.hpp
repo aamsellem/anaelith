@@ -8,7 +8,8 @@
 //   kNodePrefill -> kNodeAck          a prompt read opens: NodePrefill, its tokens (none for a picture)
 //   kNodeStep -> kNodeAck             a piece of it: NodeStep, the streams of its rows. The worker receives a piece while it runs
 //                                     the one before, and answers that one then: the master is two answers behind at most
-//   kNodePrefillEnd -> kNodeAck       the read ends: NodeStep (rows: the tokens read)
+//   kNodePrefillEnd -> kNodeAck       the read ends: NodeStep (rows: the tokens read; whole: the conversation goes on from them)
+//   kNodeReadOpen, Step, End          the same read beside other conversations' windows: a piece is answered once it has run
 //   kNodeDraftBegin                   the drafter's chain: NodeDraft (no answer)
 //   kNodeDraftEnd -> kNodeDraftReply  its drafts: NodeDraft (n: the most wanted) -> NodeDraftReply, ids, confidences
 //   kNodeCall -> kNodeCallReply       the head's other calls and the cells': NodeCall, its payload -> NodeCallReply, floats
@@ -41,10 +42,14 @@ enum : uint16_t {
     kNodeCallReply,
     kNodeChainDrop,   // a window run ahead that the server did not ask for: int64 its position (no answer)
     kNodeStop,        // int32 the session (no answer)
+    kNodeReadOpen,    // a read beside other conversations' windows (session_node_read.cpp): NodePrefill, its tokens -> kNodeAck
+    kNodeReadStep,    // a piece of it: NodeReadStep, its streams -> kNodeAck, once the piece has run
+    kNodeReadEnd,     // it stops before its last piece: NodeReadStep -> kNodeAck
 };
 /// The frames' version, in both hellos: nodes of different builds refuse each other. 2: conversations changed in their middle, kNodeStop.
 /// 3: a prompt's pieces in BF16, one on its way while the one before runs.
-inline constexpr int kNodeProtocol = 3;
+/// 4: two conversations at once.
+inline constexpr int kNodeProtocol = 4;
 
 struct NodeDecode {
     int32_t session, n_tokens;
@@ -71,14 +76,21 @@ struct NodePrefill {
 struct NodeStep {
     int32_t session, rows;
     int64_t pos0;
-    int32_t bytes, pad;   // of a value of its streams: 4 (floats), or 2 (BF16, a prompt chunk's)
+    int32_t bytes;   // of a value of its streams: 4 (floats), or 2 (BF16, a prompt chunk's)
+    int32_t whole;   // kNodePrefillEnd: the conversation goes on from these rows, fewer than the read was opened for
+};
+struct NodeReadStep {
+    int32_t session, rows;
+    int64_t pos0;
+    int32_t last, more;   // last: the read ends with this piece (no kNodeReadEnd); more: another part of the prompt follows it
+    int32_t bytes, pad;   // as NodeStep's
 };
 struct NodeAck {
     int32_t status, msg_bytes;   // the message follows
     float ms, pad;
 };
 struct NodeDraft {
-    int32_t session, anchor, n, pad;
+    int32_t session, anchor, n, ahead;   // ahead: another conversation's window follows, the drafts are made beside it
     int64_t pos;
 };
 struct NodeDraftReply {
@@ -103,6 +115,7 @@ enum : int32_t {
     kNodeCallCellsIn,         // pos, a: positions, their cells' bytes follow
     kNodeCallHold,            // a: the prompt path stays open between short reads (no answer)
     kNodeCallLost,            // the conversation's cells are half moved: nothing goes on from them until a state is restored (no answer)
+    kNodeCallReadOver,        // the read whose last piece said `more` does not go on now (no answer)
 };
 struct NodeMove {
     int64_t from, to, n;

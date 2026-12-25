@@ -410,7 +410,17 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
-            bool failed = false;
+            bool failed = false, inside = false;   // `inside`: the read let the windows run in the piece
+            auto windows_from = Clock::now();
+            const std::function<bool()> windows = [&] {
+                inside = true;
+                failed = !prompt_decode_windows(windows_from, [&] { return rt_.read_window_ready(); }, [&] { return rt_.next_batch_window(); }) ||
+                         !rt_.drain_split_pipeline();
+                basalt::core::progress_beat();
+                windows_from = Clock::now();
+                return !failed;
+            };
+            if (pr.between) pr.windows = &windows;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
@@ -433,7 +443,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 const bool past_lagged_ck = ck_to >= 0 && ck_to < to && at >= ck_to;
                 if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
-                if (r.ok() && at < text_end && !beside) {
+                if (r.ok() && at < text_end && !beside && !inside) {
                     mark_first_phase(FirstTokenTiming::Other);
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;

@@ -85,7 +85,8 @@ std::string Mistral5Model::node_hello(const char* role) const {
                                                   : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
     return "basalt node " + std::to_string(kNodeProtocol) + " mistral5 " + role + " pack=" + pack + " blocks=" + std::to_string(full_blocks_) +
            " cut=" + std::to_string(cut_moe_) + " n_embd=" + std::to_string(pack_.geo.n_embd) + " context=" + std::to_string(ctx_) +
-           " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_);
+           " drafts=" + std::to_string(drafts_) + " lookup=" + std::to_string(lookup_rows_) +
+           (slots_ > 1 ? " slots=" + std::to_string(slots_) : "");
 }
 
 platform::NodeLink* Mistral5Model::node_link(std::string& err) const {
@@ -157,17 +158,30 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
         }
         basalt::log::info("basalt node", "worker: serving %s", link->peer().c_str());
         for (auto& s : sessions) static_cast<Session*>(s.get())->node_opened();
-        uint64_t frames = 0;
+        node_pair_.sessions = &sessions;
+        node_pair_.link = link.get();
+        node_pair_.open = nullptr;
+        node_pair_.left = false;
+        uint64_t frames = 0, windows = 0;
+        double waited = 0;   // between a frame's end and the next one's arrival, while windows follow each other
         for (;;) {
             platform::LinkFrame f;
-            if (!link->recv_head(f, lerr)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool left = std::exchange(node_pair_.left, false);   // met inside a pass, its index read
+            if (left) f = node_pair_.left_head;
+            else if (!link->recv_head(f, lerr)) {
                 basalt::log::warn("basalt node", "worker: %s (after %llu frames)", lerr.c_str(), (unsigned long long) frames);
                 break;
             }
             if (f.type == kNodeBye) break;
-            int32_t index = 0;   // every frame's payload starts with its session's index
+            if (const double ms = ms_since(t0); ms < 100) waited += ms;
+            if (f.type == kNodeDecode && ++windows % 2000 == 0) {
+                basalt::log::info("basalt node", "worker: %.2f ms a window without work over the last 2000", waited / 2000);
+                waited = 0;
+            }
+            int32_t index = left ? node_pair_.left_index : 0;   // every frame's payload starts with its session's index
             std::string err;
-            if (f.bytes < sizeof index || !link->recv_body(&index, sizeof index, lerr) || index < 0 || index >= (int) sessions.size()) {
+            if (f.bytes < sizeof index || (!left && !link->recv_body(&index, sizeof index, lerr)) || index < 0 || index >= (int) sessions.size()) {
                 basalt::log::error("basalt node", "worker: a frame that is not this run's, closing");
                 break;
             }
@@ -185,15 +199,22 @@ int Mistral5Model::node_serve(std::vector<std::unique_ptr<model::ModelSession>>&
 // ---- the master's session: its calls through the link
 
 void Session::drop_ahead(const char* by) {
-    if (!chain_.pending) return;
-    if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", by);
-    chain_drop();
+    Session* const s = m_.chain_owner();
+    if (!s) return;
+    if (s->chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", by);
+    s->chain_drop();
 }
 
 platform::NodeLink* Session::link(std::string& err) {
-    drop_ahead(__func__);   // anything else the server asks: the window run ahead goes
+    drop_ahead(__func__);   // anything else the server asks, of any conversation: the window run ahead goes
+    if (Session* s = m_.node_pair().ahead)   // and a read left open for its next part ends where it is
+        if (std::string e; !s->read_closed(e)) {
+            if (s == this) return err = e, nullptr;
+            basalt::log::warn("basalt node", "a read left open: %s", e.c_str());
+        }
     platform::NodeLink* l = m_.node_link(err);
     if (!l) err = "mistral5: " + err;
+    if (l && m_.node_pair().reader == this && !read_settled(err)) return nullptr;
     return l;
 }
 
@@ -201,16 +222,30 @@ platform::NodeLink* Session::link(std::string& err) {
 // draw over the link. The window's rows on this side settle as the worker's do: by the next call's position.
 model::Result Session::node_decode(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
+    const bool reading = pair_h_ && windows_beside();   // another conversation's read has the common rows, and pauses for one window at a time
+    chain_lone_ = m_.lone_window(reading ? nullptr : this);
     if (chain_.pending) {   // a window run ahead is out: its answer when it is this one (dropped otherwise)
         model::Result res;
         if (chain_take(r, res)) return res;
     }
+    std::string err;
+    platform::NodeLink* l = link(err);
+    if (!l) return {model::Status::Error, err};
+    if (reading && r.n_tokens > kRows) return {model::Status::Error, "mistral5: a window beside a read holds at most " + std::to_string(kRows) + " rows"};
+    cut_h_ = reading ? pair_h_ : nullptr;
+    const model::Result front = node_front(r);
+    cut_h_ = nullptr;
+    if (!front.ok()) return front;
+    if (!node_send(*l, r, reading ? pair_h_ : reinterpret_cast<const float*>(m_.node_rows()), err)) return {model::Status::Error, "mistral5: the link: " + err};
+    chain_try(r);   // the window after it, when it copies earlier text, leaves before this one's answer is read
+    return node_recv_window(*l, r, false);
+}
+
+model::Result Session::node_front(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
-    platform::NodeLink* l = link(err);
-    if (!l) return {model::Status::Error, err};
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = true;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
@@ -225,18 +260,19 @@ model::Result Session::node_decode(const model::DecodeRequest& r) {
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
     front_ms_ += ms_since(t0c);
-    const int E = g_.n_embd;
-    const NodeDecode h{0, r.n_tokens, r.pos, r.row_tokens != nullptr, r.next_token != nullptr, r.logits != nullptr, r.sampling != nullptr,
+    return {};
+}
+
+bool Session::node_send(platform::NodeLink& l, const model::DecodeRequest& r, const float* rows, std::string& err) {
+    const NodeDecode h{index_, r.n_tokens, r.pos, r.row_tokens != nullptr, r.next_token != nullptr, r.logits != nullptr, r.sampling != nullptr,
                        r.history != nullptr ? r.history_len : 0, 0};
     const platform::LinkPart parts[5] = {
         {&h, sizeof h},
         {r.tokens, (size_t) r.n_tokens * 4},
         {r.sampling, r.sampling ? sizeof(kernels::SamplerParams) : 0},
         {r.history, r.history ? (size_t) r.n_tokens * r.history_len * 4 : 0},
-        {m_.node_rows(), (size_t) r.n_tokens * kStreams * E * 4}};
-    if (!l->send_parts(kNodeDecode, parts, 5, err)) return {model::Status::Error, "mistral5: the link: " + err};
-    chain_try(r);   // the window after it, when it copies earlier text, leaves before this one's answer is read
-    return node_recv_window(*l, r, false);
+        {rows, (size_t) r.n_tokens * kStreams * g_.n_embd * 4}};
+    return l.send_parts(kNodeDecode, parts, 5, err);
 }
 
 // A window's answer: its picks into r (the first r.n_tokens of them: a window run ahead may hold more rows than the
@@ -246,7 +282,8 @@ model::Result Session::node_recv_window(platform::NodeLink& l, const model::Deco
     std::string err;
     platform::LinkFrame f;
     NodeDecodeReply rep{};
-    if (!wait_frame(l, kNodeDecodeReply, f, err) || f.bytes < sizeof rep || !l.recv_body(&rep, sizeof rep, err))
+    read_meanwhile(l);
+    if (!wait_frame(l, kNodeDecodeReply, f, err, &m_.node_pair().acks) || f.bytes < sizeof rep || !l.recv_body(&rep, sizeof rep, err))
         return {model::Status::Error, "mistral5: the link: " + err};
     if (rep.status != (int32_t) model::Status::Ok) {
         std::string msg((size_t) rep.msg_bytes, '\0');
@@ -257,6 +294,7 @@ model::Result Session::node_recv_window(platform::NodeLink& l, const model::Deco
         win_rows_ = 0;
         win_pos_ = r.pos;
         stale_ = false;
+        worker_backed_ = 0;   // asked again before the next window
         return status_of(rep.status, msg);
     }
     std::vector<int32_t> picks((size_t) rep.n_picks);
@@ -323,7 +361,7 @@ bool Session::chain_same_sampling(const kernels::SamplerParams* sp) const {
 // After window `r` left for the worker (its rows recorded here, not settled): when it repeats earlier text, the window
 // that would follow, run here on the state `r` leaves when all its rows stay, and sent chained.
 bool Session::chain_try(const model::DecodeRequest& r) {
-    if (!chain_.on || chain_.pending) return false;
+    if (!chain_.on || chain_.pending || !chain_lone_) return false;
     if (!r.row_tokens || r.logits || (r.history != nullptr && r.history_len > 0) || r.n_tokens < kChainRows || r.n_tokens > kRows)
         return ++chain_why_[0], false;
     const kernels::SamplerParams* sp = r.sampling;
@@ -374,7 +412,7 @@ bool Session::chain_try(const model::DecodeRequest& r) {
         chain_.sp = *sp;
         chain_.sp.counter += (uint64_t) r.n_tokens;   // every row of `r` kept: its draws are spent
     }
-    const NodeDecode h{0, k, p, 1, r.next_token != nullptr, 0, sp != nullptr, 0, 1};
+    const NodeDecode h{index_, k, p, 1, r.next_token != nullptr, 0, sp != nullptr, 0, 1};
     const platform::LinkPart parts[5] = {
         {&h, sizeof h},
         {chain_.tok, (size_t) k * 4},
@@ -386,7 +424,7 @@ bool Session::chain_try(const model::DecodeRequest& r) {
         chain_.on = false;
         return false;
     }
-    chain_.pending = true;
+    chain_set(true);
     ++chain_sent_;
     return true;
 }
@@ -410,7 +448,7 @@ bool Session::chain_restore(std::string& err) {
 // The window run ahead is not the one asked for: its answer leaves the link, and the two nodes' states are put back.
 void Session::chain_drop() {
     if (!chain_.pending) return;
-    chain_.pending = false;
+    chain_set(false);
     ++chain_dropped_;
     chain_missed();
     std::string err;
@@ -418,7 +456,7 @@ void Session::chain_drop() {
     platform::LinkFrame f;
     NodeDecodeReply rep{};
     bool ran = false;
-    if (l && wait_frame(*l, kNodeDecodeReply, f, err) && f.bytes >= sizeof rep && l->recv_body(&rep, sizeof rep, err)) {
+    if (l && wait_frame(*l, kNodeDecodeReply, f, err, &m_.node_pair().acks) && f.bytes >= sizeof rep && l->recv_body(&rep, sizeof rep, err)) {
         char sink[4096];
         for (size_t left = (size_t) f.bytes - sizeof rep; l && left > 0;) {   // its picks and any text: not wanted
             const size_t n = std::min(left, sizeof sink);
@@ -435,7 +473,7 @@ void Session::chain_drop() {
         return;
     }
     if (ran) {   // every row of the window before stayed (the worker's test): this node keeps them, both drop the window
-        const NodeChainDrop d{0, 0, chain_.pos};
+        const NodeChainDrop d{index_, 0, chain_.pos};
         const platform::LinkPart part{&d, sizeof d};
         if (!l->send_parts(kNodeChainDrop, &part, 1, err)) stale_ = true;
         win_rows_ = 0;
@@ -468,7 +506,7 @@ bool Session::chain_take(const model::DecodeRequest& r, model::Result& res) {
         chain_drop();
         return false;
     }
-    chain_.pending = false;
+    chain_set(false);
     ++chain_held_;
     chain_miss_streak_ = 0;
     hist_.resize((size_t) (r.pos + r.n_tokens));   // the server's window: the first rows of the one run ahead
@@ -485,7 +523,7 @@ bool Session::chain_take(const model::DecodeRequest& r, model::Result& res) {
     res = node_recv_window(*l, r, true);
     if (verify && res.ok() && r.row_tokens) {   // debug: the same window run as asked, its picks against the chained ones
         std::vector<int32_t> got(r.row_tokens, r.row_tokens + r.n_tokens);
-        const NodeChainDrop d{0, 0, chain_.pos};
+        const NodeChainDrop d{index_, 0, chain_.pos};
         const platform::LinkPart part{&d, sizeof d};
         if (!l->send_parts(kNodeChainDrop, &part, 1, err)) return true;
         win_rows_ = 0;
@@ -509,6 +547,7 @@ bool Session::chain_take(const model::DecodeRequest& r, model::Result& res) {
 // One of the head's or the cells' calls: the reply's floats to `out` (at most `out_n`), its token and value when given.
 model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* payload, size_t n_payload, void* out, uint64_t out_bytes,
                                  int32_t* token, int64_t* value, bool answer, std::vector<uint8_t>* out_vec) {
+    const std::lock_guard<std::recursive_mutex> turn(m_.link_mu());
     std::string err;
     platform::NodeLink* l = link(err);
     if (!l) return {model::Status::Error, err};
@@ -519,7 +558,7 @@ model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* pa
     if (!answer) return {};
     platform::LinkFrame f;
     NodeCallReply rep{};
-    if (!wait_frame(*l, kNodeCallReply, f, err) || f.bytes < sizeof rep || !l->recv_body(&rep, sizeof rep, err))
+    if (!wait_frame(*l, kNodeCallReply, f, err, &m_.node_pair().acks) || f.bytes < sizeof rep || !l->recv_body(&rep, sizeof rep, err))
         return {model::Status::Error, "mistral5: the link: " + err};
     if (out_vec) {
         out_vec->resize((size_t) rep.bytes);
@@ -535,39 +574,6 @@ model::Result Session::node_call(const NodeCall& c, const platform::LinkPart* pa
     return status_of(rep.status, msg);
 }
 
-model::Result Session::node_draft_begin(int32_t anchor, int64_t pos, int n) {
-    draft_sent_ = false;
-    if (m_.drafts() == 0) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
-    std::string err;
-    platform::NodeLink* l = link(err);
-    if (!l) return {model::Status::Error, err};
-    const NodeDraft d{0, anchor, n, 0, pos};
-    if (!l->send(kNodeDraftBegin, &d, sizeof d, err)) return {model::Status::Error, "mistral5: the link: " + err};
-    draft_sent_ = true;
-    return {};
-}
-
-model::Result Session::node_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
-    n = 0;
-    if (m_.drafts() == 0) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
-    if (!draft_sent_) return {};
-    draft_sent_ = false;
-    std::string err;
-    platform::NodeLink* l = link(err);
-    if (!l) return {model::Status::Error, err};
-    const NodeDraft d{0, 0, max_n, 0, 0};
-    platform::LinkFrame f;
-    NodeDraftReply rep{};
-    if (!l->send(kNodeDraftEnd, &d, sizeof d, err) || !wait_frame(*l, kNodeDraftReply, f, err) || f.bytes < sizeof rep ||
-        !l->recv_body(&rep, sizeof rep, err))
-        return {model::Status::Error, "mistral5: the link: " + err};
-    if (rep.n < 0 || rep.n > max_n || f.bytes != sizeof rep + (size_t) rep.n * 8) return {model::Status::Error, "mistral5: a malformed draft answer"};
-    if (rep.n > 0 && (!l->recv_body(ids, (size_t) rep.n * 4, err) || !l->recv_body(conf, (size_t) rep.n * 4, err)))
-        return {model::Status::Error, "mistral5: the link: " + err};
-    n = rep.n;
-    return status_of(rep.status, rep.status == (int32_t) model::Status::Ok ? "" : "mistral5: the worker's drafter failed");
-}
-
 // ---- the worker's session: the master's frames run on this node's blocks
 
 bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, std::string& err) {
@@ -575,6 +581,12 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     const int E = g_.n_embd, V = g_.n_vocab;
     const auto body = [&](void* dst, size_t bytes) { return bytes == 0 || l.recv_body(dst, bytes, err); };
     if (pf_run_.valid() && f.type != kNodeStep && f.type != kNodePrefillEnd && f.type != kNodeStop) pf_run_.get();   // a read whose master went away
+    // another conversation's read is open: this one's windows leave the experts as its next pass needs them
+    const bool piece = f.type == kNodeReadOpen || f.type == kNodeReadStep;
+    if (m_.node_pair().open == this && !piece) m_.node_pair().open = nullptr;
+    const Beside beside(*this, m_.node_pair().open != nullptr && m_.node_pair().open != this && !piece);
+    // drafts made beside this window answer first (session_node_pair.cpp); any other frame waits for them
+    if (f.type != kNodeDecode && !m_.node_pair().drafts_out(err)) return false;
     switch (f.type) {
     case kNodeDecode: {
         NodeDecode h{};
@@ -586,11 +598,18 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             err = "a malformed window";
             return false;
         }
+        // beside another conversation's read, whose pieces use the common rows: rows of the windows' own
+        const bool apart = m_.node_pair().beside > 0;
+        if (apart && h.n_tokens > kRows) {
+            err = "a window of " + std::to_string(h.n_tokens) + " rows beside a read";
+            return false;
+        }
+        float* const rows_h = apart ? m_.node_pair().rows : reinterpret_cast<float*>(m_.node_rows());
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<int32_t> tokens((size_t) h.n_tokens), hist((size_t) h.n_tokens * h.hist_len), picks((size_t) h.n_tokens);
         kernels::SamplerParams sp;
         if (!body(tokens.data(), tokens.size() * 4) || (h.has_sampling && !body(&sp, sizeof sp)) || !body(hist.data(), hist.size() * 4) ||
-            !body(m_.node_rows(), (size_t) h.n_tokens * kStreams * E * 4))
+            !body(rows_h, (size_t) h.n_tokens * kStreams * E * 4))
             return false;
         if (h.chained) {   // a window run ahead: only after every draft of the window before stayed and its last pick is
                            // this window's first token (the master's state stands there), else skipped, nothing changed
@@ -602,7 +621,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
                 NodeDecodeReply rep{};
                 rep.status = kNodeChainSkipped;
                 const platform::LinkPart part{&rep, sizeof rep};
-                return l.send_parts(kNodeDecodeReply, &part, 1, err);
+                return m_.node_pair().drafts_out(err) && l.send_parts(kNodeDecodeReply, &part, 1, err);
             }
         }
         // the master's device pointers mean nothing here: what a draw reads of the device is this session's own
@@ -622,7 +641,9 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         r.history_len = h.hist_len;
         node_at_ = h.pos;
         node_bytes_ = 4;
+        cut_h_ = apart ? rows_h : nullptr;
         const model::Result res = decode_window(r);
+        cut_h_ = nullptr;
         NodeDecodeReply rep{};
         rep.status = (int32_t) res.status;
         rep.worker_ms = (float) ms_since(t0);
@@ -630,7 +651,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             last_pos_ = -1;
             rep.msg_bytes = (int32_t) res.message.size();
             const platform::LinkPart parts[2] = {{&rep, sizeof rep}, {res.message.data(), res.message.size()}};
-            return l.send_parts(kNodeDecodeReply, parts, 2, err);
+            return m_.node_pair().drafts_out(err) && l.send_parts(kNodeDecodeReply, parts, 2, err);
         }
         if (h.want_rows) {   // what a chained window must follow
             last_pos_ = h.pos;
@@ -643,7 +664,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         rep.n_picks = (int32_t) picks.size();
         rep.has_logits = h.want_logits;
         const platform::LinkPart parts[3] = {{&rep, sizeof rep}, {picks.data(), picks.size() * 4}, {logits.data(), logits.size() * 4}};
-        return l.send_parts(kNodeDecodeReply, parts, 3, err);
+        return m_.node_pair().drafts_out(err) && l.send_parts(kNodeDecodeReply, parts, 3, err);
     }
     case kNodeChainDrop: {   // the master drops the window run ahead it chained: its rows here go (every row before stayed)
         NodeChainDrop d{};
@@ -664,11 +685,14 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     case kNodeStep:
     case kNodeStop:
     case kNodePrefillEnd: return node_prompt_frame(l, f, err);
+    case kNodeReadOpen:
+    case kNodeReadStep:
+    case kNodeReadEnd: return node_read_frame(l, f, err);
     case kNodeDraftBegin: {
         NodeDraft h{};
         const size_t hb = sizeof h - 4;
         if (rest != hb || !body((char*) &h + 4, hb)) return false;
-        draft_status_ = draft_begin(h.anchor, h.pos, h.n);
+        draft_status_ = h.ahead && drafts_beside() ? draft_beside(h.anchor, h.pos, h.n) : draft_begin(h.anchor, h.pos, h.n);
         return true;
     }
     case kNodeDraftEnd: {
@@ -676,16 +700,14 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         const size_t hb = sizeof h - 4;
         if (rest != hb || !body((char*) &h + 4, hb)) return false;
         const int max_n = std::clamp(h.n, 0, kMaxDrafts);
-        int32_t ids[kMaxDrafts] = {};
-        float conf[kMaxDrafts] = {};
-        int n = 0;
-        model::Result res = draft_status_;
-        if (res.ok()) res = draft_end(ids, conf, max_n, n, DraftNeed{});
-        if (!res.ok()) n = 0;
-        draft_status_ = {};
-        const NodeDraftReply rep{(int32_t) res.status, n};
-        const platform::LinkPart parts[3] = {{&rep, sizeof rep}, {ids, (size_t) n * 4}, {conf, (size_t) n * 4}};
-        return l.send_parts(kNodeDraftReply, parts, 3, err);
+        if (h.ahead && drafts_beside()) {   // the other conversation's window is the next frame: it runs while the drafts come
+            m_.node_pair().drafts = std::thread([this, &l, max_n] {
+                cudaSetDevice(m_.device());
+                if (std::string e; !draft_reply(l, max_n, e)) m_.node_pair().drafts_err = e;
+            });
+            return true;
+        }
+        return draft_reply(l, max_n, err);
     }
     case kNodeCall: {
         NodeCall c{};
@@ -733,6 +755,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
             break;
         case kNodeCallKvBack: res = kv_back(c.pos); break;
         case kNodeCallKvTrim: kv_trim(c.pos); return true;   // no answer
+        case kNodeCallReadOver: return true;                 // (nor here: any frame of the reader's but a piece ends its read, above)
         case kNodeCallLowMemory: res = set_low_memory(c.a != 0, value); break;
         case kNodeCallRunningBytes: value = (int64_t) running_bytes(), token = (int32_t) cs_; break;
         case kNodeCallHold: hold_prompt(c.a != 0); return true;   // no answer

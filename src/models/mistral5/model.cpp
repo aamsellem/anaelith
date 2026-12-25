@@ -69,6 +69,11 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 
 }  // namespace
 
+bool node_run() {
+    const char* role = std::getenv("BASALT_NODE_ROLE");
+    return role != nullptr && *role != '\0';
+}
+
 int mtp_draft_count(int spec, int depth) {
     const char* v = std::getenv("BASALT_MTP_DRAFTS");
     const int asked = v != nullptr && *v ? std::atoi(v) : 0;
@@ -79,12 +84,13 @@ int mtp_draft_count(int spec, int depth) {
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
     Sizing z;
     z.slots = std::max(1, req.sessions);
-    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
-    if (z.slots == 1 && drafts >= kMtpDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+    const bool solo = z.slots == 1 || node_run();   // every window is one conversation's
+    z.batch_rows = !solo ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
+    if (solo && !node_run() && drafts >= kMtpDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+    if (context > kDefaultContext && solo && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
         !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
@@ -398,7 +404,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
     if (node_role_ != 0 && req.gpus.cards.size() > 1) return fail("a node of a two-node run holds one card");
-    if (node_role_ != 0 && req.sessions > 1) return fail("a two-node run serves one conversation at a time (--max-running 1)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -563,7 +568,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
-    if (slots_ > 1) lookup_rows_ = 0;   // the longer copies are measured on one slot; batch windows keep the MTP window's rows
+    if (batch_rows_ > 0) lookup_rows_ = 0;   // the longer copies are measured on one slot; batch windows keep the MTP window's rows
     verify_rows_ = sz.verify_rows;
     kv_pool_.pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
@@ -689,7 +694,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    if (batch_rows_ == 0 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
@@ -708,7 +713,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 }
 
 bool Mistral5Model::pack_paired_downs(std::string& err) {
-    if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
+    if (batch_rows_ > 0) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
         if (!m.w || m.bits != 8 || !kernels::native_mxfp8_pairs_fit((int) m.K, (int) m.rows)) return false;
@@ -801,8 +806,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                           node_role_ == 1 ? 0 : cut_moe_, node_role_ == 1 ? cut_moe_ - 1 : full_moe_ - 1,
                           node_role_ == 1 ? ", the embedding and the server" : ", the head, the sampling and the drafter");
     }
+    if (node_role_ == 2 && slots_ > 1 && !node_pair_.init((size_t) kRows * kStreams * pack_.geo.n_embd * 4, err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
-        auto s = make_session(*this, err);
+        auto s = make_session(*this, err, i);
         if (!s) return {model::Status::Error, "mistral5: " + err};
         sessions.push_back(std::move(s));
     }

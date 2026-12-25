@@ -264,6 +264,16 @@ int main() {
         }
         r2.join();
         check(all && werr.empty() && m->counts().pings_out > mc.pings_out, "frames and pings interleave without mixing");
+        {
+            // looking for a frame: pings are not one, and what is there stays for recv_head
+            const bool none = !w->readable(300000);
+            const uint8_t one = 9;
+            const bool there = m->send(10, &one, 1, e) && w->readable(1000000) && w->readable(0);
+            LinkFrame g2;
+            uint8_t v = 0;
+            check(none && there && w->recv_head(g2, werr) && g2.type == 10 && w->recv_body(&v, 1, werr) && v == 9 && !w->readable(0),
+                  "a node that looks for a frame passes over the pings");
+        }
         // a look at what comes: a ping is nothing, a frame is named and stays, the link's end is a thing to read
         uint16_t type = 9;
         const uint64_t before = m->counts().pings_out;

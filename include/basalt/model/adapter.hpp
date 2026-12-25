@@ -184,6 +184,9 @@ struct PrefillRequest : PrefillCallbacks {
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
+    /// With `between`: runs the other sessions' windows that are due and returns (false: one failed, the read stops). A model
+    /// whose pieces are long may call it inside one, on this thread, where a window finds its scratch and the experts free.
+    const std::function<bool()>* windows = nullptr;
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
@@ -267,6 +270,9 @@ public:
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// With the drafter on card 1: true when draft_batch only asks for the drafts once the next microbatch's stage 0 is in, so
+    /// that they are made while its stage 1 runs and draft_end collects them meanwhile.
+    virtual bool split_pipeline_drafts_ahead() const { return false; }
     /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
     /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
     virtual bool split_pipeline_overlap_check() const { return false; }
@@ -582,6 +588,9 @@ public:
     /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
     /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
     virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
+    /// True: a read of `tokens` tokens gains more from that room than an idle conversation's move out and back costs, however short
+    /// a time it has been idle.
+    virtual bool prompt_room_pays(int64_t tokens) const { (void) tokens; return false; }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below

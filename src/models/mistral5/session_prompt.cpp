@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <functional>
 
 namespace basalt::models::mistral5 {
 
@@ -46,7 +48,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (prompt_->routed()) rows = std::min(rows, R);   // a chunk at a time: nothing is copied in for more than one
     const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
     rows = std::min(rows, S * R);
-    const bool by_block = S > 1;   // where several chunks share a layer's experts; body() looks for a stop inside a lone chunk (two nodes)
+    const bool stops = pauses();   // two nodes: other conversations' windows between the blocks
+    const bool by_block = S > 1 || stops;   // several chunks share a layer's experts; body() looks for a stop inside a lone chunk (two nodes)
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
@@ -68,7 +71,35 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         halted_ = false;
         if (!by_block) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, kVheadNone, pos0 + rows);
         bool stopped = halted_;
-        for (int bi = 0; by_block && bi < (int) m_.blocks().size(); ++bi) {
+        int bi = 0;   // the next block to launch
+        const int blocks = (int) m_.blocks().size();
+        const auto block = [&] {
+            for (int s = 0; s < S; ++s) {
+                prompt_->use(s);
+                prompt_->hold(s + 1 < S);
+                if (fd_.on) feat_row0_ = (int) (at(s) - fd_.pos0);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, kVheadNone, at(s) + n_of(s));
+            }
+            ++bi;
+        };
+        std::exception_ptr thrown;   // by a block launched inside a window's wait
+        struct ReadOn {
+            std::function<bool()>& f;
+            ~ReadOn() { f = nullptr; }
+        } read_on{m_.node_pair().read_on};
+        if (stops && master())
+            read_on.f = [&] {   // one block at a time: the window that comes next waits for it on the stream
+                if (thrown || bi >= blocks || cudaStreamQuery(stream_) != cudaSuccess) return false;
+                try {
+                    block();
+                } catch (...) {
+                    thrown = std::current_exception();
+                    return false;
+                }
+                ++beside_on_;
+                return true;
+            };
+        while (by_block && bi < blocks) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
@@ -79,12 +110,16 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     break;
                 }
             }
-            for (int s = 0; s < S; ++s) {
-                prompt_->use(s);
-                prompt_->hold(s + 1 < S);
-                if (fd_.on) feat_row0_ = (int) (at(s) - fd_.pos0);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, kVheadNone, at(s) + n_of(s));
+            if (stops && bi > 0) {
+                const bool ok = pause(err);
+                if (thrown) std::rethrow_exception(thrown);
+                if (!ok) {
+                    prompt_->hold(false);
+                    return false;
+                }
+                if (bi >= blocks) break;
             }
+            block();
         }
         prompt_->hold(false);
         if (stopped) {   // the next layers' copies may still be on their way to the staging: close the path
@@ -143,7 +178,7 @@ bool Session::prompt_end(std::string& err) {
         const char* e = std::getenv("BASALT_PROMPT_KEEP");
         return e != nullptr && *e == '1';
     }();
-    return keep || hold_prompt_ || prompt_->end(stream_, err);
+    return keep || hold_prompt_ || windows_beside() || prompt_->end(stream_, err);
 }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
@@ -171,6 +206,12 @@ int Session::windows_to() const {
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (tokens <= chunk_from() || prompt_->began()) return 0;
+    if (prompt_room_pays(tokens)) {   // what the other slots back here, and as much again on the worker
+        const std::lock_guard<std::mutex> lk(m_.kv_pool().mu);
+        const core::KvPool& p = m_.kv_pool().pool;
+        const uint64_t all = p.budget() - p.free();
+        if (all > pk_.backing()) return all - pk_.backing();
+    }
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();

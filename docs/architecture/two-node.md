@@ -365,10 +365,10 @@ the master, 426 on the worker.
   chain, the head's other calls (a bias, a draw again under a mask, log probabilities, logits), the cells' growth and trim.
 - A checkpoint's running state has the worker's half (its DeltaProduct states, the drafter's last row) in its head bytes; a
   parked conversation has the worker's cells as a second image.
-- One conversation at a time (`--max-running 1`); a worker runs as the engine alone (`basalt --serve`), not under the
-  Python server.
+- A worker runs as the engine alone (`basalt --serve`), not under the Python server. `--max-running` (1 unless said) must be the
+  same on both nodes: the hellos compare it. More than one: "Two conversations" below.
 - A prompt that changed in its middle keeps the rest on both nodes ([changed prompts](changed-prompts.md)): `kNodeCallCellsMove`,
-  `CellsOut`, `CellsIn`, `Hold` and `Lost` beside the state's calls. The hellos carry the frames' version (`kNodeProtocol`, 3): a node of
+  `CellsOut`, `CellsIn`, `Hold` and `Lost` beside the state's calls. The hellos carry the frames' version (`kNodeProtocol`, 4): a node of
   an older build is refused at the first contact, so both are updated together.
 - A read that is no longer wanted ends within a few layers: the master looks between its blocks and while it waits for the worker, and
   sends `kNodeStop`, which the worker looks for between its own (`NodeLink::ready`).
@@ -456,6 +456,50 @@ Flash EXL3, code and text edits (the same text, md5 checked), `--spec 16`:
 | route prior 1 | 162 to 188 | 203 to 279 |
 
 445 of 457 windows run ahead were taken. Ordinary decoding is unchanged (Space Invaders 50.7 tokens/s with it on, 48.5 off).
+
+### Mistral 5 on two nodes: two conversations
+
+With `--max-running 2` on both nodes the server's split pipeline runs over the link (`session_node_pair.cpp`): a window's stage 0
+is the master's blocks, its stage 1 the exchange with the worker, on a thread of its own, so one conversation's window is on the
+master while the other's is on the worker. Every frame names its session, and each node keeps the two sessions' cells, kept states,
+records and sampling apart; a window is never shared. The drafts of a window are asked for before the other conversation's window
+leaves and made beside it on a second stream. A conversation alone runs as with one slot, windows run ahead included.
+
+A long read (`session_node_read.cpp`) takes seconds a piece on each node. Beside a running conversation both nodes stop between two
+blocks of a pass:
+
+- the master runs the windows that are due (`PrefillRequest::windows`, the server's), at most half as long as it has read since the
+  last stop, and goes on running them while it waits for the worker's answer to a piece;
+- the worker looks for the other conversation's frames, runs them, and waits a little for the next one within the same share. A
+  frame that opens another read waits for the pass's end.
+
+The pass's tables point into the expert tier, so these windows leave it alone (`TierExperts::hold`): they read the experts on the
+card where the read left them, the pool computes the others, nothing is learned, promoted or refilled, and the prompt path stays
+open. Their streams have rows of their own on both nodes. While a window waits for the worker, who may be inside
+a block of its own, the master launches the read's next blocks (`Session::read_meanwhile`). A piece's last answer is read at the next
+piece (`NodeReadStep::more`), so the worker is on one piece while the master is on the next.
+
+A read with no other conversation at work goes the fast way of one conversation (`session_node_prompt.cpp`): pieces of 16,384 rows, one
+crossing the link while the one before runs. The server hands it over a piece at a time, so that a new chat waits for one piece, and
+the read stays open on both nodes between those calls (`Session::pf_ahead_`). Whatever else is asked of the link closes it first
+(`read_closed`), and the read goes on beside the other conversation's windows from there.
+
+Flash on two Ones (`--spec 16`, route prior 1): two chats write 64 to 72 tokens a second in all where one writes 45 to 47 (1.37
+to 1.58 times over four runs, the lowest on a warm evening), each at 65 to 96 % of its speed alone. Beside a 30K-token read a chat's
+longest gap goes from 18 s to under a second, a chat that comes during the read has its first token after 6 s where it had it
+after 31.
+
+What a read pays for a chat that writes beside it, 30K and 60K tokens (10.0 and 17.0 s alone): 26.5 and 47.7 s in pieces of 8,192 rows, where
+every piece copied in the same 9,000 experts for half the rows; 18.9 and 33.6 s in pieces of 16,384; 16.0 and 30.3 s once the worker no
+longer waited 60 ms for a window that might come; 14.1 and 24.6 s with the master reading on during its waits. The chat writes at 13 to 19 %
+of its speed meanwhile, against 21 to 26 %, for about half the time. The second session costs 122 MiB of the master's card and 127 of the worker's, and about 0.3 GiB of page-locked RAM on
+each for its checkpoints; the two share one pool of `--max-context` positions. A lone chat at `--max-running 1` reads and
+writes at the speed it had, the same texts (Nano, frozen tier).
+
+Do the two chats stay apart? Random records, a different one for each chat, asked back over six turns with exact routing and a frozen
+tier: 84 turns on Flash and the same on Nano, two at once and three over two slots, every text the one the chat writes alone and no
+value of another's. The same test on a build that swaps 120 positions' cells between the sessions fails at once (97 values of
+the other chats).
 
 ## What is not planned
 

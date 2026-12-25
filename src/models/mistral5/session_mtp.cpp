@@ -219,13 +219,19 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     if (master()) return node_draft_begin(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    return draft_launch(anchor, pos, n, false);
+}
+
+// The chain itself, on stream_. `beside`: a window of another conversation runs meanwhile, which owns the tier's tables and its
+// doorbell; the drafter's experts are its own then.
+model::Result Session::draft_launch(int32_t anchor, int64_t pos, int n, bool beside) {
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!beside && !m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     if (MtpExperts* mx = m_.mtp_experts()) mx->apply(stream_);   // the experts read in since the last chain take their slots
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0());
@@ -249,6 +255,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
+    ds_.on = stream_;
     return {};
 }
 
@@ -261,10 +268,11 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+    const cudaStream_t on = ds_.on ? ds_.on : stream_;
+    if (cudaStreamSynchronize(on) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    if (MtpExperts* mx = m_.mtp_experts()) mx->after_chain(stream_);
+    if (MtpExperts* mx = m_.mtp_experts()) mx->after_chain(on);
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];

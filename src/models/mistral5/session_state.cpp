@@ -42,6 +42,17 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
     }
+    if (windows_beside() && prompt_->began()) {   // the tier stays as the open read found it: what the card has free, or nothing
+        std::string e;
+        bool short_pool = false;
+        if (pk_.back(positions, pool, stream_, short_pool, e, 0)) {
+            backed_ = positions;
+            return true;
+        }
+        refused = true;
+        err = "the caches cannot grow to " + std::to_string(positions) + " positions beside a read: " + e;
+        return false;
+    }
     // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
     // when expert homes keep nothing lendable, KV growth eats into the soft prompt reserve down to free_floor() rather
     // than refusing the conversation (what the cells leave, the tier takes back via restore_tier).
@@ -113,8 +124,16 @@ model::Result Session::kv_back(int64_t positions) {
     // a window run ahead stays out: backing is all this asks, and the worker backs a window's positions as it runs it
     if (chain_.pending) return ensured(positions);
     if (model::Result r = ensured(positions); !r.ok() || !master()) return r;
-    const NodeCall c{0, kNodeCallKvBack, 0, 0, 0, 0, positions};
-    return node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr);
+    if (positions <= worker_backed_) return {};
+    // the worker backs a stretch ahead, so that a round asks it nothing (its answer would wait behind the other conversation's window)
+    for (const int64_t ahead : {kBackAhead, (int64_t) 0}) {
+        const int64_t to = std::min<int64_t>(m_.context(), positions + ahead);
+        const NodeCall c{index_, kNodeCallKvBack, 0, 0, 0, 0, to};
+        const model::Result r = node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr);
+        if (r.ok()) worker_backed_ = to;
+        if (r.status != model::Status::Refused || to == positions) return r;
+    }
+    return {};
 }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
@@ -140,8 +159,9 @@ void Session::kv_trim(int64_t positions) {
         chain_drop();
     }
     positions = std::max<int64_t>(positions, 0);
-    if (master()) {   // the worker's cells too (no answer)
-        const NodeCall c{0, kNodeCallKvTrim, 0, 0, 0, 0, positions};
+    if (master() && (backed_ > positions || worker_backed_ > positions)) {   // the worker's cells too (no answer)
+        worker_backed_ = std::min(worker_backed_, positions);
+        const NodeCall c{index_, kNodeCallKvTrim, 0, 0, 0, 0, positions};
         (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
     }
     if (positions >= backed_) return;
@@ -195,7 +215,7 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 // the checkpoint's head, read off the link on a save and sent back on a restore
 int64_t Session::worker_running_bytes() {
     if (worker_running_ < 0) {
-        const NodeCall c{0, kNodeCallRunningBytes, 0, 0, 0, 0, 0};
+        const NodeCall c{index_, kNodeCallRunningBytes, 0, 0, 0, 0, 0};
         int64_t v = -1;
         int32_t cells = 0;
         if (node_call(c, nullptr, 0, nullptr, 0, &cells, &v).ok()) worker_running_ = v, worker_cells_ = cells;
@@ -217,7 +237,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         const int64_t wb = worker_running_bytes();
         if (wb < 0) return {model::Status::Error, "mistral5: the worker did not say its running state's size"};
         if (save) {
-            const NodeCall c{0, kNodeCallRunningSave, 0, 0, 0, 0, pos};
+            const NodeCall c{index_, kNodeCallRunningSave, 0, 0, 0, 0, pos};
             std::vector<uint8_t> head;
             if (model::Result r = node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, true, &head); !r.ok()) return r;
             if ((int64_t) head.size() != wb) return {model::Status::Error, "mistral5: the worker's running state changed size"};
@@ -249,7 +269,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
     if (master()) {
         if (!head || worker_running_ < 0) return {model::Status::Error, "mistral5: a checkpoint without the worker's half"};
-        const NodeCall c{0, kNodeCallRunningRestore, 0, 0, 0, 0, pos};
+        const NodeCall c{index_, kNodeCallRunningRestore, 0, 0, 0, 0, pos};
         const platform::LinkPart p{head, (size_t) worker_running_};
         if (model::Result r = node_call(c, &p, 1, nullptr, 0, nullptr, nullptr); !r.ok()) return r;
     }
@@ -282,7 +302,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         return {model::Status::Error, "mistral5: reading the cells back failed"};
     kv.push_back(std::move(k));
     if (master()) {   // the worker's cells: a second image
-        const NodeCall c{0, kNodeCallCellsSave, 0, 0, 0, 0, positions};
+        const NodeCall c{index_, kNodeCallCellsSave, 0, 0, 0, 0, positions};
         std::vector<uint8_t> raw;
         if (model::Result r = node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, true, &raw); !r.ok()) return r;
         core::ConversationKv w;
@@ -315,7 +335,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         parts.push_back({p, n});
         return true;
     });
-    const NodeCall c{0, kNodeCallCellsRestore, 0, 0, 0, 0, positions};
+    const NodeCall c{index_, kNodeCallCellsRestore, 0, 0, 0, 0, positions};
     return node_call(c, parts.data(), parts.size(), nullptr, 0, nullptr, nullptr);
 }
 
@@ -357,7 +377,7 @@ void Session::hold_prompt(bool on) {
     hold_prompt_ = on;
     if (!master()) return;
     drop_ahead(__func__);
-    const NodeCall c{0, kNodeCallHold, on, 0, 0, 0, 0};
+    const NodeCall c{index_, kNodeCallHold, on, 0, 0, 0, 0};
     (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
 }
 
@@ -365,7 +385,7 @@ void Session::cells_lost() {
     if (m_.node_role() == 0) return;   // one machine: the server drops the conversation itself
     stale_ = true;
     if (!master()) return;
-    const NodeCall c{0, kNodeCallLost, 0, 0, 0, 0, 0};
+    const NodeCall c{index_, kNodeCallLost, 0, 0, 0, 0, 0};
     (void) node_call(c, nullptr, 0, nullptr, 0, nullptr, nullptr, false);
 }
 
@@ -377,7 +397,7 @@ model::Result Session::cells_out(int64_t pos, int64_t n, uint8_t* host) {
     if (pos < 0 || pos + n > backed_ || !graft_cells(host, pos, n, true)) return {model::Status::Error, "mistral5: cannot copy the cells out"};
     if (!master()) return {};
     if (worker_running_bytes() < 0 || worker_cells_ <= 0) return {model::Status::Error, "mistral5: the worker did not say its cells' size"};
-    const NodeCall c{0, kNodeCallCellsOut, (int32_t) n, 0, 0, 0, pos};
+    const NodeCall c{index_, kNodeCallCellsOut, (int32_t) n, 0, 0, 0, pos};
     return node_call(c, nullptr, 0, host + (size_t) n * (size_t) cs_, (uint64_t) n * (uint64_t) worker_cells_, nullptr, nullptr);
 }
 
@@ -390,7 +410,7 @@ model::Result Session::move_cells(const std::vector<CellMove>& moves) {
         if (worker_running_bytes() < 0) return {model::Status::Refused, "mistral5: the worker did not say its cells' size"};
         std::vector<NodeMove> there;
         for (const CellMove& m : moves) there.push_back({m.from, m.to, m.n});
-        const NodeCall c{0, kNodeCallCellsMove, (int32_t) there.size(), 0, 0, 0, 0};
+        const NodeCall c{index_, kNodeCallCellsMove, (int32_t) there.size(), 0, 0, 0, 0};
         const platform::LinkPart p{there.data(), there.size() * sizeof(NodeMove)};
         if (model::Result r = node_call(c, &p, 1, nullptr, 0, nullptr, nullptr); !r.ok()) {
             if (r.status != model::Status::Refused) cells_lost();
@@ -417,7 +437,7 @@ model::Result Session::cells_in(int64_t pos, int64_t n, const uint8_t* host) {
     }
     if (!master()) return {};
     if (worker_cells_ <= 0) return {model::Status::Error, "mistral5: the worker did not say its cells' size"};
-    const NodeCall c{0, kNodeCallCellsIn, (int32_t) n, 0, 0, 0, pos};
+    const NodeCall c{index_, kNodeCallCellsIn, (int32_t) n, 0, 0, 0, pos};
     const platform::LinkPart p{host + (size_t) n * (size_t) cs_, (size_t) n * (size_t) worker_cells_};
     model::Result r = node_call(c, &p, 1, nullptr, 0, nullptr, nullptr);
     if (!r.ok()) cells_lost();

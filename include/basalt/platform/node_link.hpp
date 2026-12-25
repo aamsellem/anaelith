@@ -82,6 +82,9 @@ public:
     virtual bool ready(int wait_ms, uint16_t& type) = 0;
     /// Reads `bytes` of the current frame's payload into `dst`; the calls for one frame must add up to its size.
     virtual bool recv_body(void* dst, size_t bytes, std::string& err) = 0;
+    /// Whether a frame (or the link's end) is there for recv_head, waiting for it at most `wait_us`; pings met on the way are
+    /// taken off. Between frames only.
+    virtual bool readable(int wait_us) = 0;
     /// A whole frame into a vector, for the small ones.
     bool recv(LinkFrame& f, std::vector<uint8_t>& payload, std::string& err);
 

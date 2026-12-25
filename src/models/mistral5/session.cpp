@@ -416,9 +416,9 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
-    {   // --node-chain: a master with one conversation and copies of several rows, unless BASALT_NODE_CHAIN=0
+    {   // --node-chain: a master's copies of several rows (a lone conversation's: lone_window), unless BASALT_NODE_CHAIN=0
         const char* c = std::getenv("BASALT_NODE_CHAIN");
-        chain_.on = master() && m_.slots() == 1 && m_.lookup_rows() >= kChainRows && !(c && *c == '0');
+        chain_.on = master() && m_.lookup_rows() >= kChainRows && !(c && *c == '0');
     }
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
@@ -460,6 +460,14 @@ bool Session::init(std::string& err) {
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+    }
+    if (master() && m_.slots() > 1) {   // a window's streams of its own: another conversation's may be on their way to the link
+        if (cudaHostAlloc(&h, (size_t) kRows * kStreams * g_.n_embd * 4, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot pin a window's rows";
+            return false;
+        }
+        pinned_.push_back(h);
+        pair_h_ = (float*) h;
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
@@ -504,7 +512,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
-    m_.experts()->settle_rows(win_row0_, n);
+    m_.experts()->settle_rows(win_row0_, n, m_.node_role() != 0 ? this : nullptr);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
     const int stride = win_rows_ > kRows ? kSoloRows : kRows;
@@ -545,8 +553,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     return true;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {
-    auto s = std::make_unique<Session>(model);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err, int index) {
+    auto s = std::make_unique<Session>(model, index);
     if (!s->init(err)) return nullptr;
     return s;
 }

@@ -60,12 +60,22 @@ struct TierExperts::Impl {
     // Keep each layer's router output 16-byte aligned. A pending read uses its own window's row count.
     size_t log_stride(int rows) const { return (size_t) ((rows * k + 3) & ~3); }
     size_t log_bytes(int rows) const { return learn_layers * log_stride(rows) * sizeof(int32_t); }
-    cudaEvent_t log_done = nullptr;
+    // A window's choices on the host until they are learned. Two nodes run two conversations' windows in turn, so a window can
+    // start before the one before it settled (its session says which rows it keeps at its own next call): that log waits one
+    // window more in the second place.
+    struct Log {
+        cudaEvent_t done = nullptr;
+        int32_t* h = nullptr;
+        int rows = 0;                    // 0: free
+        std::vector<uint8_t> kept;       // [rows_cap] the rows the window's sessions kept (0 until they settle)
+        const void* owner = nullptr;     // the window's session, when it said so
+        bool settled = false;
+        uint64_t n = 0;
+    } logs[2];
+    uint64_t log_n = 0;
+    bool held = false;
     int32_t* d_log = nullptr;
-    int32_t* h_log = nullptr;
-    int log_rows = 0;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
-    std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     int layers_per_event = 1;
     std::vector<cudaEvent_t> done_ev;    // after the last merge in each group
     // mapped: the bell, the experts' inputs [rows_cap][width], the choices [pairs], the host's rows [pairs][width]
@@ -120,9 +130,12 @@ struct TierExperts::Impl {
         if (d_tab) cudaFree(d_tab);
         if (d_held) cudaFree(d_held);
         if (h_held) cudaFreeHost(h_held);
-        if (log_done) cudaEventDestroy(log_done);
+        for (Log& g : logs) {
+            if (g.done) cudaEventDestroy(g.done);
+            if (g.h) cudaFreeHost(g.h);
+        }
         if (d_log) cudaFree(d_log);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
     }
@@ -328,12 +341,27 @@ struct TierExperts::Impl {
         return true;
     }
 
-    // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
-    // merges, issue_copies).
-    bool learn(std::string& err) {
+    Log* newest() {
+        Log* g = logs[0].rows > 0 ? &logs[0] : nullptr;
+        return logs[1].rows > 0 && (!g || logs[1].n > g->n) ? &logs[1] : g;
+    }
+
+    // The pending windows' choices through the tier's lookups and promotions (their copies wait for the next window's
+    // merges, issue_copies). `owner`: the session whose window runs now; another session's last window that has not settled
+    // stays for the next call.
+    bool learn(std::string& err, const void* owner = nullptr) {
+        Log* const last = newest();
+        if (!last) return true;
+        Log& other = logs[last == &logs[0] ? 1 : 0];
+        if (!learn(other, err)) return false;
+        return (owner && last->owner && last->owner != owner && !last->settled) || learn(*last, err);
+    }
+
+    bool learn(Log& log, std::string& err) {
+        const int log_rows = log.rows;
         if (log_rows <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
-        if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
+        if (const cudaError_t ce = core::window_sync::host_sync(log.done); ce != cudaSuccess) {
             err = std::string("choice log fence: ") + cudaGetErrorString(ce);
             return false;
         }
@@ -341,7 +369,7 @@ struct TierExperts::Impl {
         const bool refill = tier->reads_open();
         tier->begin_token(log_rows);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
-            const int32_t* ids = h_log + (size_t) l * log_stride(log_rows);
+            const int32_t* ids = log.h + (size_t) l * log_stride(log_rows);
             int nu = 0;
             if (lay_look.empty()) lay_look.assign((size_t) n_layers, 0), lay_miss.assign((size_t) n_layers, 0);
             for (int i = 0; i < n; ++i) {
@@ -367,9 +395,9 @@ struct TierExperts::Impl {
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
             tier->promote(l, lk);
-            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+            tier->stamp_rows(l, ids, log_rows, k, log.kept.data(), uniq.data(), nu, before.data());
         }
-        log_rows = 0;
+        log.rows = 0;
         return true;
     }
 };
@@ -399,7 +427,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     if (cudaGetDevice(&dev) == cudaSuccess)
         (void) cudaDeviceGetAttribute(&p.sm_count, cudaDevAttrMultiProcessorCount, dev);
     p.quant.assign((size_t) rows_cap, 0);
-    p.row_kept.assign((size_t) rows_cap, 0);
+    for (Impl::Log& g : p.logs) g.kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
@@ -417,9 +445,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         cudaMalloc(&p.d_held, tab_n * sizeof(int32_t)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_held, tab_n * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
-        cudaEventCreateWithFlags(&p.log_done, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&p.logs[0].done, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&p.logs[1].done, cudaEventDisableTiming) != cudaSuccess ||
         cudaMalloc(&p.d_log, p.n_layers * p.log_stride(rows_cap) * sizeof(int32_t)) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.h_log, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.logs[0].h, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.logs[1].h, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
         cudaHostAlloc((void**) &p.x_m, (size_t) rows_cap * p.width * sizeof(float), mapped) != cudaSuccess ||
@@ -490,6 +520,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     if (!p.off) return true;
     if (failed(err)) return false;
     p.wake();
+    if (p.held) return true;
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
@@ -550,36 +581,45 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
 }
 
-void TierExperts::issue_copies() {
+void TierExperts::issue_copies(const void* owner) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.held) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
-    if (std::string err; !p.learn(err)) p.fail(err);
+    if (std::string err; !p.learn(err, owner)) p.fail(err);
     for (int l = 0; l < p.learn_layers; ++l)
         p.tier->issue_after(l, p.done_ev[(size_t) (l / p.layers_per_event)]);
 }
 
-void TierExperts::end_window(int rows, cudaStream_t stream) {
+void TierExperts::end_window(int rows, cudaStream_t stream, const void* owner) {
     Impl& p = *impl_;
-    if (!p.off) return;
-    p.log_rows = rows;
+    if (!p.off || p.held) return;
+    Impl::Log& log = p.logs[p.logs[0].rows > 0 ? 1 : 0];   // issue_copies left one free
+    log.rows = rows;
+    log.owner = owner;
+    log.settled = false;
+    log.n = ++p.log_n;
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);
         p.pd->end(stream);
         p.direct_on = false;
     }
-    std::fill(p.row_kept.begin(), p.row_kept.end(), (uint8_t) 0);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
+    std::fill(log.kept.begin(), log.kept.end(), (uint8_t) 0);
+    if (const cudaError_t ce = cudaMemcpyAsync(log.h, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
-    if (const cudaError_t ce = cudaEventRecord(p.log_done, stream); ce != cudaSuccess)
+    if (const cudaError_t ce = cudaEventRecord(log.done, stream); ce != cudaSuccess)
         p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
 }
 
-void TierExperts::settle_rows(int row0, int kept) {
+void TierExperts::hold(bool on) { impl_->held = on; }
+
+void TierExperts::settle_rows(int row0, int kept, const void* owner) {
     Impl& p = *impl_;
-    if (!p.off || p.log_rows <= 0) return;
-    for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
+    Impl::Log* g = p.off ? p.newest() : nullptr;
+    if (g && owner && g->owner != owner) g = &p.logs[g == &p.logs[0] ? 1 : 0];
+    if (!g || g->rows <= 0 || (owner && g->owner != owner)) return;
+    for (int r = row0; r < row0 + kept && r < g->rows; ++r) g->kept[(size_t) r] = 1;
+    g->settled = true;
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {

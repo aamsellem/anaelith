@@ -201,7 +201,7 @@ public:
 
     bool split_pipeline_capable() const override { return batch_stage0_capable() && !batch_captured() && batch_ready(); }
 
-    Result decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
+    Result decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) override {
         if (n < 1) return {Status::Error, std::string(batch_name()) + ": empty split pipeline batch"};
         const std::string who = batch_name();
         if (!batch_stage0_capable() || batch_captured()) return {Status::NotImplemented, who + ": split pipeline not supported"};
@@ -245,7 +245,7 @@ public:
         return {};
     }
 
-    Result decode_batch_stage1(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
+    Result decode_batch_stage1(ModelSession* const* peers, const DecodeRequest* reqs, int n) override {
         const std::string who = batch_name();
         if (!split_stage_.active || (int) split_stage_.ss.size() != n)
             return {Status::Error, who + ": stage 1 called without a matching stage 0"};
