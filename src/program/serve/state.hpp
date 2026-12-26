@@ -585,6 +585,7 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
+        int n_dr_neural = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         // A model that writes a call's arguments as JSON spells a file it copies with escapes, so the text it read never matches past a line's
         // end. From the token that opens a call on, copies also come from the conversation's text as JSON spells it, then the call itself.
