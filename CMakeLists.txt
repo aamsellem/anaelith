@@ -168,7 +168,7 @@ else()
   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
   set(_isa_avx2_bmi2_flags "-mavx2;-mfma;-mf16c;-mbmi2;-mno-avx512f")
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2;-mno-avx512f")
-  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
+  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mavxvnniint8;-mbmi2;-mno-avx512f")
   set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
