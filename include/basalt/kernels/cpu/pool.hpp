@@ -235,6 +235,8 @@ public:
     /// a tie leaves the cores to the rest of the process.
     static constexpr double kTuneMargin = 0.02;
     static int tune_pick(int low, int high, double low_time, double high_time);
+    /// First row of each task. Shorten the tail without leaving empty tasks when there is room for all of them.
+    static int part_row_tail(int part, int parts, int rows, int tail);
 
 private:
     ExpertPool(int n_workers, int low_workers, PoolAffinity affinity);
@@ -369,8 +371,6 @@ private:
     };
     GroupHead ghead_[kMaxGroups];
     int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
-    /// part_row over `rows` rows with `tail` quarter-size parts at the end.
-    static int part_row_tail(int part, int parts, int rows, int tail);
     // warming: per group its byte spans in the order they are read and the next one to claim
     struct WarmSpan {
         const uint8_t* p;

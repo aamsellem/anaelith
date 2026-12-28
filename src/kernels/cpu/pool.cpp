@@ -400,15 +400,15 @@ int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t
 int ExpertPool::part_row_tail(int part, int parts, int rows, int tail) {
     if (part <= 0) return 0;
     if (part >= parts) return rows;
-    if (rows >= 16 * parts && rows % 16 == 0) {
-        const int blocks = rows / 16;
-        const int small = (std::min)(tail, parts / 2), big = parts - small;
-        const int64_t units = 4 * (int64_t) (std::min)(part, big) + (std::max)(0, part - big);
-        return (int) ((int64_t) blocks * units / (4 * (int64_t) big + small)) * 16;
-    }
+    const int gran = rows / 16 >= parts && rows % 16 == 0 ? 16 : 1;
+    const int blocks = rows / gran;
     const int small = (std::min)(tail, parts / 2), big = parts - small;
     const int64_t units = 4 * (int64_t) (std::min)(part, big) + (std::max)(0, part - big);
-    return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
+    const int64_t total = 4 * (int64_t) big + small;
+    // If a short task would round down to zero, give each task one block before splitting the rest.
+    if (blocks >= parts && blocks < total && small > 0)
+        return (part + (int) ((blocks - parts) * units / total)) * gran;
+    return (int) (blocks * units / total) * gran;
 }
 
 void ExpertPool::drain_groups(int id, uint32_t epoch) {
