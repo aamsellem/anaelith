@@ -7,7 +7,7 @@ from pathlib import Path
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
-from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
+from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, replace_surrogates, room_error
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
@@ -136,9 +136,10 @@ class ServicePrompt:
             prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
             cuts = []
         if not lead:
-            return prompt, plain, cuts
+            return replace_surrogates(prompt), plain, cuts
         start = len(prompt)
-        return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
+        return (replace_surrogates(prompt + lead), list(plain) + [(start, start + len(lead))],
+                list(cuts) + ([start] if start else []))
 
     def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
