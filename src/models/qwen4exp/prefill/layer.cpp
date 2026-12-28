@@ -52,7 +52,7 @@ bool Prefill::Run::Chunk::skip_last_layer_tail(int64_t l) const {
                                  basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
     if (tp_check) return false;
     return last_layer_tail_dead(l, g.n_layers, owner.next_ != nullptr, owner.keep_last_, m.tp_sync != nullptr,
-                                needs_final_rows(), m.hist_on, owner.df_taps_ != nullptr, owner.df_hc_mean_,
+                                needs_final_rows(), m.hist_on, owner.df_taps_ != nullptr, false,
                                 owner.df_layers_);
 }
 
