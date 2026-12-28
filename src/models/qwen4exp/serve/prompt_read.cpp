@@ -637,6 +637,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         return ok && settled;
     }
     head.on_chunk = on_chunk;
+    head.on_chunk_needs_rows = rt_.mtp_on;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
     bool ran = true;
@@ -650,6 +651,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         }
     }
     head.on_chunk = nullptr;
+    head.on_chunk_needs_rows = true;
     return ok;
 }
 

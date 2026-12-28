@@ -20,7 +20,7 @@ int Prefill::Run::Chunk::finish() {
     }
     owner.stats_.tokens += T;
     // the rows leave the chunk in FP32: to the next stage, to the chunk callback, or kept for the next run
-    if (owner.next_ != nullptr || owner.on_chunk || owner.tail_elsewhere_) r_widen(m.Rb, T * D, m.cs);
+    if (needs_final_rows()) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     // `keep_here` is a pure split-cutoff predicate evaluated before stream sync (it does not inspect published host KV).
@@ -77,7 +77,7 @@ int Prefill::Run::Chunk::finish() {
         }
         if (m.history_busy && !m.sync_history_copy(err)) return -1;
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
-        if (owner.on_chunk && !owner.on_chunk(m.R, T, p0, err)) return -1;
+        if (owner.on_chunk && !owner.on_chunk(owner.on_chunk_needs_rows ? m.R : nullptr, T, p0, err)) return -1;
     }
     return 0;
 }
