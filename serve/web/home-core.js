@@ -3,7 +3,7 @@
    the blocks stand up ring after ring while it is read in, at 50 % half the blocks stand, and the arena is full when the model is ready. While it writes,
    waves leave the centre, faster with the speed.
    The mark is the lamp: the faces turned to it take its light, of the arena's own colour. A change of side (censored or not) runs outwards as a front of the new colour.
-   HomeCore(canvas) gives { place(cx, cy, radius), frame(now, dt, state) }, or null where WebGL 2 is missing. */
+   HomeCore(canvas) gives { place(cx, cy, radius), edge(angle): the outer edge on the page, from the centre, in radii, frame(now, dt, state) }, or null where WebGL 2 is missing. */
 window.HomeCore = canvas => {
   const gl = canvas.getContext && canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false, powerPreference: "low-power" });
   if (!gl || !gl.createVertexArray) return null;
@@ -93,7 +93,7 @@ window.HomeCore = canvas => {
   let shown = false, half = 0, fill = 0, busy = 0, load = 0, flow = 0, turn = 0, awake = 0, fresh = 0, speed = 0, hot = null, front = 2, heat = 0;
   const COOL = [[.42, .92, .9], [.07, .47, .53]], EMBER = [[1, .54, .235], [.62, .13, .3]];
   return {
-    halfWide: WIDE, halfTall: TALL,
+    edge(a) { const x = Math.cos(a) * 1.004, z = Math.sin(a) * 1.004, y = .03, k = FAR / (FAR - y * Math.sin(TILT) - z * Math.cos(TILT)); return [x * k, (z * Math.sin(TILT) - y * Math.cos(TILT)) * k]; },
     place(cx, cy, r) { box1 = [cx, cy, r]; const d = Math.min(sharp, window.devicePixelRatio || 1), w = r * 2 * WIDE, h = r * 2 * TALL; shown = r > 60; canvas.style.display = shown ? "" : "none"; if (!shown) return; Object.assign(canvas.style, { left: `${cx - w / 2}px`, top: `${cy - h / 2}px`, width: `${w}px`, height: `${h}px` }); size(Math.round(w * d), Math.round(h * d)); },
     /* s: { fill: 0..1, how much of the model is loaded; on: a model is on the card; busy, loading, hot: booleans; speed: tokens a second; still: no motion asked; grow: 0..1 */
     frame(now, dt, s) {

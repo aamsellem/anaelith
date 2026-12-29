@@ -190,14 +190,19 @@ addEventListener("resize", measure);
 const at = (p, k) => { const u = 1 - k; return [u * u * u * p[0] + 3 * u * u * k * p[2] + 3 * u * k * k * p[4] + k * k * k * p[6], u * u * u * p[1] + 3 * u * u * k * p[3] + 3 * u * k * k * p[5] + k * k * k * p[7]]; };
 const comets = [];                                  // light on the fibres: { path(): curve, k: 0..1, v, c, s }
 const seed = i => { const x = Math.sin(i * 127.1) * 43758.5453; return x - Math.floor(x); };
-function fan(x0, y0, x1, y1, s0, s1, n, i, now) {    // fibre i of a bundle of n that leaves (x0, y0) spread over s0 and lands at (x1, y1) over s1
-  const f = n > 1 ? i / (n - 1) - .5 : 0, w = Math.sin(now / 2600 + i * .55) * 5, b = (x1 - x0) * (.42 + seed(i) * .14);
-  return [x0, y0 + f * s0, x0 + b, y0 + f * s0 * 1.7 + w, x1 - b, y1 + f * s1 * .8 - w, x1, y1 + f * s1];
+function fan(x0, y0, x1, y1, i, now) {               // fibre i of a bundle, from (x0, y0) to (x1, y1): it leaves and lands level
+  const w = Math.sin(now / 2600 + i * .55) * 5, b = (x1 - x0) * (.42 + seed(i) * .14); return [x0, y0, x0 + b, y0 + w, x1 - b, y1 - w * .4, x1, y1];
 }
+const rimAt = (cx, cy, a) => { if (!core) return [cx + Math.cos(a) * 86, cy + Math.sin(a) * 8]; const e = core.edge(a); return [cx + e[0] * R.rim, cy + e[1] * R.rim]; };       // where a fibre meets the arena's edge
+const lands = [];                                   // light that has just reached the arena: { x, y, at }
 function strand(p, c, a, w, grow) {
   g.beginPath(); g.moveTo(p[0], p[1]);
   if (grow >= 1) g.bezierCurveTo(p[2], p[3], p[4], p[5], p[6], p[7]); else for (let k = .04; k <= grow; k += .04) { const q = at(p, k); g.lineTo(q[0], q[1]); }
   g.strokeStyle = rgba(c, a); g.lineWidth = w; g.stroke();
+}
+function lip(a0, a1, cx, cy, c, a) {                // the stretch of the edge a bundle meets, lit, fading out at both ends
+  if (!core) return; const n = 22; g.lineCap = "round";
+  for (let i = 0; i < n; i++) { const p = rimAt(cx, cy, a0 + (a1 - a0) * i / n), q = rimAt(cx, cy, a0 + (a1 - a0) * (i + 1) / n), k = Math.sin(Math.PI * (i + .5) / n); for (const [w, b] of [[5, .16], [1.4, .8]]) { g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(q[0], q[1]); g.strokeStyle = rgba(c, a * b * k); g.lineWidth = w; g.stroke(); } }
 }
 let last = 0, slabAt = 0;
 function frame(now) {
@@ -210,29 +215,35 @@ function frame(now) {
   g.clearRect(0, 0, W, H); const grow = still ? 1 : ease((now - born) / 1900), lit = mix(COOL, EMBER, heat), low = mix(DEEP, ROSE, heat), L = M && M.live || {};
   const cx = R.core.left + R.core.width / 2, cy = R.core.top + R.core.height / 2, now1 = mains().find(onCard), busy = L.state === "generating" || L.slots && L.slots.active > 0;
   if (R.core.width) {
-    const rim = R.rim, reads = mains().some(loading), share = L.load && Number.isFinite(L.load.percent) ? Math.min(.99, L.load.percent / 100) : 0;   // before the first figure, the model that leaves empties the arena
+    const reads = mains().some(loading), share = L.load && Number.isFinite(L.load.percent) ? Math.min(.99, L.load.percent / 100) : 0;   // before the first figure, the model that leaves empties the arena
     if (core) core.frame(now, dt, { fill: reads ? share : now1 ? 1 : 0, on: !!now1, busy, loading: reads, hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });
     g.globalCompositeOperation = "lighter";
     /* models to the card */
-    const spread = core ? rim * .3 : 9;
-    for (const s of R.slabs) {
+    const BACK = -.24, FRONT = .84, part = (FRONT - BACK) / Math.max(1, R.slabs.length);      // the edge that faces a side, clear of the blocks at the back; the models share it
+    for (const [k, s] of R.slabs.entries()) {
       const m = mains().find(x => x.id === s.id); if (!m) continue;
       const on = onCard(m), ld = loading(m), parked = !on && (m.parked_mib != null || m.asleep), n = on || ld ? 22 : parked ? 9 : 5, c = on || ld ? lit : GREY, a = on ? .27 : ld ? .2 : parked ? .13 : .07;
-      const curve = i => fan(s.x, s.y, cx - rim, cy, s.h * .5, spread, n, i, now);
+      const curve = i => { const f = (i + .5) / n, e = rimAt(cx, cy, Math.PI - BACK - part * (k + .06 + f * .88)); return fan(s.x, s.y + (f - .5) * s.h * .5, e[0], e[1], i, last); };
+      if (on || ld) lip(Math.PI - BACK - part * k, Math.PI - BACK - part * (k + 1), cx, cy, lit, (ld ? .95 : .5) * grow);
       for (let i = 0; i < n; i++) strand(curve(i), on && i % 3 === 0 ? low : c, a * (.45 + seed(i + 3) * .8), i % 5 ? .8 : 1.3, grow);
-      if (ld && Math.random() < dt * 34) { const i = Math.random() * n | 0; comets.push({ p: () => fan(s.x, s.y, cx - rim, cy, s.h * .5, spread, n, i, last), k: 0, v: .75 + Math.random() * .5, s: 2.1 }); }
-      else if (on && !busy && Math.random() < dt * .8) { const i = Math.random() * n | 0; comets.push({ p: () => fan(s.x, s.y, cx - rim, cy, s.h * .5, spread, n, i, last), k: 0, v: .28, s: 1.3 }); }
+      if (ld && Math.random() < dt * 24) { const i = Math.random() * n | 0; comets.push({ p: () => curve(i), in: true, k: 0, v: .75 + Math.random() * .5, s: 2.1 }); }
+      else if (on && !busy && Math.random() < dt * .8) { const i = Math.random() * n | 0; comets.push({ p: () => curve(i), in: true, k: 0, v: .28, s: 1.3 }); }
     }
     /* the card to the conversation */
-    const y1 = R.chat.top + R.chat.height * .46, sp = R.chat.height * .78, nf = 26, out = i => fan(cx + rim, cy, R.chat.left, y1, spread, sp, nf, i, last);
+    const y1 = R.chat.top + R.chat.height * .46, sp = R.chat.height * .78, nf = 26, out = i => { const f = i / (nf - 1) - .5, e = rimAt(cx, cy, BACK + (f + .5) * (FRONT - BACK)); return fan(e[0], e[1], R.chat.left, y1 + f * sp, i, last); };
+    if (now1) lip(BACK, FRONT, cx, cy, lit, (busy ? .8 : .28) * grow);
     for (let i = 0; i < nf; i++) strand(out(i), i % 4 ? lit : low, (now1 ? busy ? .24 : .1 : .04) * (.4 + seed(i + 40)), i % 6 ? .8 : 1.3, grow);
     let due = Math.min(3, pulse); pulse = 0; if (busy && !due && Math.random() < dt * 14) due = 1;
     for (; due > 0 && comets.length < 220; due--) { const i = Math.random() * nf | 0; comets.push({ p: () => out(i), k: 0, v: .9 + Math.random() * .6, w: Math.random() < .4, s: 2 }); }
     for (let q = comets.length - 1; q >= 0; q--) {
-      const o = comets[q]; o.k += dt * o.v; if (o.k >= 1) { comets.splice(q, 1); continue; }
+      const o = comets[q]; o.k += dt * o.v; if (o.k >= 1) { if (o.in) { const e = o.p(); lands.push({ x: e[6], y: e[7], at: now, s: o.s }); } comets.splice(q, 1); continue; }
       const p = o.p(), c = o.w ? [255, 246, 232] : lit; g.lineCap = "round";
       for (let j = 0; j < 7; j++) { const a = at(p, Math.max(0, o.k - j * .013)), b = at(p, Math.max(0, o.k - (j + 1) * .013)); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.strokeStyle = rgba(c, .75 * (1 - j / 7)); g.lineWidth = o.s * (1 - j / 9); g.stroke(); }
       const h = at(p, o.k), gl = g.createRadialGradient(h[0], h[1], 0, h[0], h[1], o.s * 5); gl.addColorStop(0, rgba(c, .6)); gl.addColorStop(1, rgba(c, 0)); g.fillStyle = gl; g.beginPath(); g.arc(h[0], h[1], o.s * 5, 0, 7); g.fill();
+    }
+    for (let q = lands.length - 1; q >= 0; q--) {      // a light that arrives spreads on the edge for a moment
+      const o = lands[q], k = (now - o.at) / 420; if (k >= 1) { lands.splice(q, 1); continue; }
+      const rr = o.s * (5 + 9 * k), gl = g.createRadialGradient(0, 0, 0, 0, 0, rr); gl.addColorStop(0, rgba(lit, .7 * (1 - k) * (1 - k))); gl.addColorStop(1, rgba(lit, 0)); g.save(); g.translate(o.x, o.y); g.scale(1, .7); g.fillStyle = gl; g.beginPath(); g.arc(0, 0, rr, 0, 7); g.fill(); g.restore();
     }
     if (!core) ring(cx, cy, now, lit); ribbon(now, dt, lit, low, grow);
     g.globalCompositeOperation = "source-over";
