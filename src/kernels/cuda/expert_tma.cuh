@@ -203,13 +203,13 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
                 bar_arrive(full + s);
             }
-            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece), evict-first so streaming experts do not thrash L2
-            const uint64_t pol = evict_first_policy();
+            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece) (anaelith: the plain copy,
+            // upstream's evict-first hint is slower on the RTX 5090 laptop card)
             constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
             for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
                 const int r = id / WP, pc = id - r * WP;
-                cp_async16_ef(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc, pol);
+                cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
             }
         }
         if (q == 0) before_act(gi);
