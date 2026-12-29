@@ -71,3 +71,12 @@ def pytest_unconfigure(config):
         finally:
             stack_file.close()
             config._stack_file = None
+
+
+# anaelith leaves the tools out of the prompt under tool_choice none; upstream's tests are of a server that keeps them
+# (serve/tests/test_none_offers_no_tools.py covers the fork's side).
+try:
+    from serve.service_prompt import ServicePrompt as _ServicePrompt
+    _ServicePrompt.none_keeps_tools = True
+except ImportError:
+    pass   # tools/ tests run without the server's requirements

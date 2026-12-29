@@ -163,7 +163,7 @@ Details: [docs/architecture/two-node.md](docs/architecture/two-node.md).
   720 tokens/s, and up to 64 on Muse Glimmer, at 630.
 - **A faster DFlash 2 drafter for Qwen4.** Its draft pass went from 2.35 ms to 1.2 ms: greedy code from 460 to 518
   tokens/s, same text.
-- **A control vector a request can switch.** `--control-vector-scaled FILE:SCALE` steers the model, and a request turns
+- **A control vector a request can switch.** `--adapter FILE,scale=S,mode=project` steers the model, and a request turns
   it off with `"uncensored": false`: one running model, both behaviours.
 - **Tuned for hybrid Intel CPUs.** The engine reads the 275HX's performance and efficiency cores and sizes its CPU pool to
   match, and its waiting threads sleep lightly so the GPU keeps more of the shared power budget.

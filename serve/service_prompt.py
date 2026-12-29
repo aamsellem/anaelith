@@ -51,6 +51,7 @@ class _DisabledTools:
 
 class ServicePrompt:
     """Service's prompt work: render and encode a request, place its media, fit it, note it and report progress."""
+    none_keeps_tools = False    # tool_choice none leaves the declarations in the prompt, as upstream does (chat_tools)
 
     def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
@@ -60,7 +61,12 @@ class ServicePrompt:
             return self.dialect.forced_opening(name)
 
         offered, force = forced_call(choice, tools, opening)
-        prompt_tools = _DisabledTools(tools) if tools and offered is None else tools
+        # anaelith: tool_choice none takes the declarations out of the prompt. With them in and a "do not call" after the history, Mistral 5
+        # Nano still writes calls, which come out as text: an agent session went from 45 right answers of 45 to 19 (2026-12-29).
+        # What keeping them saves, a read of the prompt again, conversation splicing covers.
+        if tools and offered is None:
+            return _DisabledTools(tools) if self.none_keeps_tools else None, offered, force
+        prompt_tools = tools
         return prompt_tools, offered, force
 
     def template_args(self, kwargs) -> dict:
