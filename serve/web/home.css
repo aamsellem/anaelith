@@ -47,8 +47,9 @@ main { position: relative; flex: 1; min-height: 0; display: grid; gap: 0 44px; p
 /* the graphics card, where one model at a time comes to life */
 #card { grid-area: card; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding-top: 7.4vh; }
 .core { width: 136px; height: 136px; display: grid; place-items: center; margin-bottom: clamp(70px, min(16.4vh, 9.6vw), 165px); }
-.core img { width: var(--mark, 96px); height: var(--mark, 96px); transform: translateY(-27%); filter: drop-shadow(0 14px 18px rgba(4, 9, 11, .55)); transition: opacity .6s, filter .6s; }
-body.dark .core img { opacity: .38; filter: grayscale(.7); }
+.core img { width: var(--mark, 96px); height: var(--mark, 96px); transform: translateY(-27%); filter: drop-shadow(0 14px 18px rgba(4, 9, 11, .55)); grid-area: 1 / 1; transition: opacity .7s, filter .6s; }
+body:not(.hot) .core .ember, body.hot .core .ice { opacity: 0; }       /* the mark's side that is picked is lit, the other is clear glass */
+body.dark .core { opacity: .42; filter: grayscale(.7); } .core { transition: opacity .6s, filter .6s; }
 #now { font-size: clamp(24px, 2.3vw, 34px); font-weight: 300; letter-spacing: -.015em; line-height: 1.15; }
 #fact { color: var(--mist); margin-top: 8px; }
 

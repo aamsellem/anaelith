@@ -2,7 +2,7 @@
 /* The home page's centre: the model on the card, as an arena of blocks around the mark, in WebGL 2, no library. It holds as much of the arena as is loaded:
    the blocks stand up ring after ring while it is read in, at 50 % half the blocks stand, and the arena is full when the model is ready. While it writes,
    waves leave the centre, faster with the speed.
-   The mark is the lamp: the faces turned to it take its warm light. A change of side (censored or not) runs outwards as a front of the new colour.
+   The mark is the lamp: the faces turned to it take its light, of the arena's own colour. A change of side (censored or not) runs outwards as a front of the new colour.
    HomeCore(canvas) gives { place(cx, cy, radius), frame(now, dt, state) }, or null where WebGL 2 is missing. */
 window.HomeCore = canvas => {
   const gl = canvas.getContext && canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false, powerPreference: "low-power" });
@@ -28,14 +28,14 @@ window.HomeCore = canvas => {
     side = smoothstep(-.06, .06, front - r + (c.z - .5) * .1); gl_Position = view * vec4(w, 1.);
   }`;
   const FS = `#version 300 es
-  precision highp float; in vec3 at, nn; in float up, lit, side, wave, h1; in vec2 rnd; uniform vec3 was, now, deepWas, deepNow, eye; uniform float awake, front; out vec4 o;
+  precision highp float; in vec3 at, nn; in float up, lit, side, wave, h1; in vec2 rnd; uniform vec3 was, now, deepWas, deepNow, eye, shine; uniform float awake, front; out vec4 o;
   void main() {
     vec3 col = mix(was, now, side), deep = mix(deepWas, deepNow, side), n = normalize(nn), v = normalize(eye - at);
     vec3 lamp = vec3(0., .34, 0.) - at; float d = length(lamp); vec3 l = lamp / d;
     float top = step(.5, n.y), warm = max(dot(n, l), 0.) * awake * .16 / (d * d + .05), rim = pow(1. - max(dot(n, v), 0.), 3.);
     vec3 stone = vec3(.055, .088, .102);
     float glow = top * (.07 + .5 * pow(rnd.x, 3.) * rnd.y + .62 * wave) + (1. - top) * pow(up, 4.) * (.07 + .42 * wave + h1 * .9);
-    vec3 c = stone * (.45 + .75 * top + .35 * rim) + deep * lit * (.06 + .5 * h1 + .28 * up * (1. - top)) + col * glow * lit + vec3(1., .5, .2) * warm * (.35 + .65 * lit);
+    vec3 c = stone * (.45 + .75 * top + .35 * rim) + deep * lit * (.06 + .5 * h1 + .28 * up * (1. - top)) + col * glow * lit + shine * warm * (.35 + .65 * lit);
     c += vec3(1., .97, .92) * pow(max(wave - .62, 0.), 2.) * top * 1.3 + col * lit * exp(-pow((front - length(at.xz)) * 14., 2.)) * .9 * step(front, 1.25);
     float mist = smoothstep(-1.25, .9, at.z); c = mix(c * .62 + vec3(.03, .05, .058), c, mist);
     o = vec4(c, 1.);
@@ -90,8 +90,8 @@ window.HomeCore = canvas => {
   const bind = (i, t, u) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u, i); };
 
   let slow = 0, sharp = 2, box1 = null;             // a card that cannot keep up gets fewer pixels
-  let shown = false, half = 0, fill = 0, busy = 0, load = 0, flow = 0, turn = 0, awake = 0, fresh = 0, speed = 0, hot = null, front = 2;
-  const COOL = [[.5, .89, .9], [.13, .42, .6]], EMBER = [[1, .54, .235], [.62, .13, .3]];
+  let shown = false, half = 0, fill = 0, busy = 0, load = 0, flow = 0, turn = 0, awake = 0, fresh = 0, speed = 0, hot = null, front = 2, heat = 0;
+  const COOL = [[.42, .92, .9], [.07, .47, .53]], EMBER = [[1, .54, .235], [.62, .13, .3]];
   return {
     halfWide: WIDE, halfTall: TALL,
     place(cx, cy, r) { box1 = [cx, cy, r]; const d = Math.min(sharp, window.devicePixelRatio || 1), w = r * 2 * WIDE, h = r * 2 * TALL; shown = r > 60; canvas.style.display = shown ? "" : "none"; if (!shown) return; Object.assign(canvas.style, { left: `${cx - w / 2}px`, top: `${cy - h / 2}px`, width: `${w}px`, height: `${h}px` }); size(Math.round(w * d), Math.round(h * d)); },
@@ -104,8 +104,9 @@ window.HomeCore = canvas => {
       busy = near(busy, s.busy ? 1 : 0, .6); load = near(load, s.loading ? 1 : 0, .4); awake = near(awake, s.on ? 1 : .25, .8); fresh = near(fresh, s.on || s.loading ? 1 : .35, .9);
       speed = near(speed, s.busy ? 2.4 + Math.log2(1 + (s.speed || 0) / 30) * 1.5 : 1.6, .8); if (!s.still) { flow = (flow + dt * speed) % (Math.PI * 2 * 64); turn += dt * .018; }
       if (hot === null) hot = s.hot; if (hot !== s.hot) { hot = s.hot; front = .3; } front = s.still ? 2 : Math.min(2, front + dt * .95); const to = hot ? EMBER : COOL, from = hot ? COOL : EMBER;
+      heat = near(heat, hot ? 1 : 0, .25); const shine = [.4, .93, .93].map((v, i) => v + ([1, .5, .2][i] - v) * heat);
       gl.bindFramebuffer(gl.FRAMEBUFFER, ms.f); gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 0); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      const u = arena.u; gl.useProgram(arena.p); gl.uniformMatrix4fv(u.view, false, view); gl.uniform2f(u.cell, .74, PITCH * .78); gl.uniform3fv(u.eye, eye);
+      const u = arena.u; gl.useProgram(arena.p); gl.uniformMatrix4fv(u.view, false, view); gl.uniform2f(u.cell, .74, PITCH * .78); gl.uniform3fv(u.eye, eye); gl.uniform3fv(u.shine, shine);
       for (const [k, v] of Object.entries({ rings, used, turn, flow, busy, load, fresh, awake, front, time: s.still ? 0 : now / 1000 % 5000 })) if (u[k]) gl.uniform1f(u[k], v);
       gl.uniform3fv(u.now, to[0]); gl.uniform3fv(u.deepNow, to[1]); gl.uniform3fv(u.was, from[0]); gl.uniform3fv(u.deepWas, from[1]); gl.bindVertexArray(vao); gl.drawArraysInstanced(gl.TRIANGLES, 0, 30, count);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, ms.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, tex.f); gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST); gl.disable(gl.DEPTH_TEST);

@@ -18,7 +18,7 @@ const num = (v, d = 0) => v.toLocaleString(lang === "ar" ? "ar-u-nu-latn" : lang
 /* ---- the state, live or played ---- */
 let M = null, pick = "", hot = mem.get("anaelith.uncensored") === "1", want = null;      // want: { id, at } a load asked for
 const rows = () => (M && M.models) || [];
-const mains = () => rows().filter(m => !m.parent);
+const mains = () => rows().filter(m => !m.parent).sort((a, b) => a.id < b.id ? -1 : 1);      // always in the same place, whatever was used last
 const twinOf = m => rows().find(x => x.parent === m.id && typeof x.uncensored === "boolean");
 const onCard = m => m.status.value === "loaded" && m.parked_mib == null && !m.asleep;
 const cur = () => mains().find(m => m.id === pick) || mains().find(onCard) || null;
