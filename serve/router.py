@@ -43,7 +43,7 @@ from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
-from serve.startup import READY, REGISTER_WAIT_S, STARTING, coming_reason
+from serve.startup import READY, REGISTER_WAIT_S, STARTING, coming_reason, current_name
 from serve.util.console import tagged
 
 from serve.router_queue import (FAILED, GRANTED, LEFT, POOL_PREFIX_LIMIT, WAITING,
@@ -211,6 +211,7 @@ class Router(RouterQueue, RouterStatus):
     def await_model(self, name) -> None:
         """Hold a request for `name` until that model is registered, at most REGISTER_WAIT_S: ServerStarting (a 503
         with Retry-After) when it is not by then, ModelUnavailable when its checks failed or it is still to come."""
+        name = self.real_name(name)
         if (coming := coming_reason(name)) is not None and self.service_for(name) is None:
             raise ModelUnavailable(f"{name} is not ready: {coming}")
         if self.registry is None or (self.registry.done and self.registry.slot_for(name) is None):
@@ -223,6 +224,7 @@ class Router(RouterQueue, RouterStatus):
 
     def service_for(self, name) -> object | None:
         """A listed id first, then a file name. Only a single name may be omitted."""
+        name = self.real_name(name)
         if name is None:
             return self.front if self.one_name else None
         if self.registry is not None:
@@ -232,6 +234,15 @@ class Router(RouterQueue, RouterStatus):
             if match is not None:
                 return match
             return next((svc for svc in self.services if name in svc.served_names()), None)
+
+    def real_name(self, name):
+        """The id behind the name that means "the model on the card" (startup.current_name): the one shown, or the first in the config before one is."""
+        if name is None or name != current_name():
+            return name
+        svc = self.shown()
+        if svc is not None:
+            return svc.model
+        return self.registry.slots[0].name if self.registry is not None and self.registry.slots else name
 
     def shown(self):
         """The status routes show a swap target, an externally held model, the current model, or the first."""

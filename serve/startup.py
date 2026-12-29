@@ -37,6 +37,38 @@ def coming_models() -> dict[str, str]:
         return {}
 
 
+def current_name() -> str | None:
+    """The extra name BASALT_CURRENT_NAME gives to the model on the card, whichever it is: a request under it never switches models."""
+    return os.environ.get("BASALT_CURRENT_NAME") or None
+
+
+def current_row(rows: list[dict]) -> dict | None:
+    """That name's row for /v1/models: what every model listed can do, so that it stays true after a switch. None without the name or a model."""
+    name = current_name()
+    if not name or not rows:
+        return None
+    inputs = [r.get("architecture", {}).get("input_modalities") or ["text"] for r in rows]
+    contexts = [r["context_length"] for r in rows if r.get("context_length")]
+    return {"id": name, "object": "model", "created": rows[0].get("created", 0), "owned_by": rows[0].get("owned_by", "basalt"),
+            "architecture": {"input_modalities": [m for m in inputs[0] if all(m in i for i in inputs)], "output_modalities": ["text"]},
+            **({"context_length": min(contexts)} if contexts else {})}
+
+
+def card_once(rows: list[dict]) -> dict | None:
+    """That name's model card for Olares Router, given out one time: BASALT_CARD_ONCE names the file that remembers it. A Router that reads the models from
+    /v1/models takes no capability from there, and one that is always given a card lists that model alone; after one card it keeps what the card said."""
+    path, row = os.environ.get("BASALT_CARD_ONCE"), current_row(rows)
+    if not path or row is None or "context_length" not in row:
+        return None
+    try:
+        with open(path, "x", encoding="utf-8") as f:
+            f.write(row["id"] + "\n")
+    except OSError:                              # given out already, or nowhere to remember it
+        return None
+    keys = ["function_calling", "parallel_function_calling", "tool_choice", "reasoning", "reasoning_effort"] + (["vision"] if "image" in row["architecture"]["input_modalities"] else [])
+    return {"name": row["id"], "mode": "chat", "supports": {f"supports_{k}": True for k in keys}, "context_size": row["context_length"]}
+
+
 class Shared:
     """What the router and the handler need before any model exists: the settings every model shares, from the parsed
     command line and config file (a Service holds the same names when the router has no registration to wait for)."""

@@ -79,6 +79,11 @@ A program that starts the server on the models it has and adds others later can 
 its path in the environment variable `BASALT_COMING`. The file is read at each request: one for such a name gets a 503 with the reason
 (`NAME is not ready: downloading, 43 %`), where the one model configured would have answered it.
 
+`BASALT_CURRENT_NAME=NAME` in the environment adds one name for the model on the card, whichever it is: a request under it is answered by
+the model shown on the page and never causes a swap. `/v1/models` lists it last, with the inputs every model takes and the smallest of
+their contexts. With `BASALT_CARD_ONCE=FILE` as well, the first `GET /api/model-spec` gets that name's model card and the file is made;
+every later one is a 404. That is for Olares Router, which takes abilities from a card only and lists nothing else while it gets one.
+
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.

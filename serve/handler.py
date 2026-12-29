@@ -23,7 +23,7 @@ from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.session_dates import session_date_kw
-from serve.startup import RETRY_AFTER_S
+from serve.startup import RETRY_AFTER_S, card_once, current_row
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
@@ -556,9 +556,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._status()
             elif path == "/api/extra/version":
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
+            elif path == "/api/model-spec":
+                if self._authorized():
+                    card = card_once(router.models())
+                    self._json(200, card) if card else self._json(404, {"error": {"message": "not found"}})
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
                     models = router.models()
+                    models = [*models, row] if (row := current_row(models)) else models
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
             elif path.startswith("/v1/models/") or path.startswith("/models/"):

@@ -187,5 +187,57 @@ class ModelToCome(Base):
             self.assertEqual(self.post(path, {"model": "Second", **PATHS[path]})[0], 200, text)
 
 
+class CurrentName(Base):
+    """BASALT_CURRENT_NAME: one more name, for the model on the card. A request under it switches nothing, and it is listed with what every model can do."""
+    MODELS = (("One", "one.basalt"), ("Two", "two.basalt"))
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.once = Path(folder.name) / "card"
+        env = mock.patch.dict(os.environ, {"BASALT_CURRENT_NAME": "Anaelith", "BASALT_CARD_ONCE": str(self.once)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def get(self, path):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            c.request("GET", path)
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            c.close()
+
+    def test_it_answers_with_the_model_on_the_card(self):
+        path = "/v1/chat/completions"
+        for name in ("Two", "One", "Two"):
+            self.assertEqual(self.post(path, {"model": name, **PATHS[path]})[0], 200)
+            for p, body in PATHS.items():
+                status, raw = self.post(p, {"model": "Anaelith", **body})
+                self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(self.post(path, {"model": "Anaelith", **PATHS[path]})[1])["model"], name)
+            self.assertEqual(self.get("/health")[1]["model"], name)
+        self.assertEqual(self.post(path, {"model": "Three", **PATHS[path]})[0], 404)
+
+    def test_it_is_listed_last_and_not_on_the_page(self):
+        rows = self.get("/v1/models")[1]["data"]
+        self.assertEqual([r["id"] for r in rows], ["One", "Two", "Anaelith"])
+        self.assertEqual(rows[-1]["context_length"], min(r["context_length"] for r in rows[:-1]))
+        self.assertEqual([r["id"] for r in self.get("/metrics?format=json")[1]["models"]], ["One", "Two"])
+
+    def test_its_card_is_given_once(self):
+        status, card = self.get("/api/model-spec")
+        self.assertEqual((status, card["name"], card["mode"]), (200, "Anaelith", "chat"))
+        self.assertTrue(card["supports"]["supports_function_calling"])
+        self.assertNotIn("supports_vision", card["supports"])               # these models read text only
+        self.assertEqual(self.get("/api/model-spec")[0], 404)
+        self.once.unlink()
+        with mock.patch.dict(os.environ, {"BASALT_CURRENT_NAME": ""}):
+            self.assertEqual(self.get("/api/model-spec")[0], 404)
+            self.assertEqual(len(self.get("/v1/models")[1]["data"]), 2)
+        self.assertFalse(self.once.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
