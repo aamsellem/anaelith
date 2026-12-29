@@ -403,7 +403,10 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
         wrong(f'{where}: an entry with a "base" needs an "alias", the name its requests ask for')
     elif any(e.get("alias") == alias for k, e in enumerate(entries) if k != i):
         wrong(f"{where}.alias: {json.dumps(alias, ensure_ascii=False)} names two entries: give each its own alias")
-    if "adapter" not in entry:
+    uncensored = entry.get("uncensored")
+    if "uncensored" in entry and not isinstance(uncensored, bool):
+        wrong(f"{where}.uncensored: true or false, not {json.dumps(uncensored)}")
+    if "adapter" not in entry and not isinstance(uncensored, bool):
         wrong(f'{where}: an entry with a "base" needs an "adapter", the file it runs with')
     for key, value in entry.items():
         try:
@@ -414,12 +417,12 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
                 raise ValueError(f'{where}.{key}: an entry with a "base" runs on that entry\'s model: leave "model" out')
             elif name in adapters.OPTIONS:
                 argv[name] = option_words(where, key, value, known[name], here)
-            elif name not in ("alias", "base"):
+            elif name not in ("alias", "base", "uncensored"):
                 raise ValueError(f"{where}.{key}: not a setting of an adapter entry: the engine is the base entry\'s, so set it there "
                                  "(an adapter entry has its own sampling and thinking settings)")
         except ValueError as e:
             wrong(str(e))
-    return [adapters.AdapterEntry(i, alias, base, [w for ws in argv.values() for w in ws], words, files)] if good else []
+    return [adapters.AdapterEntry(i, alias, base, [w for ws in argv.values() for w in ws], words, files, uncensored)] if good else []
 
 
 def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, text: str | None = None) -> list[tuple]:

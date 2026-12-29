@@ -15,11 +15,11 @@ SETTINGS = ("sampling_defaults", "fit_max_tokens", "reasoning_budget_tokens", "r
 class AdaptedService(Service):
     """Every attribute but its own is the base service's, read and written there: one engine, one queue, one set of figures.
     A method runs on this object, so it sees this entry's name and settings."""
-    OWN = frozenset({"base", "model", "adapter", "_effort_probe", *SETTINGS})
+    OWN = frozenset({"base", "model", "adapter", "uncensored", "_effort_probe", *SETTINGS})
 
-    def __init__(self, base: Service, model: str, adapter: str, settings: dict):
+    def __init__(self, base: Service, model: str, adapter: str, settings: dict, uncensored: bool | None = None):
         object.__setattr__(self, "base", base)
-        for key, value in {"model": model, "adapter": adapter, "_effort_probe": None,
+        for key, value in {"model": model, "adapter": adapter, "uncensored": uncensored, "_effort_probe": None,
                            **{k: settings.get(k, getattr(base, k)) for k in SETTINGS}}.items():
             object.__setattr__(self, key, value)
 
@@ -39,13 +39,13 @@ class AdaptedService(Service):
 
     def on(self, replica: Service) -> Service:
         """The same entry on another replica of the base's pool."""
-        return self if replica is self.base else AdaptedService(replica, self.model, self.adapter, {k: getattr(self, k) for k in SETTINGS})
+        return self if replica is self.base else AdaptedService(replica, self.model, self.adapter, {k: getattr(self, k) for k in SETTINGS}, self.uncensored)
 
     def served_names(self) -> list[str]:
         return [self.model]
 
     def model_entry(self) -> dict:
-        return {**super().model_entry(), "parent": self.base.model}
+        return {**super().model_entry(), "parent": self.base.model, **({} if self.uncensored is None else {"uncensored": self.uncensored})}
 
     def with_defaults(self, sampling):
         return {**(super().with_defaults(sampling) or {}), ADAPTER_KEY: self.adapter}
@@ -72,6 +72,6 @@ def adapted_services(svc: Service, a, cfg: dict) -> list:
             "sampling_defaults": sampling, "fit_max_tokens": own.fit_max_tokens,
             "reasoning_budget_tokens": own.reasoning_budget_tokens or 0, "reasoning_wrap_up_mode": own.reasoning_wrap_up,
             "answer_room": own.answer_room, "reasoning_effort": own.reasoning_effort,
-            "thinking_loop_tokens": own.thinking_loop_tokens, "thinking_max_codeblocks": own.thinking_max_codeblocks}))
-        print(tagged("adapter", f"{entry.alias}, on {svc.model}: {' + '.join(Path(f).name for f in entry.files)}"), flush=True)
+            "thinking_loop_tokens": own.thinking_loop_tokens, "thinking_max_codeblocks": own.thinking_max_codeblocks}, entry.uncensored))
+        print(tagged("adapter", f"{entry.alias}, on {svc.model}: {' + '.join(Path(f).name for f in entry.files) or 'the switch of refusals, ' + entry.name[1:]}"), flush=True)
     return out

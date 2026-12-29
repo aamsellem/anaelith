@@ -247,8 +247,8 @@ const BTBar = (function () {
       // "Copied" lies over the facts line, which keeps its place, so the row does not move
       const done = cp ? `<span class="fx cp">${esc(t("topbar.copied"))}</span>` : "";
       const line = facts ? `<span class="fxw"><span class="fx${cp ? " gone" : ""}">${facts}</span>${done}</span>` : done;
-      const rowName = m.parent ? `${m.id} (adapter)` : m.id;
-      const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">adapter</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}`;
+      const tag = m.uncensored === true ? t("chat.uncensored") : m.uncensored === false ? t("chat.censored") : "adapter", rowName = m.parent ? `${m.id} (${tag})` : m.id;
+      const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">${esc(tag)}</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}`;
       const copyLabel = esc(`${m.id}, ${t("topbar.copyModelTitle")}`);
       return `<div class="mi md${m.parent ? " sub" : ""}" role="group" title="${esc([rowName, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${rowName}, ${tip}`)}">`
         + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`

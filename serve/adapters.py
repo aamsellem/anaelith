@@ -30,9 +30,12 @@ class AdapterEntry:
     argv: list[str] = field(default_factory=list)
     words: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
+    uncensored: bool | None = None      # which of the pair this name is; with no adapter of its own, the side of the engine's switch
 
     @property
     def name(self) -> str:
+        if self.uncensored is not None and not self.files:
+            return "@on" if self.uncensored else "@off"
         return engine_name(self.alias)
 
 

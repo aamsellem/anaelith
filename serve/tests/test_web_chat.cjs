@@ -375,6 +375,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             ".cx": makeNode("span"),
             ".mdl": makeNode("span"),
             ".pk": makeNode("span"),
+            ".uns": makeNode("button"),
             ".cu": makeNode("span"),
             ".bub": makeNode("button"),
           };
@@ -820,6 +821,42 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ctx.BTChat.sync();                                   // the picked model unloaded
     assert.equal(stored(), "", "the pick gives way to the default");
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
+  }
+
+  // a model served under two names, with and without its refusals: one line in the menu and a switch, which picks the name asked for
+  {
+    const enc = new TextEncoder(), bodies = [], kept = new Map();
+    const h = bootChat({ btLock: { key: () => "" }, onFetch: async (url, opts) => {
+      if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+      bodies.push(JSON.parse(opts.body)); let n = 0;
+      return { ok: true, status: 200, body: { getReader: () => ({ read: async () => n++ ? { value: undefined, done: true } : { value: enc.encode('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), done: false } }) } };
+    } });
+    h.ctx.localStorage = { getItem: k => (kept.has(k) ? kept.get(k) : null), setItem: (k, v) => kept.set(k, v) };
+    const row = (id, extra = {}) => ({ id, status: { value: "loaded" }, asleep: false, parked_mib: null, ...extra });
+    let models = [row("Qwen4"), row("Qwen4-free", { parent: "Qwen4", uncensored: true })];
+    h.ctx.BTBar.snapshot = () => ({ engine: { max_context: 8192 }, models });
+    h.ctx.BTBar.model = () => models[0].id;
+    const uns = h.aside.querySelector(".uns"), mdl = h.aside.querySelector(".mdl"), pk = h.aside.querySelector(".pk");
+    const ask = async () => { h.ta.value = "q"; h.click(["data-send"]); for (let i = 0; i < 9; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); return bodies.at(-1).model; };
+    h.ctx.BTChat.toggle();
+    assert.deepEqual([uns.hidden, uns.getAttribute("aria-checked"), pk.hidden, mdl.textContent], [false, "false", true, "Qwen4"]);
+    assert.match(uns.innerHTML, /<span>Censored<\/span>/);
+    assert.equal(await ask(), "Qwen4");
+    h.click(["data-uns"]);
+    assert.equal(uns.getAttribute("aria-checked"), "true");
+    assert.match(uns.innerHTML, /<span>Uncensored<\/span>/);
+    assert.equal(await ask(), "Qwen4-free");
+    models = [row("Nano"), row("Nano-plain", { parent: "Nano", uncensored: false })];
+    h.ctx.BTChat.sync();
+    assert.equal(await ask(), "Nano", "the choice holds for the next model, whichever of its names is the uncensored one");
+    h.click(["data-uns"]);
+    assert.equal(await ask(), "Nano-plain");
+    models = [row("Muse")];
+    h.ctx.BTChat.sync();
+    assert.equal(uns.hidden, true, "a model with one name has no switch");
+    models = [row("Qwen4"), row("Qwen4-tone", { parent: "Qwen4" })];
+    h.ctx.BTChat.sync();
+    assert.deepEqual([uns.hidden, pk.hidden], [true, false], "another adapter entry stays a model of the menu");
   }
 
   // a reply grows: the log stays at its end until the reader scrolls up, by however little; back near the end it follows again

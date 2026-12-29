@@ -756,22 +756,6 @@ const drawLogStatus = () => text($("#log-status"), { connecting: BTI18N.t('ui.co
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[logConn]);
 
 /* ---- pricing dialog ---- */
-/* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
-function openSupport() {
-  let d = $("#support-dlg");
-  if (!d) {
-    d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
-    const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-    const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span data-i18n="${note}"></span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.monthlyOrOneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
-    BTI18N.apply(d);
-    document.body.append(d);
-    d.onclick = e => { if (e.target === d) d.close(); };
-  }
-  d.showModal();
-}
-$("#support").onclick = openSupport;
-
 /* ---- a yes or no in the same dialog: `title`, `yes` and `no` are dictionary keys. Resolves to true for yes; no has the focus, and
    Escape and a click outside mean no ---- */
 function confirm({ title, yes, no }) {

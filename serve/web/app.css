@@ -622,7 +622,7 @@ a.tot { color: inherit; text-decoration: none; }
   #log > div { grid-template-columns: 62px minmax(0, 1fr); }
   #log u { display: none; }
   #log { font-size: var(--fs-meta); }
-  .tot, .heart { display: none; }
+  .tot { display: none; }
   .key { flex-wrap: wrap; white-space: normal; }
 }
 
@@ -679,21 +679,6 @@ a.tot { color: inherit; text-decoration: none; }
 /* the landing page's .btn */
 .price-save { min-height: 34px; padding: 0 16px; border: 1px solid var(--accent-line); border-radius: 8px; font: 500 13px/1 var(--font-sans); color: var(--accent); }
 .price-save:hover { filter: brightness(1.1); background: rgba(255, 122, 61, .06); }
-
-/* ---------- support: the footer heart and its dialog ---------- */
-.heart { flex: none; display: inline-flex; align-items: center; padding: 4px; margin-right: -4px; border-radius: 6px; color: var(--fg-3); transition: color .15s; }
-.heart:hover { color: var(--accent); }
-.support-links { display: flex; flex-direction: column; gap: 8px; padding: 18px 24px 0; }
-.support-link { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 10px;
-  background: var(--bg); color: var(--fg); text-decoration: none; transition: border-color .12s, background .12s; }
-.support-link:hover { border-color: var(--accent-line); background: rgba(255, 122, 61, .04); }
-.support-link b { font: 500 14px/1 var(--font-sans); }
-.support-link span { font: 400 12px/1 var(--font-sans); color: var(--fg-3); }
-.support-link svg { flex: none; color: var(--fg-3); margin-left: auto; }
-.support-link:hover svg { color: var(--accent); }
-.support-alt { padding: 16px 24px 0; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
-.support-alt a { color: var(--fg-2); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
-.support-alt a:hover { color: var(--accent); text-decoration-color: var(--accent-line); }
 
 /* ---------- the request monitor page: a list of requests beside one read as a transcript ---------- */
 .mon { flex: 1; min-height: 0; height: calc(calc(100 * var(--vh)) - var(--head) - var(--foot)); display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); column-gap: 40px; }
@@ -857,6 +842,16 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .pk .mi .ic { width: 14px; height: 14px; }  /* the check and the sleep mark, sized to the row's text */
 #chat .pk .mi[aria-checked="true"] { color: var(--fg); }
 #chat .pk .mi .ic.zz { color: var(--accent); }
+/* the switch of a model served with and without its refusals */
+#chat .uns { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 24px; margin-inline-start: 10px; padding: 0 4px; border-radius: 4px; font: 400 12px/1 var(--font-sans); color: var(--fg-3); }
+#chat .uns[hidden] { display: none; }
+#chat .uns i { flex: none; width: 24px; height: 14px; border-radius: 7px; background: var(--basalt-700); position: relative; transition: background .15s; }
+#chat .uns i::after { content: ""; position: absolute; top: 2px; inset-inline-start: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--fg-2); transition: inset-inline-start .15s; }
+#chat .uns[aria-checked="true"] { color: var(--fg); }
+#chat .uns[aria-checked="true"] i { background: var(--accent); }
+#chat .uns[aria-checked="true"] i::after { inset-inline-start: 12px; background: #fff; }
+#chat .uns:hover:not(:disabled) { color: var(--fg); }
+#chat .uns:disabled { cursor: default; opacity: .6; }
 #chat .clog { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 #chat.buddy-on .nil { display: none; }
 #chat .nil { margin: auto; max-width: 240px; text-align: center; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }

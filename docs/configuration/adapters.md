@@ -24,7 +24,10 @@ name to another swaps nothing, and requests for all of them run at the same time
 
 - `alias`: the name requests ask for. Required.
 - `base`: the alias of the model entry it runs on. That entry has a `model`; it cannot be an adapter entry itself.
-- `adapter`: what it runs with. Required.
+- `adapter`: what it runs with. Required, except with `uncensored`.
+- `uncensored`: `true` or `false`, for a model served with and without its refusals: which of the two this name is, the base entry
+  being the other. The web chat then shows one model with a switch. Without an `adapter`, the name is that side of the switch the
+  engine was started with (`BASALT_LORA` on Mistral 5, an unnamed `--adapter`).
 - Its own sampling defaults and thinking settings: `temperature`, `top-p`, `top-k`, `min-p`, the penalties, `seed`,
   `reasoning-effort`, `reasoning-budget-tokens`, `reasoning-wrap-up`, `thinking-loop-tokens`, `thinking-max-codeblocks`, `answer-room`,
   `fit-max-tokens`. It takes the top-level `engine`'s values for these, not the base entry's.

@@ -58,6 +58,15 @@ class Config(Files):
         self.assertEqual([x for x in start_items(words, []) if x.startswith("adapter")], [f"adapter={self.here / 'always'}"])
         self.assertEqual((a.temperature, a.adapter_files), (0.9, [str(self.here / "always")]))
 
+    def test_a_name_may_be_a_side_of_the_engines_switch(self):
+        path = self.file(BASE, {"alias": "free", "base": "Qwen4", "uncensored": True}, {"alias": "plain", "base": "Qwen4", "uncensored": False},
+                         {"alias": "own", "base": "Qwen4", "uncensored": True, "adapter": "a"})
+        a, _, words, _ = model_settings(build_parser(), ["--config", path])[0]
+        self.assertEqual([words[i + 1] for i, w in enumerate(words) if w == "--adapter"], [str(self.here / "a") + ",name=own"])
+        self.assertEqual([(e.name, e.uncensored) for e, _ in a.adapters], [("@on", True), ("@off", False), ("own", True)])
+        with self.assertRaisesRegex(ValueError, "uncensored: true or false"):
+            model_settings(build_parser(), ["--config", self.file(BASE, {"alias": "x", "base": "Qwen4", "uncensored": "yes"})])
+
     def test_errors_name_the_entry(self):
         one = {"alias": "x", "base": "Qwen4", "adapter": "a"}
         for entries, path, text in (
@@ -152,6 +161,10 @@ class Requests(unittest.TestCase):
         rows = self.ask("GET", "/v1/models")[1]["data"]
         self.assertEqual([(m["id"], m.get("parent")) for m in rows], [("Qwen4", None), ("Qwen4 pi", "Qwen4")])
         self.assertEqual(self.ask("GET", "/v1/models/Qwen4%20pi")[1]["parent"], "Qwen4")
+
+    def test_a_row_says_which_side_it_is(self):
+        self.assertNotIn("uncensored", self.view.model_entry())
+        self.assertEqual(AdaptedService(self.svc, "free", "@on", {}, True).model_entry()["uncensored"], True)
 
     def test_a_wrong_name_is_a_404_beside_adapters(self):
         self.assertEqual(self.chat("Qwen4 pie")[0], 404)
