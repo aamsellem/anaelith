@@ -1,17 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Anaelith">
-  <defs>
-    <linearGradient id="ember" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FFC566"/>
-      <stop offset="0.55" stop-color="#F2662B"/>
-      <stop offset="1" stop-color="#C9461C"/>
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="14" fill="#0E1114"/>
-  <polygon points="47.59,23.90 54.60,27.95 54.60,36.05 47.59,40.10 40.57,36.05 40.57,27.95" fill="#2C353E"/>
-  <polygon points="39.79,37.40 46.81,41.45 46.81,49.55 39.79,53.60 32.78,49.55 32.78,41.45" fill="#222A31"/>
-  <polygon points="24.21,37.40 31.22,41.45 31.22,49.55 24.21,53.60 17.19,49.55 17.19,41.45" fill="#2C353E"/>
-  <polygon points="16.41,23.90 23.43,27.95 23.43,36.05 16.41,40.10 9.40,36.05 9.40,27.95" fill="#222A31"/>
-  <polygon points="24.21,10.40 31.22,14.45 31.22,22.55 24.21,26.60 17.19,22.55 17.19,14.45" fill="#3A4550"/>
-  <polygon points="39.79,10.40 46.81,14.45 46.81,22.55 39.79,26.60 32.78,22.55 32.78,14.45" fill="#2C353E"/>
-  <polygon points="32.00,23.90 39.01,27.95 39.01,36.05 32.00,40.10 24.99,36.05 24.99,27.95" fill="url(#ember)"/>
-</svg>
+<svg role="img" aria-label="Anaelith" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512"><defs>
+<radialGradient id="bg" cx="50%" cy="64%" r="75%"><stop offset="0" stop-color="#2A1A17"/><stop offset=".45" stop-color="#14110F"/><stop offset="1" stop-color="#0A0A0C"/></radialGradient>
+<radialGradient id="halo" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#FF7A2E" stop-opacity=".6"/><stop offset=".4" stop-color="#F2551B" stop-opacity=".2"/><stop offset="1" stop-color="#F2551B" stop-opacity="0"/></radialGradient>
+<linearGradient id="l1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFF3E2"/><stop offset=".5" stop-color="#FFC27A"/><stop offset="1" stop-color="#FF8A3C"/></linearGradient>
+<linearGradient id="l2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFB45E"/><stop offset="1" stop-color="#E8531C"/></linearGradient>
+<linearGradient id="r1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F2662B"/><stop offset="1" stop-color="#A62C12"/></linearGradient>
+<linearGradient id="r2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C23F17"/><stop offset="1" stop-color="#5E1710"/></linearGradient>
+<linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFD08A"/></linearGradient>
+</defs><rect width="512" height="512" rx="112" fill="url(#bg)"/><circle cx="256" cy="372" r="250" fill="url(#halo)"/><g transform="translate(256 256) scale(1.12) translate(-256 -250)"><polygon points="256,71 79,429 185,429 257,269" fill="#F39A4B"/><polygon points="256,71 433,429 327,429 255,269" fill="#A83213"/><polygon points="256,323 226,374 256,429 286,374" fill="#FFC062"/><polygon points="256,70 78,430 128,430 256,158" fill="url(#l1)"/><polygon points="256,158 128,430 186,430 256,268" fill="url(#l2)"/><polygon points="256,158 384,430 326,430 256,268" fill="url(#r2)"/><polygon points="256,70 434,430 384,430 256,158" fill="url(#r1)"/><polygon points="256,322 224,374 256,374" fill="#FFFFFF"/><polygon points="256,322 288,374 256,374" fill="#FFE0A8"/><polygon points="224,374 256,430 256,374" fill="#FFB24D"/><polygon points="288,374 256,430 256,374" fill="#FF7A24"/></g></svg>
