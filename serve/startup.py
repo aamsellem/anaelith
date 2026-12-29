@@ -22,15 +22,19 @@ STARTING, READY, FAILED = "starting", "ready", "failed"
 def coming_reason(name) -> str | None:
     """Why the model `name` is not served yet, from the JSON file {name: reason} that BASALT_COMING points at: whoever starts
     the server writes there the models it still downloads and will add. None without the file or the name."""
+    return coming_models().get(name) if isinstance(name, str) else None
+
+
+def coming_models() -> dict[str, str]:
+    """All of that file, for the page's list; {} without it or when it is not such an object."""
     path = os.environ.get("BASALT_COMING")
-    if not path or not isinstance(name, str):
-        return None
+    if not path:
+        return {}
     try:
         with open(path, encoding="utf-8") as f:
-            reason = json.load(f).get(name)
+            return {name: reason for name, reason in json.load(f).items() if isinstance(reason, str)}
     except (OSError, ValueError, AttributeError):
-        return None
-    return reason if isinstance(reason, str) else None
+        return {}
 
 
 class Shared:

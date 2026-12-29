@@ -31,7 +31,7 @@ function boot(url) {
   };
   vm.runInNewContext(web("shell.js") + "\nglobalThis.BTShell = BTShell;", ctx);
   const click = (name, mods = {}) => {
-    const a = { dataset: { view: name }, href: new URL(name === "requests" ? "api-monitor" : "./", loc.href).href };
+    const a = { dataset: { view: name }, href: new URL(name === "requests" ? "api-monitor" : "console", loc.href).href };
     const e = { defaultPrevented: false, button: 0, target: { closest: () => a }, preventDefault() { this.defaultPrevented = true; }, ...mods };
     listeners.click(e);
     return e;
@@ -40,12 +40,12 @@ function boot(url) {
 }
 
 // the URL to view map: both pages, the trailing slash, anything else is the Console
-const { BTShell } = boot("/").ctx;
-for (const [p, v] of [["/", "console"], ["/api-monitor", "requests"], ["/api-monitor/", "requests"], ["/proxy/api-monitor", "requests"], ["/other", "console"], ["/api-monitor-x", "console"]])
+const { BTShell } = boot("/console").ctx;
+for (const [p, v] of [["/console", "console"], ["/console/", "console"], ["/api-monitor", "requests"], ["/api-monitor/", "requests"], ["/proxy/api-monitor", "requests"], ["/other", "console"], ["/api-monitor-x", "console"]])
   assert.equal(BTShell.viewOf(p), v, p);
 
 // a cold load of each URL starts exactly its view and hides the other
-for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor", "requests", "console"]]) {
+for (const [url, shown, hidden] of [["/console", "console", "requests"], ["/api-monitor", "requests", "console"]]) {
   const t = boot(url);
   assert.equal(t.n[shown].start, 1); assert.equal(t.n[hidden].start, 0);
   assert.equal(t.els["view-" + shown].hidden, false); assert.equal(t.els["foot-" + shown].hidden, false);
@@ -57,7 +57,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
 
 // Console -> Requests -> Console by nav clicks: no reload, one start per show, one stop per hide, focus on the view
 {
-  const t = boot("/");
+  const t = boot("/console");
   const e = t.click("requests");
   assert.ok(e.defaultPrevented);
   assert.equal(t.loc.pathname, "/api-monitor");
@@ -67,7 +67,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
   assert.equal(t.els["view-requests"].focused, 1);
   assert.equal(t.els["view-console"].hidden, true); assert.equal(t.els["view-requests"].hidden, false);
   t.click("console");
-  assert.equal(t.loc.pathname, "/");
+  assert.equal(t.loc.pathname, "/console");
   assert.deepEqual([t.n.console.start, t.n.console.stop, t.n.requests.start, t.n.requests.stop], [2, 1, 1, 1]);
   assert.equal(t.doc.title, "Anaelith");
   assert.equal(t.els["view-console"].focused, 1);
@@ -83,7 +83,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
   assert.equal(t.doc.title, "Anaelith requests");
   t.listeners.popstate();                                  // the same URL again: nothing changes
   assert.equal(t.n.requests.start, 2);
-  t.setUrl("/"); t.listeners.popstate();
+  t.setUrl("/console"); t.listeners.popstate();
   assert.deepEqual([t.n.console.start, t.n.requests.stop], [3, 2]);
 
   // at every moment at most one view is running
@@ -93,17 +93,17 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
 
 // modified clicks and other buttons are left to the browser
 {
-  const t = boot("/");
+  const t = boot("/console");
   for (const mods of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
     const e = t.click("requests", mods);
     assert.ok(!e.defaultPrevented, JSON.stringify(mods));
   }
-  assert.equal(t.n.requests.start, 0); assert.equal(t.loc.pathname, "/");
+  assert.equal(t.n.requests.start, 0); assert.equal(t.loc.pathname, "/console");
 }
 
 // the state stream is the shell's: it reaches only the view on screen; a key reconnects it and wakes the view
 {
-  const t = boot("/");
+  const t = boot("/console");
   const seen = [];
   t.ctx.BTViews.console.state = d => seen.push(d);
   t.ctx.BTViews.console.unlocked = () => seen.push("unlocked");

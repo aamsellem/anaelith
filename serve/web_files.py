@@ -61,15 +61,15 @@ def load(path: Path) -> Asset | None:
     return asset
 
 
-def page(api_script: bytes = b"") -> Asset | None:
-    """The console page with its web/NAME references versioned, and `api_script` put before its first script. Built
+def page(api_script: bytes = b"", name: str = "index.html") -> Asset | None:
+    """A page (the console, or home.html) with its web/NAME references versioned, and `api_script` put before its first script. Built
     once per state of its files (a stat each), so an edited file shows on the next load."""
-    index = load(WEB / "index.html")
+    index = load(WEB / name)
     if index is None:
         return None
-    names = {m.decode() for m in REF.findall(index.body)}
-    files = {name: load(WEB / name) for name in names}
-    key = (index.stamp, api_script, tuple(sorted((n, a.stamp if a else None, a.hash if a else None)
+    refs = {m.decode() for m in REF.findall(index.body)}
+    files = {ref: load(WEB / ref) for ref in refs}
+    key = (name, index.stamp, api_script, tuple(sorted((n, a.stamp if a else None, a.hash if a else None)
                                                  for n, a in files.items())))
     with _lock:
         hit = _pages.get(key)

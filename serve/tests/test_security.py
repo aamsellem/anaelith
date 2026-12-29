@@ -402,7 +402,7 @@ class OverHttp(unittest.TestCase):
         # a foreign site must not frame the page (its buttons load, unload and reset the server); the server's own
         # origin, local apps and the --trusted-origin pages may
         self.start(trusted_origins=["https://host.example.com"])
-        for path in ("/", "/api-monitor", "/docs", "/redoc"):
+        for path in ("/", "/console", "/api-monitor", "/docs", "/redoc"):
             with self.subTest(path=path):
                 c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
                 try:

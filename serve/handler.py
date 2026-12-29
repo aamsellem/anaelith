@@ -107,7 +107,7 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
+    "", "/console", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
@@ -491,8 +491,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
-                asset = web_files.page(api_script)          # api_script: split ports, before any script, where the client APIs are
+            if path in ("", "/console", "/api-monitor"):    # the home page, and one shell for the console's two views; inert without the data, so no key
+                asset = web_files.page(api_script, "index.html" if path else "home.html")          # api_script: split ports, before any script, where the client APIs are
                 if asset is None:
                     return self._json(404, {"error": {"message": "not found"}})
                 return self._static(asset, "text/html; charset=utf-8", "no-cache",

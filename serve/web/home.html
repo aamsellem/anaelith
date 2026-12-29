@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<script>if (/(^#|&)tab=/.test(location.hash)) location.replace("console" + location.hash);   // a bookmark of the console's tabs, from when it was here</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Anaelith</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/outfit-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/home.css">
+</head>
+<body>
+<canvas id="scene" aria-hidden="true"></canvas>
+<header>
+  <a class="brand" href="./"><img src="web/mark.svg" alt="" width="34" height="34"><span>Anaelith</span></a>
+  <p id="note" role="status"></p>
+  <select id="lang"></select>
+  <a class="adv" href="./console" data-t="console"></a>
+</header>
+<main>
+  <section id="models"></section>
+  <section id="card" aria-live="polite">
+    <div class="core"><img src="web/mark.svg" alt=""></div>
+    <h1 id="now"></h1>
+    <p id="fact"></p>
+  </section>
+  <section id="speed">
+    <p class="num"><b id="tps">0</b> <span data-t="tps"></span></p>
+    <p id="speednote"></p>
+    <ol id="marks" aria-hidden="true"></ol>
+    <div class="axis" aria-hidden="true"><span data-t="t2"></span><span data-t="t1"></span><span data-t="t0"></span></div>
+  </section>
+  <section id="chat">
+    <div id="log" tabindex="0"></div>
+    <form id="ask">
+      <div id="pics"></div>
+      <textarea id="text" rows="1"></textarea>
+      <div class="bar">
+        <label class="pic"><input id="file" type="file" accept="image/*" multiple hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5h14v11H3zM3 13l4-4 3.5 3.5L13 10l4 4M13 7.5h.01"/></svg><span data-t="image"></span></label>
+        <button type="button" id="fresh" data-t="fresh"></button>
+        <button type="submit" id="send"></button>
+      </div>
+    </form>
+  </section>
+</main>
+<script src="web/home-i18n.js"></script>
+<script src="web/home.js"></script>
+</body>
+</html>

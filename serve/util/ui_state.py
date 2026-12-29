@@ -3,6 +3,8 @@ import json
 import threading
 import time
 
+from serve.startup import coming_models
+
 
 class UIState:
     def __init__(self, router):
@@ -45,6 +47,8 @@ class UIState:
                 if key != previous or time.monotonic() >= deadline:
                     data = self.router.metrics(self.router.shown(), include_slots=True, combined=True) if self.router.services \
                         else self.router.starting_frame()
+                    if coming := coming_models():
+                        data = {**data, "coming": coming}
                     pack = lambda d: b"event: state\ndata: " + json.dumps(d, ensure_ascii=False).encode() + b"\n\n"
                     frame, config = pack(data), getattr(getattr(self.router, "shared", None), "config_text", None)
                     edit_frame = pack({**data, "config_restart": True}) if config is not None and config.pending() else frame

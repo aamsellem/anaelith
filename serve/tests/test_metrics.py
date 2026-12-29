@@ -218,15 +218,19 @@ class Http(unittest.TestCase):
 
     def test_both_urls_serve_the_one_shell(self):
         pages = {}
-        for path in ("/", "/?x=1", "/api-monitor", "/api-monitor/", "/api-monitor?id=1", "/#tab=logs"):
+        for path in ("/console", "/console/", "/console?x=1", "/api-monitor", "/api-monitor/", "/api-monitor?id=1", "/console#tab=logs"):
             with urllib.request.urlopen(self.base + path, timeout=10) as r:
                 self.assertEqual(r.status, 200, path)
                 self.assertTrue(r.headers["Content-Type"].startswith("text/html"), path)
                 pages[path] = r.read()
         self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
-        body = pages["/"]
+        body = pages["/console"]
         for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
             self.assertIn(part, body)
+        with urllib.request.urlopen(self.base + "/", timeout=10) as r:      # the home page is a document of its own
+            home = r.read()
+        self.assertIn(b"web/home.js", home)
+        self.assertNotIn(b"web/app.js", home)
 
     def test_monitor_keeps_timings_with_the_request_that_ran(self):
         body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}

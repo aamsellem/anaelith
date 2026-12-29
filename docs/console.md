@@ -1,9 +1,20 @@
 # The web console
 
-The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
+The server's address opens the home page; the console is at `/console`, one click away. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
 this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
 page. With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
 ([its own port](running.md#the-page-on-its-own-port---web-port)).
+
+## The home page
+
+`/` is the page to pick a model and talk to it. On the left are the configured models: a click loads one, and the model that was
+on the card goes to RAM when it fits (`model-cache-mib`) or back to the disk. A model with a second name marked `uncensored` has a
+Censored / Uncensored switch; it takes effect with the next message, with no load. A model that is still downloading (the file `BASALT_COMING`
+names) shows its progress. On the right is one conversation, with images when the model reads them.
+
+What moves behind them is the engine's state: the ring is the VRAM in use, the light on the lines is a load or an answer being
+written, and the ribbon is the writing speed of the last two minutes. The page asks for less motion when the system does, follows
+the console's language, and asks for the API key when the server has one.
 
 ## The top bar
 
@@ -22,8 +33,7 @@ the icons: Chat, Share, the cogwheel and the `...` menu.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
-The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
-benchmark run as the way to help without money. It never opens by itself.
+The footer has the totals (below). The mark on the left opens the home page.
 
 ## The chat
 

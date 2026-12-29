@@ -1,0 +1,84 @@
+"use strict";
+/* The home page: its words (the same keys and fields in every language, every key used exists), and the page run on a small DOM: the models it lists,
+   the ones on their way, a click that loads one, the uncensored switch, the key form and what a question sends. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
+const js = web("home.js"), html = web("home.html");
+
+// the words
+const words = (() => { const w = {}; vm.runInNewContext(web("home-i18n.js"), { window: w }); return w.HOME_WORDS; })();
+const console_ = [...web("index.html").matchAll(/^ {2}(\w\w): \{ name/gm)].map(m => m[1]).sort();
+assert.deepEqual(Object.keys(words).sort(), console_, "the home page speaks the console's languages");
+const fields = s => (s.match(/\{\w\}/g) || []).sort().join();
+for (const [l, w] of Object.entries(words)) {
+  assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
+  for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
+}
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name"));
+assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
+
+// the page
+function boot({ store = {}, answers = [], language = "en-US" } = {}) {
+  const els = {}, calls = [], session = {};
+  const cls = () => { const s = new Set(); return { add: c => s.add(c), remove: c => s.delete(c), toggle: (c, on) => on ? s.add(c) : s.delete(c), contains: c => s.has(c) }; };
+  const el = id => ({ id, innerHTML: "", textContent: "", value: "", style: {}, dataset: {}, classList: cls(), attrs: {}, children: [], scrollHeight: 0, scrollTop: 0, clientHeight: 0, scrollWidth: 0, clientWidth: 0,
+    setAttribute(k, v) { this.attrs[k] = v; }, focus() {}, append(...x) { this.children.push(...x); }, querySelector: () => null, insertAdjacentHTML(_w, h) { this.innerHTML += h; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }), getContext: () => ({ setTransform() {} }), requestSubmit() { return this.onsubmit({ preventDefault() {} }); } });
+  const $ = s => els[s] || (els[s] = el(s));
+  const kv = o => ({ getItem: k => k in o ? o[k] : null, setItem: (k, v) => { o[k] = String(v); } });
+  let push;
+  const stream = () => ({ ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(r => { push = s => r({ done: false, value: Buffer.from(`event: state\ndata: ${JSON.stringify(s)}\n\n`) }); }) }) } });
+  const ctx = { console, setTimeout, clearTimeout, TextDecoder, AbortController, performance, Float32Array, URLSearchParams, navigator: { language }, localStorage: kv(store), sessionStorage: kv(session),
+    innerWidth: 800, innerHeight: 600, devicePixelRatio: 1, matchMedia: () => ({ matches: false }), requestAnimationFrame: f => { if (f.name !== "frame") f(); }, addEventListener() {}, CSS: { escape: x => x },
+    document: { querySelector: $, querySelectorAll: () => [], documentElement: {}, body: el("body"), createElement: t => el(t), activeElement: null },
+    fetch: async (url, o = {}) => { calls.push({ url, ...o }); if (answers.length) return answers.shift(); if (url.includes("state")) return stream();
+      if (url.includes("chat")) { const l = [...["Bon", "jour"].map(c => ({ choices: [{ delta: { content: c } }] })), { choices: [{ delta: {} }], timings: { predicted_per_second: 200 } }].map(d => `data: ${JSON.stringify(d)}\n`); return { ok: true, body: { getReader: () => ({ read: async () => l.length ? { done: false, value: Buffer.from(l.shift()) } : { done: true } }) } }; }
+      return { ok: true, status: 200, json: async () => ({}) }; } };
+  ctx.window = ctx;
+  vm.runInNewContext(web("home-i18n.js") + "\n" + js, ctx);
+  return { $, calls, session, store, ctx, state: async s => { await tick(); push(s); await tick(); }, html: () => $("#models").innerHTML };
+}
+const tick = () => new Promise(r => setTimeout(r, 5));
+const model = (id, x = {}) => ({ id, status: { value: "unloaded" }, parked_mib: null, asleep: false, context_length: 1048576, architecture: { input_modalities: ["text", "image"] }, ...x });
+const click = d => ({ target: { closest: () => ({ dataset: d }) } });
+
+(async () => {
+  const b = boot(), models = [model("Muse-Glimmer-1.5"), model("Qwen4-35B-A3B", { status: { value: "loaded" } }), model("Qwen4-35B-A3B-Uncensored", { parent: "Qwen4-35B-A3B", uncensored: true, status: { value: "loaded" } })];
+  const coming = { "NemoChonk-Nano": "downloading, 43 % of 75.1 GiB", "NemoChonk-Nano-Uncensored": "downloading, 43 % of 75.1 GiB", "Off-Model": "it is off; turn it on in the app's settings (MODELS)", "Muse-Glimmer-1.5": "stale" };
+  await b.state({ models, live: { state: "idle", slots: { active: 0 } }, coming });
+  assert.equal((b.html().match(/<article/g) || []).length, 3, "two models and one on its way: the pair is one slab, one that is off is none");
+  assert.match(b.html(), /Downloading, 43 %/); assert.doesNotMatch(b.html(), /Off-Model|stale/);
+  assert.match(b.html(), /data-side="1" aria-checked="false">Uncensored/);
+
+  // the switch changes the name a question goes to, with no load
+  b.$("#models").onclick(click({ side: "1" }));
+  assert.equal(b.store["anaelith.uncensored"], "1"); assert.ok(b.ctx.document.body.classList.contains("hot"));
+  b.$("#text").value = "Salut"; await b.$("#ask").requestSubmit();
+  const q = b.calls.find(c => c.url === "v1/chat/completions"), sent = JSON.parse(q.body);
+  assert.equal(sent.model, "Qwen4-35B-A3B-Uncensored"); assert.deepEqual(sent.messages, [{ role: "user", content: "Salut" }]);
+  assert.match(b.$("#log").children[1].innerHTML, /Bonjour[\s\S]*200 tokens per second/);
+  assert.ok(!b.calls.some(c => c.url === "v1/load"));
+
+  // a click on another model loads it, once
+  b.$("#models").onclick(click({ go: "Muse-Glimmer-1.5" })); b.$("#models").onclick(click({ go: "Muse-Glimmer-1.5" }));
+  assert.deepEqual(b.calls.filter(c => c.url === "v1/load").map(c => JSON.parse(c.body)), [{ model: "Muse-Glimmer-1.5" }]);
+  assert.ok(!b.ctx.document.body.classList.contains("hot"), "Muse has one side only");
+
+  // a server with a key: the form, then the key on every request; a wrong one is said
+  const k = boot({ answers: [{ status: 401 }, { status: 401 }], store: { "basalt-lang": "ar" } }); await tick();
+  assert.equal(k.ctx.document.documentElement.dir, "rtl");
+  assert.match(k.$("#log").innerHTML, /type="password"/);
+  k.$("#key input").value = "k3y"; k.$("#key").onsubmit({ preventDefault() {} }); await tick();
+  assert.match(k.$("#log").innerHTML, /role="alert"/);
+  k.$("#key").onsubmit({ preventDefault() {} }); await tick();
+  assert.equal(k.calls.at(-1).headers.Authorization, "Bearer k3y"); assert.equal(k.session["basalt.key"], "k3y");
+  assert.doesNotMatch(k.$("#log").innerHTML, /password/);
+
+  // split ports: the questions go to the API's address
+  assert.match(js, /\$\{API\}v1\/chat\/completions/);
+  console.log("home page: ok"); process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });

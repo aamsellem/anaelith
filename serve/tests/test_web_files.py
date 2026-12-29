@@ -55,6 +55,7 @@ class WebFiles(unittest.TestCase):
         self.web = Path(self.dir.name)
         (self.web / "fonts").mkdir()
         (self.web / "index.html").write_bytes(INDEX)
+        (self.web / "home.html").write_bytes(b'<!doctype html><script src="web/app.js"></script>')
         (self.web / "app.js").write_bytes(JS)
         (self.web / "app.css").write_bytes(CSS)
         (self.web / "logo.png").write_bytes(b"\x89PNG\r\n")
@@ -153,18 +154,18 @@ class WebFiles(unittest.TestCase):
         self.assertIn("content-type", h3)
 
     def test_edited_file_changes_hash_and_page(self):
-        before = self.get("/")[2]
+        before = self.get("/console")[2]
         self.assertIn(f'"web/app.js?v={digest(JS)}"'.encode(), before)
         new = b"console.log('edited');\n"
         (self.web / "app.js").write_bytes(new)
         _, h, body = self.get("/web/app.js")
         self.assertEqual(body, new)
-        after = self.get("/")[2]
+        after = self.get("/console")[2]
         self.assertIn(f'"web/app.js?v={digest(new)}"'.encode(), after)
         self.assertNotIn(digest(JS).encode(), after)
 
     def test_page_versions_known_files_only(self):
-        status, h, body = self.get("/")
+        status, h, body = self.get("/console")
         self.assertIn("200", status)
         self.assertEqual(h["content-type"], "text/html; charset=utf-8")
         self.assertIn(f'"web/app.css?v={digest(CSS)}"'.encode(), body)
@@ -172,6 +173,13 @@ class WebFiles(unittest.TestCase):
         self.assertEqual(body.count(f'"web/app.js?v={digest(JS)}"'.encode()), 2)
         self.assertIn("frame-ancestors", h["content-security-policy"])
         self.assertEqual(self.get("/api-monitor")[2], body)
+
+    def test_the_home_page_is_a_page_of_its_own(self):
+        status, h, body = self.get("/")
+        self.assertIn("200", status)
+        self.assertEqual(body, f'<!doctype html><script src="web/app.js?v={digest(JS)}"></script>'.encode())
+        self.assertIn("frame-ancestors", h["content-security-policy"])
+        self.assertIn(b"BT_API_ORIGIN", web_files.page(b"<script>window.BT_API_ORIGIN = 1</script>", "home.html").body)
 
     def test_page_and_api_script(self):
         page = web_files.page(b'<script>window.BT_API_ORIGIN = "x";</script>\n')
