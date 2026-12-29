@@ -43,4 +43,13 @@ inline bool last_layer_tail_dead(int64_t l, int64_t n_layers, bool has_next_stag
     return true;
 }
 
+/// BF16 lo16 (and non-BF16 lo when slice * lr > rows * n_expert) can overlap routed expert slots.
+/// Consume all deferred rows before the first write that can reach Dm.
+inline int64_t hc_read_step(int64_t rows, int64_t slice, bool bf16, bool deferred, int64_t lr = 1,
+                            int64_t n_expert = 1) {
+    if (!deferred) return slice;
+    if (bf16 || (n_expert > 0 && slice * lr > rows * n_expert)) return rows;
+    return slice;
+}
+
 }  // namespace basalt::prefill::detail

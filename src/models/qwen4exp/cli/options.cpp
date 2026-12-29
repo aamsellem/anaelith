@@ -31,6 +31,12 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
 }
 
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
+    if (o.diag_tier_frozen || o.diag_tier_vram >= 0 || o.diag_tier_ram >= 0) {
+        const char* flag = o.diag_tier_frozen ? "--diag-tier-frozen" : o.diag_tier_vram >= 0 ? "--diag-tier-vram" : "--diag-tier-ram";
+        basalt::log::error("basalt generate", "%s does not apply to this expert cache; --expert-cache sets a total slot count, "
+                          "not a per-layer limit", flag);
+        return 2;
+    }
     // Built-in defaults for what is given nowhere: the fastest settings that need no knowledge of the machine.
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
@@ -149,10 +155,21 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8") return "--kv-disk requires --kv int8";
-    if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
-    if (o.kv_resident < basalt::core::qsa_kv_resident_min())
-        return "--kv-disk requires --kv-resident >= 20480";
+    if (o.kv != "int8" && o.kv != "fp16")
+        return "--kv-disk requires --kv int8 or fp16";
+    // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
+    // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
+    const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));
+    static std::string min_err;   // the CLI reads one reason at a time, on one thread
+    if (o.kv_resident <= 0) {
+        min_err = "--kv-disk requires an explicit positive --kv-resident value (minimum " + std::to_string(min_cells) + ")";
+        return min_err.c_str();
+    }
+    if (o.kv_resident < min_cells) {
+        min_err = "--kv-disk requires --kv-resident >= " + std::to_string(min_cells) +
+                  " for this run's verify windows";
+        return min_err.c_str();
+    }
     if (o.max_running > 1 || o.batch > 1)
         return "--kv-disk currently supports only a single active conversation (--max-running 1)";
     if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
@@ -177,6 +194,30 @@ std::optional<int> lookup_window(const CommonOptions& o) {
                                                                     : basalt::kernels::kGlueMaxT);
 }
 
+int kv_stream_window_rows(const CommonOptions& o) {
+    // the width normalize_speculation_options will land on: lookup's bonus when the flags leave it on
+    const auto width = lookup_window(o);
+    return basalt::kernels::solo_window_rows(o.batch, width ? *width : o.spec);
+}
+
+const char* spec_window_error(const CommonOptions& o) {
+    if (o.spec <= (int) basalt::kernels::kVerifySegMaxT) return nullptr;
+    static const std::string msg = "--spec: the verify window holds at most " +
+                                   std::to_string((int) basalt::kernels::kVerifySegMaxT) + " rows";
+    return msg.c_str();
+}
+
+void narrow_kv_window_to_sessions(Options& o) {
+    // a whole-cache run resolves every block of the context: its windows need no width kept
+    if (o.kv_resident <= 0 || (int64_t) o.kv_resident >= (int64_t) o.max_context) return;
+    const int want = basalt::kernels::solo_window_rows(o.batch, o.spec);
+    const int sized = basalt::core::qsa_kv_window_rows();
+    if (want <= sized) return;
+    basalt::log::warn("basalt generate", "the verify windows keep %d rows: the streamed KV's page tables were sized "
+                                         "for that width, not --spec %d", sized, o.spec);
+    o.spec = sized > 1 ? sized : 2;
+}
+
 bool normalize_speculation_options(Options& o) {
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
@@ -190,8 +231,8 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    // A drafter's own windows stay at 8 rows or fewer (a build with -DBASALT_VERIFY_MAX_T past 8 and a wide --spec):
-    // past 8 its guesses rarely hold and the wider windows cost more than they keep, while a long prompt-lookup copy
+    // A drafter's own windows stay at 8 rows or fewer under a wide --spec: past 8 its guesses rarely hold and the
+    // wider windows cost more than they keep, while a long prompt-lookup copy
     // still fills every row (Qwen4 on a RTX 5090 Laptop, --spec 16: Space Invaders 486 -> 518 t/s, 1-2K-token copies
     // ~1,000 t/s kept).  --mtp-max-t sets it.
     if (const auto width = lookup_window(o)) {

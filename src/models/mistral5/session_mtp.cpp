@@ -3,6 +3,7 @@
 #include "models/mistral5/mtp_experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -10,6 +11,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -40,6 +42,61 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     return check(err);
 }
 
+// A draft_batch settles its slots one after the other: each slot's MTP rows join one call instead of a call of their own
+// (about ten small kernels each). The rows' states are copied now, before the slot's last-state copy overwrites h_last_.
+bool Session::history_queue(int64_t pos0, int rows, const int32_t* next, const float* h) {
+    BatchScratch& b = m_.batch();
+    BatchScratch::History& q = b.hist;
+    if (!q.on || q.rows + rows > q.cap || (int) q.items.size() >= bk::kWindowSegsMax) return false;
+    const size_t E = (size_t) g_.n_embd;
+    float* dst = b.dr.cat + (size_t) q.rows * E;
+    cudaMemcpyAsync(dst, h, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    for (int i = 0; i < rows; ++i) {
+        q.tok.push_back(next[i]);
+        q.pos.push_back((int32_t) (pos0 + i));
+    }
+    q.items.push_back({this, q.rows, rows});
+    q.rows += rows;
+    return true;
+}
+
+// The queued slots' MTP cache rows in one pass over every row, each segment's keys to its own session's cache (the rows
+// are what mtp_history makes of them alone, row by row).
+bool Session::history_flush(std::string& err) {
+    BatchScratch& b = m_.batch();
+    BatchScratch::History& q = b.hist;
+    if (q.items.empty()) return true;
+    const MtpWeights& mt = *m_.mtp();
+    Work& w = b.w;
+    const int E = g_.n_embd, rows = q.rows;
+    const int slot = (int) (b.stage_n++ % kStage);
+    core::window_sync::host_sync(b.stage_ev[slot]);
+    int32_t* io = b.io_h + batch_io_slot_offset(slot, w.R);
+    std::fill(io, io + (size_t) kHistoryIoPlanes * w.R, 0);
+    std::copy(q.tok.begin(), q.tok.end(), io);
+    std::copy(q.pos.begin(), q.pos.end(), io + w.R);
+    cudaMemcpyAsync(w.io, io, (size_t) kHistoryIoPlanes * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    segs_.clear();
+    for (const BatchScratch::History::Item& it : q.items) segs_.push_back({it.s, it.row0, it.rows, (int64_t) q.pos[(size_t) it.row0], 1});
+    stage_row_kv(slot, true);   // the MTP block's row table for these rows: each row's own session's cache
+    cudaEventRecord(b.stage_ev[slot], stream_);
+    try {
+        embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
+        mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
+        mx8(w, mt.eh, w.proj, rows, w.xf);
+        bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
+        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, kMtpState);
+    } catch (const std::exception& e) {
+        segs_.clear();
+        err = e.what();
+        return false;
+    }
+    segs_.clear();
+    q.items.clear(), q.tok.clear(), q.pos.clear();
+    q.rows = 0;
+    return check(err);
+}
+
 // The chain of `n` drafts of `rows` slots, a row each (the segments segs_ name, launches only), on the batch window's scratch:
 // draft_chain's steps on the window kernels, each slot's attention on its own MTP cache.
 void Session::draft_rows(int rows, int n, int64_t keys) {
@@ -59,18 +116,45 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
         if (g_.mtp_shortcut) bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
+        // the routed experts read the block's input before its mixer: with a peer card the route goes first on this
+        // stream and the card's own experts run beside the mixer and the shared expert on the side stream (hiding the
+        // peer wait), merged after them; on one card there is no peer wait to hide
+        const bool fork = g_.mtp_shortcut && m_.experts()->off_card() && m_.experts()->peer();
+        if (fork) {
+            const int32_t* ids = moe_route(w, mt.moe, w.xr, rows, false);
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(side_, fork_ev_, 0);
+            std::swap(stream_, side_);
+            {
+                const bk::PdlScope pdl(true, true);
+                decode_own(w, mt.moe, rows, ids);
+            }
+            std::swap(stream_, side_);
+            cudaEventRecord(join_ev_, side_);
+        }
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         bk::add_rms_norm(b.dr.x, w.upd, nullptr, mt.ffn_norm, rows, E, eps, b.dr.res, w.xf, stream_);
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows);
-        moe(w, mt.moe, g_.mtp_shortcut ? w.xr : w.xf, rows, false, w.routed);   // Flash: the post-attention norm's rows
+        if (fork) {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            moe_finish(w, mt.moe, rows, false, w.routed);
+        } else {
+            moe(w, mt.moe, g_.mtp_shortcut ? w.xr : w.xf, rows, false, w.routed);   // Flash: the post-attention norm's rows
+        }
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
         mx8(w, head, w.hn, rows, b.logits);
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
-        if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
+        if (m_.draft_map()) {
+            // the fused pick cannot run on this device: its three steps unfused, as qwen4exp's slots do
+            bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
+            bk::row_top_prob(b.logits, rows, (int) head.rows, pick, lp, stream_);
+            bk::map_ids(pick, m_.draft_map(), rows, stream_);
+            continue;
+        }
         bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
         bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
     }
@@ -84,15 +168,46 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     std::vector<Session*> on;
     std::vector<int> at;   // the peers' indices
     int most = 0;
-    for (int i = 0; i < count; ++i) {
-        Session* s = static_cast<Session*>(peers[i]);
-        int k = n[i];
-        if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
-        if (k == 0) continue;
-        m_.draft_ctx(nullptr, 0, anchors[i], stream_);
-        s->ds_.pending = k;
-        on.push_back(s), at.push_back(i);
-        most = std::max(most, k);
+    {
+        // the slots' settles queue their MTP rows (history_queue); they run as one call once every slot is settled
+        struct Collect {
+            BatchScratch::History& q;
+            Collect(BatchScratch::History& h, int cap) : q(h) {
+                q.on = true, q.cap = cap;
+                q.items.clear(), q.tok.clear(), q.pos.clear();
+                q.rows = 0;
+            }
+            ~Collect() {
+                q.on = false;
+                q.items.clear(), q.tok.clear(), q.pos.clear();
+                q.rows = 0;
+            }
+        } collect(b.hist, std::min(kHistoryRows, b.w.R));
+        const model::Result r = collect_draft_batch<model::Result>(
+            count,
+            [&](int i) -> model::Result {
+                Session* s = static_cast<Session*>(peers[i]);
+                int k = n[i];
+                if (model::Result dr = s->draft_ready(pos[i], k); !dr.ok()) return dr;
+                if (k == 0) return {};
+                m_.draft_ctx(nullptr, 0, anchors[i], stream_);
+                on.push_back(s), at.push_back(i);
+                s->ds_.pending = k;
+                most = std::max(most, k);
+                return {};
+            },
+            [&](std::string& herr) {
+                b.hist.on = false;
+                return history_flush(herr);   // the settled slots' rows, also when a later slot failed
+            },
+            [&] {
+                for (Session* s : on) s->ds_.pending = 0;
+                on.clear(), at.clear();
+            },
+            [](const std::string& herr) {
+                return model::Result{model::Status::Error, "mistral5: the drafter: " + herr};
+            });
+        if (!r.ok()) return r;
     }
     // a row of fewer drafts runs the chain's later steps too, its keys at positions its cells must back
     for (size_t r = 0; r < on.size();) {
@@ -130,6 +245,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
+        m_.bump_batch_round_gen();
         draft_rows(rows, most, most_keys);
     } catch (const std::exception& e) {
         return fail(e.what());
@@ -207,12 +323,13 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
         return {};
     }
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
     if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
     return {};                                                        // the row before the anchor
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
         if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
         chain_drop();
@@ -234,20 +351,28 @@ model::Result Session::draft_launch(int32_t anchor, int64_t pos, int n, bool bes
     if (!beside && !m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     if (MtpExperts* mx = m_.mtp_experts()) mx->apply(stream_);   // the experts read in since the last chain take their slots
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0());
+    const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second) {
+        } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
             draft_chain(n, keys);
         } else {
+            bool stale_bucket = false;
+            for (const auto& kv : ds_.graphs)
+                if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+            if (stale_bucket) {
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+                evict_graphs(keys);
+            }
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(key, std::move(gr));
+            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+            else ds_nocapture_.insert(key);
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
@@ -260,6 +385,7 @@ model::Result Session::draft_launch(int32_t anchor, int64_t pos, int n, bool bes
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    if (m_.tp2()) return draft_end_tp2(ids, conf, max_n, n);
     if (chain_.pending) {   // --node-chain: a window run ahead goes before anything else
         if (chain_dropped_ < 4) basalt::log::info("basalt node", "--node-chain: dropped by %s", __func__);
         chain_drop();

@@ -136,6 +136,8 @@ public:
     /// add_schema() calls; an empty string (or a tag containing a character already forbidden raw in JSON strings)
     /// restores the standard JSON string rules.
     void set_excluded_string_tag(const std::string& tag);
+    /// Sets how many required keys of a keys_any_order object may come in any order; more keep the declared order.
+    void set_max_permute(size_t n);
     /// Throws std::invalid_argument when the schema produced errors.
     void check_errors();
     std::string format_grammar() const;
@@ -150,5 +152,8 @@ std::string schema_document_to_gbnf(const SchemaDocument& doc);
 
 /// Free-text rule for raw parameters. Strict mode requires later parameters; reserve_object gives leading '{' to JSON.
 std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict = false, bool reserve_object = false);
+/// anaelith: free text that may quote a call's markup where the call's structure does not follow it, and what closes such a value.
+std::string quoting_text_rule(SchemaConverter& c, const ToolForm& form);
+std::string text_close(const ToolForm& form);
 
 }  // namespace basalt::program::grammar

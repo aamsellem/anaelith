@@ -9,8 +9,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
-#include <chrono>
-#include <cstdlib>
+#include "basalt/platform/clock.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -23,6 +22,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/vision_room.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -42,7 +42,6 @@ namespace ops_kernels_detail {
 
 constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
 constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
-constexpr uint64_t kVisionRoom = 3ull << 29;    // what the homes leave beside them when the pack carries a projector, whether or not vision is on: it sets the homes-or-copies plan, so the plan is the same in both; the encoder borrows the copies per picture and holds no memory of its own at rest
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
 struct ExpertPlan {
     unsigned long long ptr[8];
@@ -115,15 +114,19 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
+    float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
     bool experts = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false;
-    void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
+    void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
-    uint32_t join_seq = 0;                           // the value it was last armed with
+    uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
+    uint32_t join_seq = 0;                           // the value h_join was last armed with
+    uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -153,7 +156,7 @@ struct CardScratch {
 // The card's expert staging (made with its tier, once for every session): its buffers' bytes, by the pack's layer kinds.
 struct Staging {
     bool exl3 = false, gguf = false, v8 = false;
-    size_t xq = 0, xf32 = 0, scr = 0, rows = 0, plan = 0;
+    size_t xq = 0, scr = 0, rows = 0, plan = 0;
 };
 inline Staging expert_staging(const DsModel& m) {
     const Geometry& g = m.geo();
@@ -170,14 +173,13 @@ inline Staging expert_staging(const DsModel& m) {
     st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
     if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
-    st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
-    st.rows = (size_t) routed * g.n_embd * 4;
+    st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;
 }
 // The staging's device bytes, each buffer at the driver's 2 MiB rounding.
 inline uint64_t staged_bytes(const Staging& st) {
     const auto up = [](size_t b) { return (uint64_t) (b + (2u << 20) - 1) / (2u << 20) * (2u << 20); };
-    return up(st.xq) + up(st.xf32) + up(st.scr) + up(st.rows) + 2 * up(st.plan);
+    return up(st.xq) + up(st.scr) + up(st.rows) + 2 * up(st.plan);
 }
 
 }  // namespace ops_kernels_detail
@@ -207,6 +209,7 @@ public:
         }
     }
     size_t cache_bytes(int64_t positions) const override;
+    bool copy_prefix(const LayerOps& from, int64_t positions, void* src_stream, void* dst_stream, std::string& err) override;
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;
     size_t turn_bytes() const override;
@@ -227,7 +230,15 @@ public:
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
-        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        if (tier_) {
+            for (const auto& p : tier_->peers()) {
+                if (p) {
+                    std::string e;
+                    (void) p->finish(nullptr, e);
+                }
+            }
+            tier_->pump(-1, core::ExpertTier::kAllPieces);
+        }
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
@@ -279,7 +290,8 @@ public:
     int predict_experts(int il, const int32_t* ids, int k, int budget) override {
         return tier_ ? tier_->predict(il - tier_lo_, ids, k, budget) : 0;
     }
-    void stage_rows(int T, const float* x, void* stream) override;
+    bool stage_rows(int T, const float* x, void* stream, std::string& err) override;
+    void set_staged_act(const float* x) override { staged_x_ = x; }
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         d_ids_dev_ = ids;   // the device plan reads the router's ids where they are
@@ -287,9 +299,9 @@ public:
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
-    bool routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,
+    bool routed_experts_staged(int il, const float* x, const int32_t*, const float* w, float* out, void* stream,
                                std::string& err) override;
-    bool routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
+    bool routed_and_shared_staged(int il, const float* x, const int32_t*, const float* w, float* out, float* shared_out,
                                   void* stream, std::string& err) override;
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
@@ -304,11 +316,16 @@ public:
     bool dev_plan_launch(int il, int tl, const ExpertLayer& el, int T, int K, const void* act_buf, cudaStream_t st);
     void note_dev_plan_miss(int il, int e);
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
-                    std::string& err);
+                    std::string& err, const float* x = nullptr);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
         return shared_impl(il, 1, x, out, stream, err);
     }
     bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
+    void set_adapter(int adapter) override { adapter_ = adapter; }
+    void stage_adapters(std::span<const int32_t> rows, void* stream) override;
+    void adapt_window(int il, At at, const float* x, float* y, int rows, void* stream) override { adapt(il, {{at, y}}, x, rows, 0, stream); }
+    bool adapts_chunk(int il, At at) const override { return adapter_ >= 0 && m_.adapters()->host(place_of(il, at), adapter_) != nullptr; }
+    void adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) override;
 
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.
@@ -318,6 +335,10 @@ private:
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
     }
     bool shared_iws(size_t bytes);
+    /// An adapter of the window's rows changes `at`.
+    bool touched(int il, At at) const { return adapted_ && m_.adapters()->touches(place_of(il, at)); }
+    /// A window's steps on scratch CardScratch::ad_z[region].
+    void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int rows, int region, void* stream);
     bool alloc(void** p, size_t bytes);
     static bool oom(std::string& err);
 
@@ -325,7 +346,7 @@ private:
     const int card_, dev_;      // the card this instance runs, and its CUDA device (0 and the main device with one card)
     const int tier_lo_;         // the global layer its tier's layer 0 covers: a call's tier index is il - tier_lo_
     const Geometry& g_;
-    std::unique_ptr<AttnBatch> batch_;
+    std::shared_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
@@ -333,7 +354,7 @@ private:
     std::shared_ptr<CardScratch> sc_;  // the card's scratch every session's ops share
     void* extra_ = nullptr;            // the session's own bytes of fixed_ (make_kernel_ops' extra_fixed)
     int64_t backed_positions_ = 0;
-    bool pool_short_ = false;          // the last ensure_positions found the KV pool short
+    bool pool_short_ = false;          // the last ensure_positions found the KV pool or device short of room
     bool lent_here_ = false;   // ensure_positions lent the tier's slots; stage_token takes back what is left
     int ctx_ = 0;
     CacheFormat fmt_ = CacheFormat::Fp8;   // the caches' rows (--kv)
@@ -348,7 +369,8 @@ private:
     void *xq_ = nullptr, *xq2_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
     std::shared_ptr<void> iws_hold_;   // the card's shared workspace iws_ points into
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
-    void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_xf32_ = nullptr, *ex_scr_ = nullptr;
+    void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr;
+    const float* staged_x_ = nullptr;
     void* ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
     ExpertPlan* h_plan_ = nullptr;
@@ -365,7 +387,7 @@ private:
     std::vector<unsigned long long> h_ptab_;
     std::vector<int8_t> dp_ok_;
     uint64_t dp_layers_ = 0, dp_miss_ = 0;
-    uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
+    uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
@@ -374,6 +396,8 @@ private:
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
+    int adapter_ = -1;       // the conversation's
+    bool adapted_ = false;   // the window's rows have adapters
     int win_n_ = 0;
     bool tent_ = false;   // a one-row window is kept apart too (tentative())
     bool hold_ = false;   // a commit that takes no row leaves the window pending (spec_hold)

@@ -102,6 +102,11 @@ bool SessionRuntime::settle_piece(int b) {
         return false;
     };
     if (!pool_yield_read(b, stop - from)) return say("no room for the read");
+    struct Adapted {   // read with the conversation's own adapter; the session rests on the base model
+        basalt::model::ModelSession& s;
+        ~Adapted() { s.set_adapter(0); }
+    } adapted{s};
+    s.set_adapter(idle_is_live(b) ? adapter_cached : bs[(size_t) b].adapter);
     s.hold_drafter(true);   // its memory is of the same tokens
     if (exact) {
         (void) s.set_history(ids.data(), from);

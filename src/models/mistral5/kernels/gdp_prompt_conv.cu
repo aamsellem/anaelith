@@ -3,14 +3,13 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -19,7 +18,7 @@ namespace bk = basalt::kernels;
 
 void check_conv(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -108,6 +107,74 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(float* __rest
     }
 }
 
+// Four taps, a warp a vector. Same order of every sum.
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __restrict__ proj, int64_t ld,
+                                                                    const float* __restrict__ w,
+                                                                    const float* __restrict__ history, int cols,
+                                                                    float* __restrict__ ab, int64_t ld_ab,
+                                                                    const float* __restrict__ a_log,
+                                                                    const float* __restrict__ dt_bias, int heads, int n, int vec0,
+                                                                    int rows) {
+    bk::pdl_wait();
+    const int tid = threadIdx.x;
+    const int nvec = cols / kGdpK;
+    const int vec_blocks = (nvec - vec0 + 3) >> 2;
+    const int r0 = blockIdx.y * GdpShape::kConvRows, r1 = min(r0 + GdpShape::kConvRows, rows);
+    if ((int) blockIdx.x == vec_blocks) {   // the decays and the betas
+        for (int r = r0; r < r1; ++r) {
+            float* abr = ab + (size_t) r * ld_ab;
+            for (int i = tid; i < heads * (1 + n); i += kGdpK) {
+                const float x = abr[i];
+                abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), c_prompt_decay_floor)) : 1.0f / (1.0f + expf(-x));
+            }
+        }
+        return;
+    }
+    const int wl = tid >> 5, lane = tid & 31;
+    const int vec = vec0 + (int) blockIdx.x * 4 + wl;
+    if (vec >= nvec) return;
+    const int c0 = vec * kGdpK + lane;
+    float4 wt[4];
+    float xs[4][3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = c0 + 32 * i;
+        wt[i] = *reinterpret_cast<const float4*>(w + (size_t) c * 4);
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            xs[i][j] = history[((size_t) blockIdx.y * 3 + j) * cols + c];
+    }
+    const bool norm = vec < heads * (1 + n);
+    for (int r = r0; r < r1; ++r) {
+        float* pr = proj + (size_t) r * ld;
+        float y[4];
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float cur = pr[c0 + 32 * i];
+            float acc = 0.f;
+            acc += wt[i].x * xs[i][0];
+            acc += wt[i].y * xs[i][1];
+            acc += wt[i].z * xs[i][2];
+            acc += wt[i].w * cur;
+            xs[i][0] = xs[i][1];
+            xs[i][1] = xs[i][2];
+            xs[i][2] = cur;
+            const float yi = acc / (1.0f + expf(-acc));
+            y[i] = yi;
+            if (norm) ss += yi * yi;
+        }
+        if (norm) {
+            ss = warp_sum(ss);
+            const float inv_s = __shfl_sync(0xffffffffu, 1.0f / sqrtf(ss + 1e-6f), 0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] *= inv_s;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pr[c0 + 32 * i] = y[i];
+    }
+}
+
 }  // namespace
 
 void set_gdp_prompt_decay_floor(float floor) { cudaMemcpyToSymbol(c_prompt_decay_floor, &floor, sizeof floor); }
@@ -115,7 +182,7 @@ void set_gdp_prompt_decay_floor(float floor) { cudaMemcpyToSymbol(c_prompt_decay
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
                      float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream, bool values) {
     const int cols = s.conv_cols(), n = s.conv - 1;
-    if (n < 1 || n > 8 || rows < n || ld < cols) throw std::runtime_error("mistral5 gdp_conv_prompt: taps, rows or stride");
+    if (n < 1 || n > 8 || rows < n || ld < cols) basalt::throw_runtime("mistral5 gdp_conv_prompt: taps, rows or stride");
     const auto st = (cudaStream_t) stream;
     const unsigned tiles = (unsigned) s.tiles(rows);
     bk::launch_pdl(gdp_history_kernel, dim3((unsigned) ((cols * n + 255) / 256), tiles), dim3(256), 0, st,
@@ -128,7 +195,15 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     switch (s.conv) {
     case 2: go(gdp_conv_prep_rows_kernel<2>); break;
     case 3: go(gdp_conv_prep_rows_kernel<3>); break;
-    case 4: go(gdp_conv_prep_rows_kernel<4>); break;
+    case 4:
+        if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) {
+            const dim3 grid4((unsigned) ((cols / kGdpK - vec0 + 3) / 4 + 1), tiles);
+            bk::launch_pdl(gdp_conv_prep_rows4_kernel, grid4, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab,
+                           a_log, dt_bias, s.heads, s.n, vec0, rows);
+        } else {
+            go(gdp_conv_prep_rows_kernel<4>);
+        }
+        break;
     case 5: go(gdp_conv_prep_rows_kernel<5>); break;
     case 6: go(gdp_conv_prep_rows_kernel<6>); break;
     case 7: go(gdp_conv_prep_rows_kernel<7>); break;

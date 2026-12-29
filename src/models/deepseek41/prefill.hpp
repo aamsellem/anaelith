@@ -61,6 +61,12 @@ public:
     }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Token capacity this workspace was allocated for.
+    virtual int capacity() const = 0;
+    /// Rebinds this workspace to another session's LayerOps and streams without reallocating device memory.
+    virtual bool rebind(LayerOps* const ops[2], void* const stream[2], std::string& err) = 0;
+    /// Detaches from the current session's LayerOps, streams, and callbacks while keeping device workspaces alive.
+    virtual void detach() = 0;
     /// (a two-node master) After run, failed or not: the last chunk's answer is taken, so the link is in step again.
     virtual bool finish_node(std::string& err) { (void) err; return true; }
     /// (a two-node worker) In place of run: the master's chunks of one read, each answered, until the read's end frame
@@ -68,6 +74,8 @@ public:
     /// node_broken(), the link is out of step and must close.
     virtual bool run_node(std::vector<int32_t>& hist, std::string& err) { (void) hist; err = "deepseek41: not a two-node read"; return false; }
     virtual bool node_broken() const { return false; }
+    /// (two nodes) This side of the reads to come, after rebind: its session, its link and what answers its chunks.
+    virtual void set_node(const PrefillNode& node) { (void) node; }
     /// (two nodes) The link of the reads to come (a worker's changes with each master), the worker's largest chunk for the
     /// master's chunks to fit, and the most rows a chunk of this object's own takes.
     virtual void set_node_link(platform::NodeLink* link) { (void) link; }

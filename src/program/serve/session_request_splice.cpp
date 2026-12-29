@@ -68,7 +68,8 @@ int64_t SessionRequest::user_turn_at() const {
 
 bool SessionRequest::splice_live(bool parked_one) {
     basalt::model::ModelSession& s = rt_.session();
-    if (!rt_.can_splice() || geni || ppl != nullptr || !runtime_.req_imgs.empty() || !runtime_.live_imgs.empty() || want_cvec != runtime_.cvec_cached) return false;
+    if (!rt_.can_splice() || geni || ppl != nullptr || !runtime_.req_imgs.empty() || !runtime_.live_imgs.empty() || want_adapter != runtime_.adapter_cached) return false;
+    set_adapter(want_adapter);   // the changed tokens are read with it too, before restore() sets it
     const auto t0 = Clock::now();
     const std::vector<int32_t> held = runtime_.live;
     const int64_t L = (int64_t) held.size();
@@ -86,7 +87,7 @@ bool SessionRequest::splice_live(bool parked_one) {
     const bool part = d.takes_part(L, runtime_.conversations->enabled()), lengthy = d.cost > 3.0;
     if (!parked_one && (part || lengthy) && !runtime_.park_current(0, 1)) return false;   // 1: its checkpoints are copied, not handed over
     bool kept = false;
-    if (part || lengthy) runtime_.conversations->each_live_ids(want_cvec, [&](const std::vector<int32_t>& h) { kept = kept || h == held; });
+    if (part || lengthy) runtime_.conversations->each_live(want_adapter, [&](const std::vector<int32_t>& h, const std::vector<ImgKey>& imgs) { kept = kept || (imgs.empty() && h == held); });
     if (!parked_one && part && !kept) return false;
     const bool may_stop = lengthy && kept;   // with no copy anywhere it runs to its end and keeps the conversation
     int64_t to_read = 0;

@@ -249,7 +249,7 @@ bool Session::node_prompt_frame(platform::NodeLink& l, const platform::LinkFrame
         const int first = std::min(PromptPath::kMaxChunk, h.n_tokens);
         if (res.ok() && !in_windows(h.n_tokens)) {
             try {
-                if (!prompt_->begin(stream_, first, pf_windows_, e, h.n_tokens <= chunk_from())) pf_failed_ = true;
+                if (!prompt_->begin(stream_, first, pf_windows_, e, 0, /*routed_only=*/h.n_tokens <= chunk_from())) pf_failed_ = true;
                 else if (prompt_->routed()) prompt_->warm(first);
                 else if (!pf_windows_) prompt_->start(stream_);
             } catch (const std::exception& x) {

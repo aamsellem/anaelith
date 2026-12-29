@@ -7,6 +7,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/log.hpp"
 
@@ -626,7 +627,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         }
         // the master's device pointers mean nothing here: what a draw reads of the device is this session's own
         sp.row_offsets = nullptr, sp.logit_bias = nullptr, sp.allow_mask = nullptr, sp.top_ids = nullptr, sp.drafts = nullptr;
-        sp.q_ids = nullptr, sp.q_p = nullptr, sp.n_drawn = 0, sp.draw_drafts = false;
+        sp.row_seeds = nullptr, sp.row_counters = nullptr, sp.q_ids = nullptr, sp.q_p = nullptr, sp.n_drawn = 0, sp.draw_drafts = false;
         std::vector<float> logits(h.want_logits ? (size_t) V : 0);
         int32_t next = -1;
         model::DecodeRequest r;
@@ -760,7 +761,7 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
         case kNodeCallRunningBytes: value = (int64_t) running_bytes(), token = (int32_t) cs_; break;
         case kNodeCallHold: hold_prompt(c.a != 0); return true;   // no answer
         case kNodeCallLost: cells_lost(); return true;            // no answer
-        case kNodeCallLora: (void) set_cvec(c.a != 0); return true;   // no answer
+        case kNodeCallLora: set_lora(c.a != 0); return true;   // no answer
         case kNodeCallCellsMove: {
             std::vector<NodeMove> m(c.a > 0 && more == (size_t) c.a * sizeof(NodeMove) ? (size_t) c.a : 0);
             if (!m.empty()) std::memcpy(m.data(), payload.data(), more);
@@ -850,6 +851,27 @@ bool Session::node_frame(platform::NodeLink& l, const platform::LinkFrame& f, st
     }
     default: err = "a frame of type " + std::to_string(f.type) + " this worker does not know"; return false;
     }
+}
+
+void Session::cut_rows(Work& w, int rows, int64_t pos0, bool out) {
+    if (out) node_bytes_ = w.prompt ? 2 : 4;   // a prompt chunk's rows cross in BF16, a window's whole
+    const int64_t n = (int64_t) rows * kStreams * g_.n_embd;
+    uint8_t* h = (cut_h_ ? reinterpret_cast<uint8_t*>(cut_h_) : m_.node_rows()) + (size_t) (pos0 - node_at_) * kStreams * g_.n_embd * node_bytes_;
+    const size_t bytes = (size_t) n * node_bytes_;
+    auto* half = reinterpret_cast<uint16_t*>(w.proj);   // free before the first block and after the last
+    if (out) {
+        if (node_bytes_ == 2) basalt::kernels::f32_to_bf16_bulk(w.streams, half, n, stream_);
+        if (node_send_.valid()) node_send_err_ = node_send_.get();   // a prompt's piece before may still be leaving from there
+        cudaMemcpyAsync(h, node_bytes_ == 2 ? (const void*) half : w.streams, bytes, cudaMemcpyDeviceToHost, stream_);
+        return;
+    }
+    cudaMemcpyAsync(node_bytes_ == 2 ? (void*) half : w.streams, h, bytes, cudaMemcpyHostToDevice, stream_);
+    if (pf_in_end_ >= 0 && pos0 + rows == pf_in_end_) {   // a prompt's piece is on its way: the next one can be received after it
+        cudaEventRecord(pf_in_ev_, stream_);
+        pf_in_end_ = -1;
+        pf_in_.set_value();
+    }
+    if (node_bytes_ == 2) bf16_widen(half, w.streams, n, stream_);
 }
 
 }  // namespace basalt::models::mistral5

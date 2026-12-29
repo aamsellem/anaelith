@@ -7,6 +7,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/prefill/exl3_experts.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/queued_copy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <algorithm>
@@ -79,26 +80,26 @@ void PromptPath::ring_pump(cudaStream_t, uint64_t until) {
         }
         if (ring_in_ >= until && ahead_.running()) {
             int file = -1;   // the batch's last expert from the drive
-            for (int i = b.first; i < b.first + b.n; ++i) file = std::max(file, ring_x_[(size_t) i].file);
+            for (int i = b.first; i < b.first + b.n; ++i) file = std::max(file, ring_x_[(size_t) i].filed);
             if (file >= 0 && !ahead_.ready((size_t) file)) return;
         }
         for (int i = b.first; i < b.first + b.n; ++i) {
             const Staged& x = ring_x_[(size_t) i];
             uint8_t* to = staging_ + (size_t) x.k * slot;
-            if (x.file >= 0 && ahead_.running()) continue;
+            if (x.filed >= 0 && ahead_.running()) continue;
             if (x.batch) {
                 batch_dst_.push_back(to);
                 batch_src_.push_back(x.host);
                 batch_len_.push_back(x.bytes);
             } else {
-                cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+                queue_copy(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_, "an expert's weights");
             }
         }
         flush_copies(cudaMemcpyHostToDevice, copy_);
         for (int i = b.first; i < b.first + b.n; ++i) {   // after the RAM's: those cross while the drive's last ones land
             const Staged& x = ring_x_[(size_t) i];
-            if (x.file < 0 || !ahead_.running()) continue;
-            const uint8_t* from = ahead_.take((size_t) x.file);
+            if (x.filed < 0 || !ahead_.running()) continue;
+            const uint8_t* from = ahead_.take((size_t) x.filed);
             if (!from || cudaMemcpyAsync(staging_ + (size_t) x.k * slot, from, x.bytes, cudaMemcpyHostToDevice, copy_) != cudaSuccess ||
                 !ahead_.release_after(copy_))
                 throw std::runtime_error("mistral5 prompt: an expert could not be read from the pack");

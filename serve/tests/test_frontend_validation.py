@@ -21,7 +21,7 @@ TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 
 
 class EnumDecodingParity(unittest.TestCase):
-    """_text_kinds and _decode_param match C++ schema.cpp for string and mixed/nullable enums."""
+    """_text_kinds and _decode_param match C++ schema_tools.cpp for string and mixed/nullable enums."""
 
     def test_all_string_enum_without_type_stays_string(self):
         schema = {"enum": ["true", "false", "123", "null"]}
@@ -133,6 +133,22 @@ class MalformedInputValidation(unittest.TestCase):
         for req in bad_reqs:
             with self.subTest(req=req), self.assertRaises(ValueError):
                 anthropic_to_messages(req)
+
+    def test_anthropic_tool_result_error(self):
+        def result(**fields):
+            block = {"type": "tool_result", "tool_use_id": "call", **fields}
+            messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+            return messages[0]["content"]
+
+        self.assertEqual(result(is_error=True), "[tool error]")
+        self.assertEqual(result(is_error=True, content="timeout"), "[tool error]\ntimeout")
+        parts = [{"type": "text", "text": s} for s in ("first", "second")]
+        self.assertEqual(result(is_error=True, content=parts).parts, ("[tool error]\n", "first", "second"))
+        self.assertEqual(result(is_error=False, content=parts).parts, result(content=parts).parts)
+        self.assertEqual(result(content="timeout"), "timeout")
+        for value in (0, 1, None, "false", "true", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "is_error"):
+                result(is_error=value)
 
     def test_non_dict_tool_properties_raise_validation_error(self):
         from serve.api.responses import ResponsesError, request_tools

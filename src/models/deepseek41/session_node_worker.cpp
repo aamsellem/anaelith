@@ -197,11 +197,21 @@ bool Session::node_state(platform::NodeLink& link, const NodeState& h, uint64_t 
     return true;
 }
 
+// (worker) The adapter of the master's conversation. False with `err`: this node did not load it.
+bool Session::node_take_adapter(uint64_t id, std::string& err) {
+    if (id != 0 && (m_.adapters() == nullptr || m_.adapters()->by_id(id) < 0)) {
+        err = "deepseek41: this worker did not load the adapter of the master's request (--adapter names the same files on both nodes)";
+        return false;
+    }
+    set_adapter(id);
+    return true;
+}
+
 // (worker) After a restore: the session stands at `pos` of a sequence whose tokens only the master holds.
 void Session::node_state_restored(int64_t pos) {
     whole_from_ = 0;
     hist_.resize((size_t) pos, 0);
-    if (kv_valid_ < pos) kv_valid_ = pos;
+    kv_valid_ = pos;
     feat_n_ = 0;
     staged_ = false;
     in_prompt_ = false;
@@ -230,6 +240,7 @@ bool Session::node_prompt(platform::NodeLink& link, const NodePrompt& h, std::st
         else
             node_pfeat_ = (float*) d;
     }
+    if (why.empty()) (void) node_take_adapter(h.adapter, why);
     model::Result res{model::Status::Error, why};
     node_ready_sent_ = false;
     node_pbroken_ = false;
@@ -390,8 +401,9 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
     err_.clear();
     in_prompt_ = false;
     const auto ws0 = std::chrono::steady_clock::now();
+    if (!node_take_adapter(h.adapter, err)) return true;
     // this card's part of a window's start (batch_prologue's, without card 0's rows): the history and the Engram reads
-    if (!prefillp::may_resume(h.pos, (int64_t) hist_.size(), whole_from_)) { err = kSkippedRows; return true; }
+    if (!node_may_run(h.pos)) { err = kSkippedRows; return true; }
     if (h.pos > 0 && (int64_t) hist_.size() < h.pos) { err = "positions must be consecutive from 0 (the session keeps one sequence)"; return true; }
     if (h.pos == 0) whole_from_ = 0;
     if (!batch_reserve_stage1(r, err)) return true;   // (an error for the master, the link stays in step)
@@ -399,7 +411,7 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
     staged_ = false;
     hist_.resize((size_t) h.pos);
     hist_.insert(hist_.end(), node_tok_.begin(), node_tok_.end());
-    kv_valid_ = (int64_t) hist_.size();
+    kv_valid_ = std::min(kv_valid_, h.pos);
     if (!m_.pack().engram.layers.empty()) {
         engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, true);
         engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, false);
@@ -433,6 +445,7 @@ bool Session::node_stage1(platform::NodeLink& link, const NodeWin& h, uint64_t b
         if (err.empty()) err = "deepseek41: the worker's window failed";
         return true;
     }
+    kv_valid_ = h.pos + h.T;
     const auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
         return std::chrono::duration<float, std::milli>(b - a).count();
     };
@@ -554,7 +567,8 @@ bool Session::node_begin(const NodeWin& h, model::DecodeRequest& r, int32_t* nex
     node_last_pick_ = -1;
     node_last_end_ = -1;
     node_last_full_ = false;
-    if (!prefillp::may_resume(h.pos, (int64_t) hist_.size(), whole_from_)) { err = kSkippedRows; return false; }
+    if (!node_take_adapter(h.adapter, err)) return false;
+    if (!node_may_run(h.pos)) { err = kSkippedRows; return false; }
     if (h.pos > 0 && (int64_t) hist_.size() < h.pos) { err = "positions must be consecutive from 0 (the session keeps one sequence)"; return false; }
     if (h.pos == 0) whole_from_ = 0;
     if (!batch_reserve_stage1(r, err)) {
@@ -565,7 +579,7 @@ bool Session::node_begin(const NodeWin& h, model::DecodeRequest& r, int32_t* nex
     staged_ = false;
     hist_.resize((size_t) h.pos);
     hist_.insert(hist_.end(), node_tok_.begin(), node_tok_.end());
-    kv_valid_ = (int64_t) hist_.size();
+    kv_valid_ = std::min(kv_valid_, h.pos);
     if (!m_.pack().engram.layers.empty()) {
         engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, true);
         engram_issue(node_tok_.data(), h.T, h.pos, 0, 1, false);
@@ -672,6 +686,7 @@ bool Session::node_stage1_batch(platform::NodeLink& link, const NodeBatch& hb, c
     picks.clear();
     feats.clear();
     for (size_t i = 0; i < N; ++i) {
+        ss[i]->kv_valid_ = hs[i].pos + hs[i].T;
         picks.insert(picks.end(), p[i], p[i] + heads[i]);
         if (heads[i] > 0) {
             ss[i]->node_last_pick_ = p[i][heads[i] - 1];
@@ -722,8 +737,7 @@ bool Session::node_predict(int T, cudaStream_t st) {
     const size_t per = (size_t) kMaxWindow * kPredK;
     for (int il = xcut_; il < g_.n_layers; ++il) {
         rms_norm(pred_x_, wf(il, "ffn_norm.weight"), T, n, g_.rms_eps, pred_n_, st);
-        router(pred_n_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, pred_l_, pred_ids_ + (size_t) (il - xcut_) * per,
-               pred_w_, st);
+        route_tokens(m_, il, pred_n_, wf(il, "exp_probs_b.bias"), T, ra, pred_l_, pred_ids_ + (size_t) (il - xcut_) * per, pred_w_, st);
     }
     if (cudaMemcpyAsync(pred_hids_, pred_ids_, (size_t) (g_.n_layers - xcut_) * per * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess)

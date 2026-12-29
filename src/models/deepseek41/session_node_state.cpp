@@ -6,6 +6,10 @@ namespace basalt::models::deepseek41 {
 // (a two-node master) A read through decode windows, kMaxWindow rows a round trip: the short reads and tails.
 bool Session::node_window_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
+    struct Reading {   // prefill_chunk let the read go on from here: its windows are not a reply's (batch_prologue)
+        bool& on;
+        ~Reading() { on = false; }
+    } reading{node_reading_ = true};
     int32_t sink[kMaxWindow];
     for (int i = 0; i < n;) {
         model::DecodeRequest q;
@@ -172,6 +176,46 @@ bool Session::node_taps(int32_t& n_taps, int32_t* tap_layer, std::string& err) {
     return true;
 }
 
+// This node's side of the reads of this session's workspaces (prefill.hpp).
+PrefillNode Session::node_side(std::string& err) {
+    PrefillNode pn;
+    if (!node_) return pn;
+    pn.role = node_;
+    pn.session = node_id_;
+    pn.link = node_ == 1 ? m_.node_link(err) : node_plink_;
+    pn.answered = [this](int T, int64_t pos0, int rows, const std::vector<float>& feats, std::string& ferr) {
+        // (master) the worker ran the chunk: its drafter target rows of the chunk's last rows, as a chunk hands them
+        if (!drafter_ || rows <= 0) return true;
+        node_feat_ = feats;
+        staged_ = false;
+        feat_pos0_ = pos0 + T - rows;
+        feat_n_ = rows;
+        tap_rows_ = 0;
+        return flush_features(pos0 + T, ferr);
+    };
+    pn.answer = [this](int, int64_t, int& rows, std::vector<float>& feats, std::string& ferr) {
+        // (worker) the rows the taps took from the chunk, [tap][rows][n_embd]
+        rows = node_tap_rows_;
+        node_tap_rows_ = 0;
+        feats.clear();
+        if (rows <= 0 || node_n_taps_ <= 0 || node_pfeat_ == nullptr) {
+            rows = 0;
+            return true;
+        }
+        const size_t n = (size_t) g_.n_embd, per = (size_t) kDsparkWindow * n;
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        if (cudaMemcpyAsync(node_hpfeat_, node_pfeat_, (size_t) node_n_taps_ * per * sizeof(float), cudaMemcpyDeviceToHost, stream_on(head_)) != cudaSuccess ||
+            cudaStreamSynchronize(stream_on(head_)) != cudaSuccess) {
+            ferr = "deepseek41: cannot read the drafter's target rows";
+            return false;
+        }
+        for (int k = 0; k < node_n_taps_; ++k)
+            feats.insert(feats.end(), node_hpfeat_ + (size_t) k * per, node_hpfeat_ + (size_t) k * per + (size_t) rows * n);
+        return true;
+    };
+    return pn;
+}
+
 // (master) The worker opens its side of the read and says the most rows its chunks take.
 bool Session::node_prompt_open(const model::PrefillRequest& r, std::string& err) {
     m_.node_enter(this);
@@ -185,6 +229,7 @@ bool Session::node_prompt_open(const model::PrefillRequest& r, std::string& err)
     h.between = r.between ? 1 : 0;
     h.pos = r.pos;
     h.rows_after = r.rows_after;
+    h.adapter = m_.adapters() ? m_.adapters()->id(adapter_) : 0;
     if (!node_taps(h.n_taps, h.tap_layer, err)) return false;
     std::string le;
     platform::LinkFrame f;

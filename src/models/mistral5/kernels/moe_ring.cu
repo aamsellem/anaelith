@@ -5,15 +5,13 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/throw.hpp"
 
 #include "peer_flags.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -22,7 +20,7 @@ namespace bk = basalt::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 constexpr int kRingThreads = 256;
@@ -258,13 +256,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     }
     const int e = ids[p];
     if (e < 0 || tab[e]) return;
-    const bool peer = link.has != nullptr && link.has[e];   // the peer card's pair: its flag was waited for (peer_wait)
+    const int peer = link.has != nullptr ? link.has[e] : 0;   // a peer card's pair (1: the link's card, 2: its second): the flag was waited for (peer_wait)
     __shared__ uint32_t taken;
     if (threadIdx.x == 0)
-        taken = peer ? load_flag(link.done) >= load_flag(link.sent) : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+        taken = peer ? load_flag(peer == 2 ? link.second.done : link.done) >= load_flag(link.sent)
+                     : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
     __syncthreads();
     if (!taken) return;
-    const float* src = peer ? link.rows : host_rows;
+    const float* src = peer == 2 ? link.second.rows : peer ? link.rows : host_rows;
     float* o = out + (size_t) p * width;
     src += (size_t) p * width;
     if (width == 3 * kRingThreads) {
@@ -285,7 +284,7 @@ bool moe_plan_q8_fits(int rows, int k, int n_expert, int latent) {
 void moe_plan_q8(const int32_t* ids, int rows, int latent, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
     if (rows <= 0) return;
-    if (!moe_plan_q8_fits(rows, 10, 512, latent)) throw std::runtime_error("mistral5 moe_plan_q8: rows or latent width");
+    if (!moe_plan_q8_fits(rows, 10, 512, latent)) basalt::throw_runtime("mistral5 moe_plan_q8: rows or latent width");
     const auto launch = [&](auto kernel, int warps) {
         const int blocks = 1 + (rows * (latent / 32) + warps - 1) / warps;
         bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
@@ -307,7 +306,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
-        throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
+        basalt::throw_runtime("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
                                                                    peer_only ? 3u : 1u, peer_only ? nullptr : peer_has);
     check("moe_ring");

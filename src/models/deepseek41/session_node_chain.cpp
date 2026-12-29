@@ -129,7 +129,7 @@ bool Session::node_chain_take(const model::DecodeRequest& r, model::Result& res)
     const bool whole = T <= m;
     hist_.resize((size_t) r.pos);
     hist_.insert(hist_.end(), r.tokens, r.tokens + T);
-    kv_valid_ = (int64_t) hist_.size();
+    kv_valid_ = std::min(kv_valid_, r.pos);
     in_prompt_ = false;
     // the window after it leaves before this one's answer is read: this node's stage runs while the worker's does
     const bool ahead = whole && node_chain_try(r);   // (its reserve handed the drafter the rows of the window before `r`)
@@ -170,6 +170,7 @@ bool Session::node_chain_take(const model::DecodeRequest& r, model::Result& res)
     head_screened_t_ = 0;
     for (int i = 0; i < T; ++i) r.row_tokens[i] = i < m ? chain_picks_[i] : -1;
     if (r.next_token) *r.next_token = chain_picks_[std::min(T, m) - 1];
+    kv_valid_ = r.pos + std::min(T, m);
     ++chain_held_;
     chain_miss_streak_ = 0;
     res = {};

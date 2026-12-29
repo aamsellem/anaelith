@@ -18,7 +18,7 @@ std::string DsModel::node_hello(const char* role) const {
     const char* id = std::getenv("BASALT_NODE_PACK_ID");
     const std::string pack = id != nullptr && *id ? std::string(id)
                                                   : (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + ":" + std::to_string(size);
-    return std::string("basalt node 1 deepseek41 ") + role + " pack=" + pack + " layers=" + std::to_string(pack_.geo.n_layers) + " cut=" + std::to_string(cut_) + " n_embd=" +
+    return std::string("basalt node 2 deepseek41 ") + role + " pack=" + pack + " layers=" + std::to_string(pack_.geo.n_layers) + " cut=" + std::to_string(cut_) + " n_embd=" +
            std::to_string(pack_.geo.n_embd) + " rows=" + std::to_string(batch_rows()) + " context=" + std::to_string(context());
 }
 

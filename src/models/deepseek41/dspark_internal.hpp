@@ -5,6 +5,7 @@
 // The stage structure follows llama.cpp's DeepSeek-V4.1 DSpark graph (MIT, Copyright (c) 2023-2026 The ggml authors).
 #pragma once
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -33,7 +34,6 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -236,6 +236,12 @@ struct DsparkDrafter::Impl {
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
+            if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
+                (void) cudaGetLastError();
+                exec = nullptr;
+                body();
+                return true;
+            }
             if (ci != cudaSuccess) {
                 err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
                 return false;

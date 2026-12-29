@@ -80,7 +80,7 @@ inline bool test_scan_tc(bool bench, int heads) {
         return std::sqrt(d / n);
     };
     bool ok = true;
-    for (const auto& [rows, vtile, strips] : {std::tuple{63, 32, 8}, {64, 16, 1}, {65, 32, 8}, {1073, 16, 1}, {1073, 32, 5}, {1088, 32, 17}}) {
+    for (const auto& [rows, vtile, strips] : {std::tuple{63, 32, 8}, {64, 16, 2}, {65, 32, 8}, {1073, 16, 2}, {1073, 32, 5}, {1088, 32, 17}}) {
         float *conv, *ab, *state;
         inputs(rows, conv, ab, state);
         float *raw = zeros<float>((size_t) rows * lab), *sr = zeros<float>(count), *st = zeros<float>(count);

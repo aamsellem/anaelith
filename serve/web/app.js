@@ -2,7 +2,7 @@
 /* The Console view: the dashboard (model, slots, live numbers). It registers with shell.js, which calls start() when the view is shown and
    stop() when it is hidden; everything that runs on its own (the log stream, the animation frames, the saver) lives between the two. */
 (globalThis.BTViews ??= {}).console = (() => {
-const { $, clamp, num, fmt, clock, gib, esc, html, text, storeGet, storeSet, tail, stats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop } = BTConsoleKit;
+const { $, clamp, num, fmt, clock, gib, esc, html, text, title, tick, storeGet, storeSet, tail, stats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop } = BTConsoleKit;
 const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq } = BTConsolePanes;
 const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
@@ -28,7 +28,7 @@ function sbChart(a, lo, hi, accent, limit) {
 }
 /* ---- session figures ---- */
 const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
-function drawTotals(t) {
+function drawTotals(t, model) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
   html($("#totals"), n ? `${cost}<b>${esc(BTI18N.t('totals.line', { requests: fmt(n.requests), prompt: big(n.prompt), output: big(n.written) }))}</b>` : "");
@@ -36,12 +36,55 @@ function drawTotals(t) {
   const ci = n ? (n.cost_input_per_million || 0) : 0;
   const cachePrices = n && ((n.cost_cache_write_per_million != null && n.cost_cache_write_per_million !== ci) || (n.cost_cache_hit_per_million != null && n.cost_cache_hit_per_million !== ci));
   const pricing = n && (ci || n.cost_output_per_million) ? BTI18N.t(cachePrices ? 'totals.pricingCache' : 'totals.pricingBase', { input: ci, output: n.cost_output_per_million, write: n.cost_cache_write_per_million ?? ci, hit: n.cost_cache_hit_per_million ?? ci }) : "";
-  $("#totals").title = (tip + (pricing ? `\n${pricing}` : "")) || BTI18N.t('totals.pricingAndTotals');
-  lastTotals = t;
-  $("#totals").onclick = () => openPricing();
+  title($("#totals"), (tip + (pricing ? `\n${pricing}` : "")) || BTI18N.t('totals.pricingAndTotals'));
+  $("#totals").onclick = () => { if (model && t) openPricing(model, t); };
 }
 
 
+
+/* ---- figures that change every tick are patched in place, not rebuilt: a number keeps its text node and its unit,
+   a chart keeps its svg skeleton and only its points and colours move. Rebuilding them each poll recreates the nodes,
+   drops the stylesheet's easing on them and shifts the page under the reader's pointer. ---- */
+// "165.6<small>tok/s</small>": the number's text node is patched; the unit node is built once and kept
+function fig(el, v, unit) {
+  if (v == null) { if (el.textContent !== "-") el.textContent = "-"; return; }
+  const tn = el.firstChild, sm = el.lastChild;
+  if (!tn || tn.nodeType !== 3 || !sm || sm.localName !== "small" || tn.nextSibling !== sm || sm.textContent !== unit) {
+    el.innerHTML = `${v}<small>${esc(unit)}</small>`;   // built once; afterwards only the number's own text moves
+    return;
+  }
+  if (tn.data !== v) tn.data = v;
+}
+const areaPoints = p => `${p[0].split(",")[0]},100 ${p.join(" ")} ${p[p.length - 1].split(",")[0]},100`;
+// a hero chart patched in place: the svg, its baseline and the axis label stay; each segment's points and colours
+// are updated, and a pair is added or removed only when the segment count changes
+function heroChart(el, a, color, fill, shown) {
+  const max = nice(Math.max(40, num(shown) ? shown : 0, ...a.filter(num)));
+  const y = v => 100 - 3 - Math.min(v, max) / max * 90;
+  const segs = lines(a, y);
+  const svg = el.querySelector("svg");
+  if (!svg) { html(el, miniChart(a, color, fill, shown)); return; }   // first time: build the whole chart
+  if (String(svg.dataset.max) !== String(max)) svg.dataset.max = max;
+  const tk = el.querySelector(".tk");
+  if (tk && tk.textContent !== tick(max)) tk.textContent = tick(max);
+  const ars = svg.querySelectorAll("polygon"), lns = svg.querySelectorAll("polyline");
+  segs.forEach((p, i) => {
+    let ar = ars[i], ln = lns[i];
+    if (!ar) { ar = document.createElementNS("http://www.w3.org/2000/svg", "polygon"); svg.append(ar); }
+    if (!ln) {
+      ln = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      ln.setAttribute("fill", "none"); ln.setAttribute("vector-effect", "non-scaling-stroke");
+      ln.setAttribute("stroke-linejoin", "round"); ln.setAttribute("stroke-width", "1.6");
+      svg.append(ln);
+    }
+    if (ar.getAttribute("points") !== areaPoints(p)) ar.setAttribute("points", areaPoints(p));
+    if (ar.getAttribute("fill") !== fill) ar.setAttribute("fill", fill);
+    if (ln.getAttribute("points") !== p.join(" ")) ln.setAttribute("points", p.join(" "));
+    if (ln.getAttribute("stroke") !== color) ln.setAttribute("stroke", color);
+  });
+  for (let i = segs.length; i < ars.length; i++) ars[i].remove();
+  for (let i = segs.length; i < lns.length; i++) lns[i].remove();
+}
 
 /* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
    tooltip and in Requests; the per-slot lines are in Slots ---- */
@@ -52,16 +95,16 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
   // the live figure is the last 2 s summed over the pool, the idle one a single request's own rate: the qualifiers say which
   html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : liveDec ? `${total > 1 ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}<span>${esc(BTI18N.t('hero.last2s'))}</span>` : ""}`);
-  html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
+  fig($("#dec-v"), num(dec) ? dec.toFixed(1) : null, "tok/s");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
+  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec);
   hoverChart($("#dec-chart"), tail(hist.tok_s));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
   const act = slots.filter(x => x.is_processing).length;
   text($("#dec-sub"), total > 1 ? act ? BTI18N.t('hero.slotsBusy', { total, active: act }) : BTI18N.t('hero.slotsIdle', { total }) : act ? BTI18N.t('hero.oneSlotBusy') : BTI18N.t('hero.oneSlotIdle'));
-  $("#dec-v").title = [bd ? BTI18N.t('hero.bestDecodeTitle', { rate: fmt(bd.tok_s, 1), id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }) : "",
-    cached(conv, live) ? BTI18N.t('hero.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }) : ""].filter(Boolean).join("\n");
+  title($("#dec-v"), [bd ? BTI18N.t('hero.bestDecodeTitle', { rate: fmt(bd.tok_s, 1), id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }) : "",
+    cached(conv, live) ? BTI18N.t('hero.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }) : ""].filter(Boolean).join("\n"));
 
   // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
   // few tokens past its cache has no meaningful rate)
@@ -69,17 +112,17 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
   const pre = livePre ? live.prefill_tok_s_mean : lastPre;
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
-  html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
+  fig($("#pre-v"), num(pre) ? fmt(pre) : null, "tok/s");
   $("#pre-v").classList.toggle("idle", !livePre);
   $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
+  heroChart($("#pre-chart"), pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre);
   hoverChart($("#pre-chart"), pa);
   const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
   const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
   text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
-  $("#pre-v").title = [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
-    bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n");
+  title($("#pre-v"), [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
+    bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n"));
 }
 
 /* ---- the expert map. Its cells fill the column. Without a per-expert map from the server (PENDING) it is the last request's lookup
@@ -153,7 +196,10 @@ function paintMap(cls, op, pad = 0) {
   if (document.hidden || !buildMap(cls.length, pad)) return;
   $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
     if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
-    if (el.style.fillOpacity !== op[i]) el.style.fillOpacity = op[i];
+    // the decayed "recent" counts drift every frame and move the opacity by less than the eye can see: writing that
+    // drift churns the DOM and restarts the ease. The cell keeps its last written value until the change is visible.
+    const cur = el.style.fillOpacity, want = op[i];
+    if (cur !== want && (cur === "" || Math.abs(+cur - +want) >= .02)) el.style.fillOpacity = want;
   });
 }
 // a tier split as cells: largest remainder, so the cells add up to n; no split leaves every cell an outline
@@ -168,7 +214,7 @@ function splitCells(tiers, n) {
 function drawSplit(tiers, tip) {
   const cls = splitCells(tiers, SPLIT_CELLS);
   paintMap(cls, cls.map(() => ""));
-  $("#exp-map").title = tip;
+  title($("#exp-map"), tip);
 }
 function drawExpertMap(map) {
   const per = Math.max(1, Math.round(map.total / map.tier.length));
@@ -177,7 +223,7 @@ function drawExpertMap(map) {
   paintMap(map.tier.map(t => TIERS[t] || "t2"), map.recent.map(v => (.14 + .26 * (1 - Math.exp(-(v || 0) / med / 6))).toFixed(2)));
   XA.sweep = null;
   actFeed(map.routed);
-  $("#exp-map").title = BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total), per: fmt(per) });
+  title($("#exp-map"), BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total), per: fmt(per) }));
 }
 
 /* ---- the experts at work: a canvas over the cells draws the routing in every mode, over the tier colours. Each cell's lookups a second
@@ -327,7 +373,7 @@ function drawExperts(eng, r, peers) {
   if (spill) tiers.push(["SSD", T_SSD, ssd, "t3"]);
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? BTI18N.t('experts.heldLine', { slots: fmt(Math.min(eng.expert_slots, eng.expert_total)), total: fmt(eng.expert_total) }) : "";
-  $("#exp-leg").title = [spill ? BTI18N.t('experts.ssdInUse') : resident ? BTI18N.t('experts.allInVram') : BTI18N.t('experts.whereLastRequestLookupsServed'), held].filter(Boolean).join("\n");
+  title($("#exp-leg"), [spill ? BTI18N.t('experts.ssdInUse') : resident ? BTI18N.t('experts.allInVram') : BTI18N.t('experts.whereLastRequestLookupsServed'), held].filter(Boolean).join("\n"));
   legend(tiers, !!M.experts_map, x => `${(x * 100).toFixed(1)}%`, "", "");
   const map = M.experts_map;
   const gb = spill ? (spill.bytes / 1024 ** 3).toFixed(1) : "";
@@ -362,7 +408,7 @@ function drawWeights(eng, wmap) {
   Object.assign(XA.sweep, { on, prefill, tps, slow });
   XA.rate = null; XA.rip = [];
   actKick();
-  $("#exp-map").title = BTI18N.t('experts.weightsMapTitle');
+  title($("#exp-map"), BTI18N.t('experts.weightsMapTitle'));
 }
 
 /* ---- tabs: Requests | Stats | Slots | Hardware | Logs (keys 1-5 and L; #tab=req|stats|slots|hw|logs opens one) ---- */
@@ -392,7 +438,7 @@ function drawTabs(live, reqs, slots, total, G) {
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
-  $("#tabs").lastElementChild.title = warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) });
+  title($("#tabs").lastElementChild, warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) }));
 }
 function drawPanes() {
   TABS.forEach(t => { $(`#p-${t}`).hidden = t !== tab; });
@@ -597,6 +643,16 @@ function saver(on) {
 new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).observe($(".hero"));
 
 /* ---- the whole page ---- */
+// one draw per burst: the state stream and the engine's log lines land close together, and a log line mid-second
+// must not redraw what the last frame already drew. The burst's first call draws at once; the rest is swallowed and
+// a trailing draw covers whatever landed while the window was open, so no frame is ever lost.
+let drawTimer = 0, drawDirty = false;
+function scheduleDraw() {
+  drawDirty = true;
+  if (drawTimer) return;
+  draw(); drawDirty = false;
+  drawTimer = setTimeout(() => { drawTimer = 0; if (drawDirty) { drawDirty = false; draw(); } }, 120);
+}
 function draw() {
   if (!M || !active || document.hidden) return;
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
@@ -604,10 +660,11 @@ function draw() {
   const models = M.models || [];
   const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
-  drawTotals(M.totals);
+  drawTotals(M.totals, eng.model);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
-  $("#none").hidden = !none;
+  const noneEl = $("#none");
+  if (noneEl.hidden !== !none) noneEl.hidden = !none;   // writing the same hidden fires an attribute mutation every tick
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
@@ -617,7 +674,7 @@ function draw() {
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, M.replicas || []);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 
@@ -657,7 +714,7 @@ function append(lines) {
   lastLogLine = z; drawTicker();
   $("#ticker").dataset.lvl = z.lvl;
   if (follow) logEl.scrollTop = logEl.scrollHeight;
-  draw();
+  draw();   // the log lines arrive with the state; the draws are guarded, so a log line mid-second costs nothing
 }
 logEl.addEventListener("scroll", () => { follow = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 12; $("#jump").hidden = follow; });
 $("#jump").onclick = () => { follow = true; logEl.scrollTop = logEl.scrollHeight; $("#jump").hidden = true; };
@@ -706,7 +763,7 @@ function openSupport() {
     d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
     const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span data-i18n="${note}"></span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.oneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.monthlyOrOneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
@@ -715,7 +772,26 @@ function openSupport() {
 }
 $("#support").onclick = openSupport;
 
-let lastTotals = null;
+/* ---- a yes or no in the same dialog: `title`, `yes` and `no` are dictionary keys. Resolves to true for yes; no has the focus, and
+   Escape and a click outside mean no ---- */
+function confirm({ title, yes, no }) {
+  let d = $("#ask-dlg");
+  if (!d) {
+    d = document.createElement("dialog"); d.id = "ask-dlg"; d.className = "price ask";
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 id="ask-t"></h3></div><div class="price-foot"><span class="grow"></span>`
+      + `<button class="price-ghost" value="yes"></button><button class="price-save" value="" autofocus></button></div></form>`;
+    d.setAttribute("aria-labelledby", "ask-t");
+    document.body.append(d);
+    d.onclick = e => { if (e.target === d) d.close(""); };
+    d.onkeydown = e => e.stopPropagation();                 // what lies under it does not hear its Escape
+  }
+  [["h3", title], [".price-ghost", yes], [".price-save", no]].forEach(([sel, key]) => { d.querySelector(sel).textContent = BTI18N.t(key); });
+  d.returnValue = "";
+  d.showModal();
+  return new Promise(done => { d.onclose = () => done(d.returnValue === "yes"); });
+}
+
+let lastTotals = null, pricing = null, pricePending = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
 // the dialog's live figure: the same formula as serve/totals.py, from the counts and the rates as typed
 function pricePreview() {
@@ -726,21 +802,31 @@ function pricePreview() {
   $("#p-cost").textContent = usd(cost);
   for (const id of ["#p-cw", "#p-ch"]) $(id).placeholder = String(inp);
 }
-function openPricing() {
+function openPricing(model, totals) {
   let d = $("#pricing-dlg");
   if (!d) {
     d = document.createElement("dialog"); d.id = "pricing-dlg"; d.className = "price";
     const field = (id, label, ph = "") => `<label class="price-f"><span data-i18n="${label}"></span><span class="price-in"><i>$</i>`
       + `<input id="${id}" type="number" inputmode="decimal" step="any" min="0" placeholder="${ph}" autocomplete="off"></span></label>`;
-    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="submit" class="price-save" data-i18n="pricing.save"></button></div></form>`;
+    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p><p id="p-model"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="submit" class="price-save" data-i18n="pricing.save"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     $("#p-form").onsubmit = e => { e.preventDefault(); savePricing(); };
     $("#p-close").onclick = () => d.close();
     $("#p-reset").onclick = resetTotals;
+    d.addEventListener("close", () => {
+      if (d.open) return;                              // already reopened
+      clearTimeout($("#p-reset")._t);
+      pricing = null;
+    });
     d.addEventListener("input", pricePreview);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
+  pricing = { model };
+  lastTotals = totals;
+  $("#p-model").textContent = model;
+  priceControls();
+  clearTimeout($("#p-reset")._t);
   const t = lastTotals || {}, ci = t.cost_input_per_million || 0;
   $("#p-in").value = ci || "";
   $("#p-out").value = t.cost_output_per_million || "";
@@ -774,18 +860,42 @@ function drawPricing() {
 }
 const resetLabel = (b, key) => { b.setAttribute("data-i18n", key); BTI18N.apply(b); };
 const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {}) });
-async function savePricing() {
-  const body = { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
-                 cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") };
+function priceControls() {
+  const dlg = $("#pricing-dlg");
+  for (const el of dlg.querySelectorAll("input")) el.disabled = pricePending === pricing;
+  for (const el of dlg.querySelectorAll(".price-save, #p-reset")) el.disabled = !!pricePending;
+}
+async function pricePost(path, change) {
+  const owner = pricing, dlg = $("#pricing-dlg");
+  if (!owner || pricePending || !dlg.open) return;
+  const current = () => pricing === owner && dlg.open;
+  pricePending = owner;
+  priceControls();
+  const reset = $("#p-reset");
+  clearTimeout(reset._t); reset.classList.remove("armed"); resetLabel(reset, 'ui.resetTotals');
   try {
-    const r = await fetch("api/pricing", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+    const r = await fetch(path, { method: "POST", headers: authHeaders(), body: JSON.stringify({ model: owner.model, ...change }) });
+    if (!current()) return;
     const d = await r.json().catch(() => ({}));
+    if (!current()) return;
     if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
-    $("#pricing-dlg").close();
-  } catch (e) { priceMsg({ text: e.message }, "err"); }
+    if (path === "api/pricing") { dlg.close(); return; }
+    priceMsg({ key: 'ui.totalsReset' }, "ok");
+    lastTotals = { ...lastTotals, requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
+    sinceNow = true; drawPricing(); pricePreview();
+  } catch (e) { if (current()) priceMsg({ text: e.message }, "err"); }
+  finally {
+    pricePending = null;
+    if (dlg.open && pricing) priceControls();            // a reopened dialog may now submit
+  }
+}
+function savePricing() {
+  return pricePost("api/pricing", { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
+    cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") });
 }
 // two clicks: the first arms it (and says what it does), the second resets
-async function resetTotals() {
+function resetTotals() {
+  if (!pricing || pricePending) return;
   const b = $("#p-reset");
   if (!b.classList.contains("armed")) {
     b.classList.add("armed"); resetLabel(b, 'ui.clickAgainToReset');
@@ -793,15 +903,7 @@ async function resetTotals() {
     clearTimeout(b._t); b._t = setTimeout(() => { b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals'); priceMsg(""); }, 4000);
     return;
   }
-  clearTimeout(b._t); b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals');
-  try {
-    const r = await fetch("api/totals-reset", { method: "POST", headers: authHeaders(), body: "{}" });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
-    priceMsg({ key: 'ui.totalsReset' }, "ok");
-    lastTotals = { ...(lastTotals || {}), requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
-    sinceNow = true; drawPricing(); pricePreview();
-  } catch (e) { priceMsg({ text: e.message }, "err"); }
+  return pricePost("api/totals-reset", {});
 }
 
 /* ---- a language switch: every string on this view is read from state at draw time, so redraw from it. The static markup was
@@ -857,8 +959,8 @@ function stop() {
   saver(false);
 }
 // the shell's state stream, while shown: null when the server is locked or offline
-function state(data) { M = data; if (data) draw(); }
+function state(data) { M = data; if (data) scheduleDraw(); }
 // the key was accepted: the log stream starts over with it
 function unlocked() { connectLogs(); }
-return { start, stop, state, unlocked };
+return { start, stop, state, unlocked, confirm };
 })();

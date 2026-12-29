@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
+#include <future>
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -295,7 +296,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const char* why = !o.serve ? "it runs with --serve"
                         : split_mode || o.gpus.cards.size() > 1 ? "each node runs one card (no --gpu-mode)"
                         : o.node_cut < 1 ? "--node-cut L says the worker's first layer, the same on both nodes"
-                        : !o.cvec_files.empty() ? "it carries no control vector yet"
+                        : !o.adapters.empty() ? "it carries no adapter yet"
                         : o.node_master() && !basalt::platform::parse_host_port(o.node_peer, h, p) ? "the master needs --node-peer HOST:PORT, the worker's address"
                         : o.node_worker() && !basalt::platform::parse_host_port(o.node_listen, h, p) ? "the worker needs --node-listen ADDR:PORT"
                         : !o.node_back.empty() && !basalt::platform::parse_host_port(o.node_back, h, p) ? "--node-back takes ADDR:PORT (the master's to listen on, the worker's to connect to)"
@@ -347,10 +348,29 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
+    // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
+    if (const char* reason = cli::spec_window_error(o)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    // streamed KV (resident minimum, --kv-disk staging) sizes on the windows the verifier will run, so set the
+    // width before the flags that quote its minimum are validated.  The width is this engine pass's configuration:
+    // the guard hands it back to the default for whatever starts next in the process, as memory_plan's does.
+    basalt::core::qsa_set_kv_window_rows(cli::kv_stream_window_rows(o));
+    struct KvWindowGuard {
+        ~KvWindowGuard() { basalt::core::qsa_set_kv_window_rows(0); }
+    } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    // a streamed context under the widened minimum still runs: the plan keeps the minimum, and the run says so once
+    if (o.kv_resident > 0 && o.kv_resident < basalt::core::qsa_kv_resident_min())
+        basalt::log::info("basalt generate", "--kv-resident %lld cells is under the %d-row window's %lld: the "
+                                             "streamed layers keep %lld resident", (long long) o.kv_resident,
+                          basalt::core::qsa_kv_window_rows(), (long long) basalt::core::qsa_kv_resident_min(),
+                          (long long) basalt::core::qsa_kv_resident_min());
     basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
     struct KvDiskDirGuard {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
@@ -418,6 +438,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         auto is_exl3_fam = [](int t) {
             return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
         };
+        bool exl3_peer = false;   // an EXL3/STQ pack beside a peer: said once after the loop
+        bool exl3_mixed_peer = false;   // a mixed-rate EXL3/STQ pack beside a peer: its decode stays host-planned
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             // the EXL3 / STQ-PAIR1 types are covered by exl3_expert_supported only: the other models' checks must not
@@ -460,13 +482,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     }
                 }
             }
-            if ((o.peer_device >= 1 || split_mode || tensor_mode) && exl3) {   // peer, split, or tensor
+            if ((split_mode || tensor_mode) && exl3) {   // peer decode runs the v8 dispatch; split and tensor have no EXL3 path yet
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts run on one GPU only "
-                                               "(not with peer, split, or tensor)",
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts do not run in a layer "
+                                               "split or tensor mode (use --gpu-mode peer instead)",
                               (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
+            }
+            if (o.peer_device >= 1 && exl3) {
+                exl3_peer = true;
+                exl3_mixed_peer = exl3_mixed_peer || lay.has_per_expert((int) l);
             }
             if (split_mode && f.gu_type == 46) {   // peer mode covers decode; layer split still requires one GPU
                 char msg[224];
@@ -488,6 +514,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(msg);
             }
         }
+        if (exl3_peer) {
+            if (exl3_mixed_peer)
+                basalt::log::info("basalt generate", "EXL3/STQ mixed-rate experts with a peer: the device-planned MoE tail "
+                                     "is off, so decode runs the host-planned tail and the peer computes its experts");
+            // a split's stages compute their layers on the tier cards, which have no prompt path for EXL3/STQ experts:
+            // the prompt stays whole on the main card
+            if (split_want) {
+                basalt::core::log_prompt_split_off("basalt generate", "EXL3/STQ experts have no prompt path on the tier cards");
+                split_want = false;
+            }
+        }
         // one line per run of layers with the same formats: the kernels each decode and prefill path uses
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size();) {
             const auto& f = lay.fmt[(size_t) l];
@@ -500,7 +537,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // MXFP8 at 2048 x 512: the tensor-core tiles on the GPU in every window, the FP8 block-scaled products in
             // the prompt path
             const bool mx8 = f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512;
-            const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode);
+            const bool xl_mixed = lay.has_per_expert((int) l) && (o.peer_device >= 1 || split_mode);
+            const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode) && !xl_mixed;
             basalt::log::info("basalt generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
                          basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
                          mixed ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
@@ -524,9 +562,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
+        // The probe needs an idle H2D link. Read the block drafter into ordinary host
+        // memory beside it, before any device uploads or free-VRAM measurements.
+        std::future<bool> read;
+        if (!o.dmtp.empty() && o.spec >= 2 && !o.reproducible) {
+            read = std::async([&] {
+                auto data = std::make_shared<std::vector<uint8_t>>();
+                if (!basalt::core::read_range(srcs.dmtp, *data, err)) return false;
+                srcs.dmtp.held = std::move(data);
+                return true;
+            });
+        }
         const double base = 0.55;
         std::string how;
-        const double bw = link_gbps(o.reproducible, &how);
+        // Host reads also consume memory bandwidth. Keep the final sample uncontended.
+        const double bw = read.valid() ? link_gbps(false, &how, [&] { read.wait(); }) : link_gbps(o.reproducible, &how);
+        if (read.valid() && !read.get()) return fatal_start_error(err);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
@@ -554,9 +605,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+        basalt::log::warn("basalt generate", "full AVX-512 expert support is unavailable (requires VNNI and VBMI among "
+                          "other extensions). CPU experts default to %s. Some kernels may still use AVX-512",
+                          basalt::kernels::cpu::cpu_avx2_ok() ? "AVX2" : "ggml-cpu vec_dot (no AVX2)");
 
     context.o = &o;
     context.ppl_base = &ppl_base;

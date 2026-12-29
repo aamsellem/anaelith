@@ -81,7 +81,7 @@ class Tolerant(unittest.TestCase):
                      "thinking</think>Answer\n\n" + CALLS + invoke("write_file", path="a", content="b\n<c>") + CALLS_END):
             thinking = "</think>" in text
             for cuts in ([], list(range(1, len(text)))):
-                a, b = parse(text, thinking, cuts, TOOLS), parse(text, thinking, cuts, None)
+                a, b = parse(text, thinking, cuts, TOOLS), parse(text, thinking, cuts, [{}])
                 self.assertEqual((a[0], a[1], [(c.name, c.arguments) for c in a[2]], a[3]),
                                  (b[0], b[1], [(c.name, c.arguments) for c in b[2]], b[3]), text[:30])
 

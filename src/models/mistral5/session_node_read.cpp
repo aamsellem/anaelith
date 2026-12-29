@@ -144,7 +144,7 @@ bool Session::read_settled(std::string& err) {
     return false;
 }
 
-void Session::end_prompt() {
+void Session::node_read_over() {
     if (std::string e; !read_closed(e)) basalt::log::warn("basalt node", "a read given up: %s", e.c_str());
     if (!read_more_) return;
     read_more_ = false;

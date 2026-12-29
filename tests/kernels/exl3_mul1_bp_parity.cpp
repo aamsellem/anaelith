@@ -65,7 +65,9 @@ bool err_ok(const Err& e) { return e.nonfinite == 0 && e.rel < kRelTol && e.max_
 // and grid_groups = 2 striding, plus FP64 tolerance verification.
 int mul1_band_pair_gpu_check(cudaStream_t s) {
     struct Geom { int h, ff; bool gateless; const char* tag; };
-    constexpr Geom kGeoms[6] = {
+    constexpr Geom kGeoms[8] = {
+        {1536, 1024, false, "1536x1024-nb12-fb8"},
+        {2304, 1024, false, "2304x1024-nb18-fb8"},
         {640, 1024, false, "640x1024-nb5-nw5"},
         {768, 4096, false, "768x4096-nb6-nw6"},
         {896, 1024, false, "896x1024-nb7-fb8"},
@@ -147,6 +149,7 @@ int mul1_band_pair_gpu_check(cudaStream_t s) {
             CK(cudaMalloc(&d_tok, (size_t) kCapBp * 4));
 
             int bp_diff = 0, stride_diff = 0;
+            uint64_t fp = 14695981039346656037ull;
             Err worst_e;
             std::vector<float> got1, got2, got_st;
 
@@ -207,6 +210,8 @@ int mul1_band_pair_gpu_check(cudaStream_t s) {
             for (const int nc : kNcs) {
                 // Single group (gy = 1 -> NBANDS = 1)
                 upload_and_run(1, nc, {nc}, 1, d_out1, got1);
+                const auto* raw = reinterpret_cast<const uint8_t*>(got1.data());
+                for (size_t bi = 0; bi < (size_t) nc * ne * 4; ++bi) fp = (fp ^ raw[bi]) * 1099511628211ull;
                 // Multi-group (gy = 24 -> NBANDS = 2): group 0 has `nc` entries, groups 1..23 have 1 entry
                 std::vector<int> counts(kGroupsBp, 1);
                 counts[0] = nc;
@@ -240,9 +245,9 @@ int mul1_band_pair_gpu_check(cudaStream_t s) {
 
             const bool ok = bp_diff == 0 && stride_diff == 0 && err_ok(worst_e);
             if (!ok) ++failures;
-            std::printf("mul1 band-pair %s %s: bp_diff=%d stride_diff=%d rel=%.3e max_rel=%.3e nf=%zu %s\n",
+            std::printf("mul1 band-pair %s %s: bp_diff=%d stride_diff=%d rel=%.3e max_rel=%.3e nf=%zu fp=%016llx %s\n",
                         gm.tag, bpw(k2).c_str(), bp_diff, stride_diff, worst_e.rel, worst_e.max_rel, worst_e.nonfinite,
-                        ok ? "BIT-EXACT" : "FAIL");
+                        (unsigned long long) fp, ok ? "BIT-EXACT" : "FAIL");
 
             cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_scr); cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_out_st);
             cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
@@ -372,8 +377,8 @@ int main(int argc, char** argv) {
         for (const int k2 : {6, 7})
             for (const auto& [groups, per] : {std::pair<int, int>{10, 1}, {40, 1}, {40, 4}, {32, 6}})
                 gpu_bench_gated(k2, k2, 768, 4096, groups, per, s);
-        // Adjacent width boundary comparison around nb=6 (nb=5: 640, nb=6: 768, nb=7: 896 fallback, nb=8: 1024)
-        for (const int h : {640, 768, 896, 1024})
+        // Adjacent width boundary comparison around nb == 6 (nb=5: 640, nb=6: 768, nb=7: 896, nb=8: 1024, nb=12: 1536, nb=18: 2304)
+        for (const int h : {640, 768, 896, 1024, 1536, 2304})
             gpu_bench_gated(6, 6, h, 1024, 40, 1, s);
     } else {
         fail = mul1_band_pair_gpu_check(s);

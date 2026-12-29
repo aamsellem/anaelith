@@ -13,10 +13,13 @@
 #include "basalt/log.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -200,6 +203,54 @@ void Session::feat_end(const int32_t* tokens, int done) {
     if (++fd_.records % 200 == 0)
         basalt::log::info("basalt mistral5", "feature dump: %lld reads, %lld positions (%lld reads over %d rows left out)",
                           (long long) fd_.records, (long long) fd_.tokens, (long long) fd_.skipped, fd_.cap);
+}
+
+// ---- BASALT_WINDOW_PROF, BASALT_PROMPT_PROF: a window's or a prompt read's time by part
+
+bool Session::window_prof() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_WINDOW_PROF");
+        return e != nullptr && *e == '1';
+    }();
+    return on;
+}
+
+// Every 500 profiled windows: a window's time by part (launched direct and synced at each mark, so longer than a graph's).
+void Session::window_prof_log() {
+    if (++prof_windows_ % 500 != 0) return;
+    const double n = 500.0;
+    basalt::log::info("basalt mistral5", "window prof: %.2f rows a window: gdp in %.2f ms, recurrence %.2f, gate and out %.2f, attention %.2f, "
+                      "mlp %.2f, experts %.2f, shared %.2f, head %.2f", (double) prof_rows_ / n, prof_ms_[0] / n, prof_ms_[6] / n,
+                      prof_ms_[7] / n, prof_ms_[1] / n, prof_ms_[2] / n, prof_ms_[3] / n, prof_ms_[4] / n, prof_ms_[5] / n);
+    prof_rows_ = 0;
+    std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
+}
+
+void Session::prof_mark(int part) {
+    if (!prof_ev_[0]) {
+        cudaEventCreate(&prof_ev_[0]);
+        cudaEventCreate(&prof_ev_[1]);
+    }
+    cudaEventRecord(prof_ev_[1], stream_);
+    if (part >= 0) {
+        cudaEventSynchronize(prof_ev_[1]);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, prof_ev_[0], prof_ev_[1]);
+        prof_ms_[part] += ms;
+    }
+    std::swap(prof_ev_[0], prof_ev_[1]);
+}
+
+// BASALT_PROMPT_PROF: a read's time by part, synced at each mark.
+void Session::prof_prompt_log(const char* who) {
+    prof_prompt_ = false;
+    if (prof_rows_ <= 0) return;
+    const double* p = prof_ms_;
+    basalt::log::info("basalt mistral5", "prompt prof%s: %lld rows: streams %.0f ms, gdp in %.0f, conv %.0f, recurrence %.0f, gate and out %.0f, "
+                      "attention keys %.0f, selection %.0f, attention %.0f, mlp %.0f, experts %.0f, shared %.0f, router %.0f, copies %.0f", who, (long long) prof_rows_,
+                      p[8], p[0], p[9], p[6], p[7], p[10], p[11], p[1], p[2], p[3], p[4], p[12], p[13]);
+    prof_rows_ = 0;
+    std::fill(std::begin(prof_ms_), std::end(prof_ms_), 0.0);
 }
 
 }  // namespace basalt::models::mistral5

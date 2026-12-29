@@ -147,7 +147,11 @@ int Engine::node_serve() {
         node_slot_ = b;
         return true;
     };
-    w.zero = [this](std::string& e) { return zero_slot(node_slot_, e); };
+    w.zero = [this](std::string& e) {
+        const basalt::model::Result r = zero_slot(node_slot_);
+        if (!r.ok()) e = r.message;
+        return r.ok();
+    };
     // what the server does before a solo window (Engine::solo_window): the round's adaptive swaps, a prompt's loan
     // coming back, the pool's counters
     w.begin = [this](std::string& e) {
@@ -231,7 +235,9 @@ int Engine::node_serve() {
         }
         uint8_t head[kHeadBytes] = {};   // no picture: the two tokens before the position
         std::memcpy(head, ple_prev, 2 * sizeof(int32_t));
-        return slot_running_restored(node_slot_, pos, head, e);
+        const basalt::model::Result rr = slot_running_restored(node_slot_, pos, head);
+        if (!rr.ok()) e = rr.message;
+        return rr.ok();
     };
     w.end = [this](std::string& e) {
         if (!drive.d.failed) return true;

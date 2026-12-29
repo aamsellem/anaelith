@@ -5,11 +5,14 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from serve.engine.errors import ServerStarting
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.router import Router
 from serve.service import Service
 from serve.totals import totals_write_file
 from serve.util.text import ByteTokenizer
@@ -53,6 +56,61 @@ class TotalsUptime(unittest.TestCase):
         req = Request(self.base + path, data=data, headers={"Content-Type": "application/json"})
         with urlopen(req, timeout=5) as response:
             return json.load(response)
+
+    def test_dialog_targets_its_model_even_after_a_swap(self):
+        tok = ByteTokenizer()
+        other = Service(UnloadableEngine(tok), tok, ChatTemplate.from_file(TEMPLATE), "other")
+        other.totals_path = str(self.saved_path.with_name("other.json"))
+        other.requests_done = 45
+        router = Router([self.service, other])
+        self.addCleanup(router.stop)
+        router.current = other
+        httpd = serve(router, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        self.request("/api/pricing", {"model": "basalt", "cost_input_per_million": 17})
+        self.assertEqual(self.service.cost_input_per_million, 17)
+        self.assertNotEqual(other.cost_input_per_million, 17)
+        self.request("/api/totals-reset", {"model": "basalt"})
+        self.assertEqual(self.service.requests_done, 0)
+        self.assertEqual(other.requests_done, 45)
+        for path in ("/api/pricing", "/api/totals-reset"):
+            with patch.object(router, "await_model", side_effect=ServerStarting("still starting")) as wait:
+                with self.assertRaises(HTTPError) as starting:
+                    self.request(path, {"model": "loading"})
+                self.assertEqual(starting.exception.code, 503)
+                wait.assert_called_once_with("loading")
+            with self.assertRaises(HTTPError) as error:
+                self.request(path, {"model": "gone"})
+            self.assertEqual(error.exception.code, 404)
+            for name in (None, "", 0):
+                with self.assertRaises(HTTPError) as invalid:
+                    self.request(path, {"model": name})
+                self.assertEqual(invalid.exception.code, 400)
+        self.assertEqual(other.requests_done, 45)
+
+    def test_totals_recover_after_access_denied(self):
+        service = self.service
+        with service.status_lock:
+            with patch("serve.totals.os.replace", side_effect=PermissionError("file in use")) as replace, \
+                    patch("serve.service_core.print") as warning:
+                for count in (13, 14):
+                    service.requests_done = count
+                    service._save_totals()
+                self.assertEqual(replace.call_count, 2)
+                warning.assert_called_once()
+            self.assertEqual(json.loads(self.saved_path.read_text())["requests"], 12)
+            self.assertEqual(list(self.saved_path.parent.glob("*.tmp")), [])
+            service.requests_done = 15
+            service._save_totals()
+            self.assertEqual(json.loads(self.saved_path.read_text())["requests"], 15)
+
+    def test_totals_still_stop_on_disk_error(self):
+        with self.service.status_lock, patch("serve.totals.os.replace", side_effect=OSError("disk full")) as replace:
+            self.service._save_totals()
+            self.service._save_totals()
+            replace.assert_called_once()
 
     def test_loaded_totals_keep_the_counts_and_their_earlier_date(self):
         status = self.request("/v1/status")

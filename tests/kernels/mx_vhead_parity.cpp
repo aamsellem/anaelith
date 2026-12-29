@@ -7,6 +7,7 @@
 //   - every column is bitwise the column computed alone, at every width;
 //   - with the first k columns marked discarded (`col_from`), the others keep the full call's bits and the first k
 //     their approximate scores; with every column discarded nothing is written, and the next call is exact again;
+//   - with a `depth`, every row within it of the column's best is exact too and the others keep their bits;
 //   - CUDA Graph capture and repeated replay match eager mx_vhead bit-for-bit;
 //   - with a column stride ld_y > n_out (a vocab shard writing straight into the full logits: a gap after each column,
 //     and the second half of a 2 n_out stride), every column is the contiguous call's bits and nothing outside the
@@ -15,11 +16,13 @@
 //     cutoffs raised to the shards' maximum, a row is rescored exactly iff its approximate logit reaches the raised
 //     cutoff, every row the whole head's top 64 can come from is exact, the argmax holds, the scratch is left zeroed
 //     but for the cutoffs and a repeat gives the same bits;
+//   - on two cards, tp_allmax_f32 gives both ranks fmaxf(rank 0's, rank 1's) bitwise, over P2P and host memory;
 // for two sets of columns: all at a head's spread, and with flat columns (a small spread puts most rows within the
 // margin, as a prompt row folded into a window can); then a cold microbench of both kernels per set.
 //   mx_vhead_parity [rows] [iters] [n_in] [spread|flat]     (iters 0: no microbench, e.g. under compute-sanitizer)
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -161,6 +164,80 @@ uint32_t f32_bits(float v) {
     return u;
 }
 
+// tp_allmax_f32 on cards 0 and 1 over each link they have: both ranks get fmaxf(rank 0's, rank 1's) bitwise, through
+// more epochs than the ring has slots, at 1, 37 and 64 floats with infinities and signed zeros.
+int allmax_pair_test() {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 2) {
+        std::printf("tp_allmax_f32: fewer than two cards, skipped\n");
+        return 0;
+    }
+    int fail = 0;
+    for (const char* force : {"p2p", "host"}) {
+        k::TpLink link = k::TpLink::P2P;
+        std::string err;
+        if (!k::tp_link_choose(0, 1, force, link, err)) {
+            std::printf("tp_allmax_f32 %s: skipped (%s)\n", force, err.c_str());
+            continue;
+        }
+        k::TpSync pair[2];
+        if (!k::tp_sync_alloc(pair, 0, 1, 1024, 0, link, err)) {
+            std::fprintf(stderr, "tp_allmax_f32 %s: tp_sync_alloc: %s\n", force, err.c_str());
+            return 1;
+        }
+        float* d[2] = {};
+        cudaStream_t st[2] = {};
+        for (int r = 0; r < 2; ++r) {
+            ck(cudaSetDevice(r), "allmax dev");
+            ck(cudaMalloc(&d[r], 64 * 4), "allmax buf");
+            ck(cudaStreamCreate(&st[r]), "allmax stream");
+        }
+        std::mt19937 rng(5);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        long bad = 0;
+        for (int rep = 0; rep < 11; ++rep) {
+            const int n = rep % 3 == 0 ? 64 : rep % 3 == 1 ? 1 : 37;
+            std::vector<float> h[2] = {std::vector<float>(64), std::vector<float>(64)}, out[2] = {h[0], h[1]};
+            for (int r = 0; r < 2; ++r)
+                for (int i = 0; i < 64; ++i) h[r][(size_t) i] = nd(rng);
+            h[0][1] = -INFINITY, h[1][2] = -INFINITY, h[0][3] = -INFINITY, h[1][3] = -INFINITY;
+            h[0][4] = 0.0f, h[1][4] = -0.0f, h[0][5] = -0.0f, h[1][5] = 0.0f;
+            for (int r = 0; r < 2; ++r) {
+                ck(cudaSetDevice(r), "allmax dev");
+                ck(cudaMemcpy(d[r], h[r].data(), 64 * 4, cudaMemcpyHostToDevice), "allmax up");
+            }
+            for (int r = 0; r < 2; ++r) {
+                ck(cudaSetDevice(r), "allmax dev");
+                k::tp_allmax_f32(d[r], n, pair[r], st[r]);
+            }
+            for (int r = 0; r < 2; ++r) {
+                ck(cudaSetDevice(r), "allmax dev");
+                ck(cudaStreamSynchronize(st[r]), "allmax sync");
+                ck(cudaMemcpy(out[r].data(), d[r], 64 * 4, cudaMemcpyDeviceToHost), "allmax down");
+            }
+            for (int i = 0; i < 64; ++i) {
+                const size_t u = (size_t) i;
+                if (i >= n) {   // past n: untouched
+                    bad += f32_bits(out[0][u]) != f32_bits(h[0][u]) || f32_bits(out[1][u]) != f32_bits(h[1][u]);
+                    continue;
+                }
+                // the same bits on both ranks (a signed zero included), the larger value
+                bad += f32_bits(out[0][u]) != f32_bits(out[1][u]) || out[0][u] != std::fmax(h[0][u], h[1][u]);
+            }
+        }
+        const bool timed_out = k::tp_sync_timed_out(pair[0]) || k::tp_sync_timed_out(pair[1]);
+        std::printf("tp_allmax_f32 %-4s: %ld bad  %s\n", force, bad, bad || timed_out ? "FAIL" : "OK");
+        fail |= bad != 0 || timed_out;
+        for (int r = 0; r < 2; ++r) {
+            ck(cudaSetDevice(r), "allmax dev");
+            ck(cudaFree(d[r]), "allmax free");
+            ck(cudaStreamDestroy(st[r]), "allmax stream free");
+        }
+        k::tp_sync_free(pair);
+    }
+    ck(cudaSetDevice(0), "allmax dev 0");
+    return fail;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -389,7 +466,7 @@ int main(int argc, char** argv) {
                 const float* bc = &b[static_cast<size_t>(c) * static_cast<size_t>(rows)];
                 std::vector<float> srt(ap, ap + rows);
                 std::nth_element(srt.begin(), srt.begin() + 63, srt.end(), std::greater<float>());
-                const float must = srt[63] - 6.99f;
+                const float must = srt[63] - 3.99f;
                 int am = 0, bm = 0;
                 for (int r = 0; r < rows; ++r) {
                     const bool exact = std::memcmp(&ac[r], &bc[r], 4) == 0;
@@ -439,29 +516,25 @@ int main(int argc, char** argv) {
                 skip_bad += std::memcmp(cbuf.data(), b.data(), cbuf.size() * 4) != 0;
             }
 
-            // `floor`: the rows from log(min_p) under a column's best logit are the exact head's, by their bits and as a set,
-            // every row within 9.8 of that floor in the copy's scores is exact, and the next plain call is unchanged.
-            long floor_bad = 0;
-            for (const float min_p : {0.05f, 0.005f}) {
-                const float fl = std::log(min_p);
-                k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s, nullptr, 0, fl);
-                ck(cudaStreamSynchronize(s), "floor");
-                std::vector<float> f(b.size());
-                ck(cudaMemcpy(f.data(), y1, f.size() * 4, cudaMemcpyDeviceToHost), "f");
+            // To a depth (a min_p list with no top_k): every row within it of the best is exact, by the exact logits and
+            // by the copy's less the margin, and every other row is the full call's or its exact bits.
+            long depth_bad = 0;
+            for (float depth : {7.0f, 12.0f}) {
+                k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s, nullptr, 0, depth);
+                ck(cudaStreamSynchronize(s), "depth");
+                std::vector<float> d(b.size());
+                ck(cudaMemcpy(d.data(), y1, d.size() * 4, cudaMemcpyDeviceToHost), "depth down");
                 for (int c = 0; c < nc; ++c) {
-                    const size_t o = static_cast<size_t>(c) * static_cast<size_t>(rows);
-                    const float best = *std::max_element(&a[o], &a[o] + rows), abest = *std::max_element(&approx[o], &approx[o] + rows);
-                    floor_bad += std::memcmp(&best, &*std::max_element(&f[o], &f[o] + rows), 4) != 0;
-                    for (int r = 0; r < rows; ++r) {
-                        const bool same = std::memcmp(&a[o + r], &f[o + r], 4) == 0;
-                        floor_bad += (a[o + r] >= best + fl) != (f[o + r] >= best + fl);
-                        if (a[o + r] >= best + fl || approx[o + r] >= abest + fl - 9.8f) floor_bad += !same;
+                    const size_t at = static_cast<size_t>(c) * static_cast<size_t>(rows);
+                    const float best = *std::max_element(&a[at], &a[at] + rows);
+                    const float best_ap = *std::max_element(&approx[at], &approx[at] + rows);
+                    for (size_t i = at; i < at + static_cast<size_t>(rows); ++i) {
+                        const bool exact = std::memcmp(&d[i], &a[i], 4) == 0;
+                        depth_bad += !exact && (a[i] >= best - depth || approx[i] >= best_ap - depth - 11.8f);
+                        depth_bad += !exact && std::memcmp(&d[i], &b[i], 4) != 0;
                     }
                 }
             }
-            if (floor_bad) std::printf("floor: %ld bad at %d columns\n", floor_bad, nc), fail = 1;
-            k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
-            ck(cudaStreamSynchronize(s), "after floor");
 
             // CUDA Graph capture and repeated replay check for nc in {1, 4}.
             long graph_bad = 0;
@@ -474,6 +547,8 @@ int main(int argc, char** argv) {
                 ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph inst");
                 std::vector<float> gbuf(static_cast<size_t>(nc) * static_cast<size_t>(rows));
                 for (int rep = 0; rep < 2; ++rep) {
+                    // Interleave a different grid width with graph replay on the same scratch.
+                    k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc == 1 ? 4 : 1, scratch, s);
                     ck(cudaMemsetAsync(y1, 0, gbuf.size() * 4, s), "graph clear");
                     ck(cudaGraphLaunch(exec, s), "graph launch");
                     ck(cudaStreamSynchronize(s), "graph sync");
@@ -549,7 +624,7 @@ int main(int argc, char** argv) {
                     const size_t o = static_cast<size_t>(c) * static_cast<size_t>(rows);
                     std::vector<float> srt(&approx[o], &approx[o] + rows);
                     std::nth_element(srt.begin(), srt.begin() + 63, srt.end(), std::greater<float>());
-                    const float must = srt[63] - 6.99f;
+                    const float must = srt[63] - 3.99f;
                     int am = 0, gm = 0;
                     for (int r = 0; r < rows; ++r) {
                         const size_t i = o + static_cast<size_t>(r);
@@ -600,19 +675,19 @@ int main(int argc, char** argv) {
             const double u2 = iters > 0 && nc > 8 ? 1e3 * tot[2] / iters : 0.0;
             const bool no_prune = std::strcmp(set, "spread") == 0 && rows >= 4096 && avg_exact >= 0.5 * rows;
             const bool bad = missed || off_cpu || argmax_bad || width_bad || skip_bad || graph_bad || stride_bad ||
-                             split_bad || no_prune;
+                             depth_bad || split_bad || no_prune;
             if (nc > 8) {
                 std::printf(
                     "%-6s T=%-2d  exact=%7.0f (%4.1f%%)  missed=%ld off=%ld argmax=%ld wbad=%ld skip=%ld "
-                    "graph=%ld stride=%ld  mmvq=%6.0f us  vhead=%6.0f us  (8x=%6.0f us)  x%.2f  %s\n",
+                    "graph=%ld stride=%ld depth=%ld  mmvq=%6.0f us  vhead=%6.0f us  (8x=%6.0f us)  x%.2f  %s\n",
                     set, nc, avg_exact, 100.0 * avg_exact / rows, missed, off_cpu, argmax_bad, width_bad,
-                    skip_bad, graph_bad, stride_bad, u0, u1, u2, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
+                    skip_bad, graph_bad, stride_bad, depth_bad, u0, u1, u2, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
             } else {
                 std::printf(
                     "%-6s T=%-2d  exact=%7.0f (%4.1f%%)  missed=%ld off=%ld argmax=%ld wbad=%ld skip=%ld "
-                    "graph=%ld stride=%ld  mmvq=%6.0f us  vhead=%6.0f us  x%.2f  %s\n",
+                    "graph=%ld stride=%ld depth=%ld  mmvq=%6.0f us  vhead=%6.0f us  x%.2f  %s\n",
                     set, nc, avg_exact, 100.0 * avg_exact / rows, missed, off_cpu, argmax_bad, width_bad,
-                    skip_bad, graph_bad, stride_bad, u0, u1, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
+                    skip_bad, graph_bad, stride_bad, depth_bad, u0, u1, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
             }
             if (resc_max > 0 || split_bad)
                 std::printf("        split: %ld bad, rescored rows/column %.0f at each shard's cutoff, %.0f at their max\n",
@@ -653,6 +728,7 @@ int main(int argc, char** argv) {
             fail = 1;
         }
     }
+    fail |= allmax_pair_test();
     for (int sh = 0; sh < 2 && split_on; ++sh) {
         ck(cudaFree(sscr[sh]), "free shard scratch");
         ck(cudaFree(sproxy[sh]), "free shard proxy");

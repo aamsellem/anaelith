@@ -90,6 +90,7 @@ public:
         using model::Flag;
         const std::string v = value.text != nullptr ? value.text : "";
         switch (row.id) {
+        case Flag::ple_row_cache: o.engram_cache_rows = value.number; break;
         case Flag::draft_experts: o.draft_experts = (int) value.number; break;
         // anaelith: a long prompt's stops every N fresh tokens (request_prefill.cpp)
         case Flag::prompt_cache_every: o.prompt_cache_stride = value.number; break;
@@ -148,6 +149,10 @@ public:
         (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
+            return 2;
+        }
+        if (o.engram_cache_rows < 0 || o.engram_cache_rows > UINT32_MAX) {
+            basalt::log::error("basalt deepseek41", "--ple-row-cache must fit an unsigned 32-bit row count");
             return 2;
         }
         if (const char* role = std::getenv("BASALT_NODE_ROLE"); role != nullptr && *role) {

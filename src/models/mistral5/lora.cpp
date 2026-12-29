@@ -1,6 +1,6 @@
 // src/models/mistral5/lora.cpp - low-rank additions to the mixers' projections (BASALT_LORA=FILE, anaelith): a fine-tune that
 // changes only the attentions' wq, wk, wv and wo runs beside the pack's own weights, whatever bits those are kept in, and a
-// conversation has it or not (Session::set_cvec). The file is tools/convert/mistral5_lora.py's: safetensors, with
+// conversation has it or not (Session::set_adapter: it is the engine's unnamed adapter, id 0 the model without it). The file is tools/convert/mistral5_lora.py's: safetensors, with
 //   blk.<sublayer>.{in,out}.a   U8, MXFP8 rows [parts x kLoraRank][width] (in: the parts of wq, wk and wv, in this order)
 //   blk.<sublayer>.{in,out}.b   BF16 [outputs][kLoraRank], the parts' outputs one after another
 // or, for a pack that already has such a change (an ablation W' = W - s D D^T W of every matrix that writes to the residual streams):
@@ -77,7 +77,7 @@ bool Mistral5Model::load_lora(const char* path, std::string& err) {
     const GdpShape& s = g.gdp;
     const int q = s.heads * kGdpK, k = s.heads * s.n * kGdpK, v = s.heads * s.n * kGdpV, sq = g.n_head * g.head_dim;
     if (q + k + v != (int) s.conv_cols()) return bad("a DeltaProduct of another layout");
-    for (BlockWeights& w : blocks_) {
+    for (BlockWeights& w : blocks_[0]) {
         const std::string b = "blk." + std::to_string(w.b.layer) + ".";
         if (w.b.kind == Kind::Gdp) {
             if (!pair(b + "in", g.n_embd, {3, {q, q + k, q + k + v}}, w.gdp.add_in) || !pair(b + "out", s.out_cols(), {1, {g.n_embd}}, w.gdp.add_out)) return false;
@@ -90,7 +90,7 @@ bool Mistral5Model::load_lora(const char* path, std::string& err) {
     if (const std::string sw = word("strength"); !sw.empty()) {   // y = W' x has 1 - s of the original's part along D
         const float s1 = (float) std::atof(sw.c_str());
         if (!(s1 > 0.f) || s1 == 1.f) return bad("a strength of " + sw + " cannot be put back");
-        for (BlockWeights& w : blocks_) {
+        for (BlockWeights& w : blocks_[0]) {
             const std::string name = "blk." + std::to_string(w.b.layer) + ".undo";
             if (!j.get(name)) continue;
             const uint64_t n = (uint64_t) g.n_embd * kDirs * 4;
@@ -101,13 +101,16 @@ bool Mistral5Model::load_lora(const char* path, std::string& err) {
     }
     if (found == 0) return bad("nothing for this model's blocks");
     bool adds = false;
-    for (const BlockWeights& w : blocks_) adds = adds || w.gdp.add_in.b || w.gdp.add_out.b || w.sdsa.add_in.b || w.sdsa.add_out.b;
+    for (const BlockWeights& w : blocks_[0]) adds = adds || w.gdp.add_in.b || w.gdp.add_out.b || w.sdsa.add_in.b || w.sdsa.add_out.b;
     if (adds && !(lora_rows_ = static_cast<float*>(device_buf((uint64_t) PromptPath::kMaxChunk * kLoraCols * 4)))) return bad("out of device memory");
     if (const char* d = std::getenv("BASALT_LORA_DEFAULT"); d != nullptr && *d) {
         if (std::strcmp(d, "on") != 0 && std::strcmp(d, "off") != 0) return bad("BASALT_LORA_DEFAULT is on or off");
         lora_default_ = std::strcmp(d, "on") == 0;
     }
     lora_id_ = word("id");
+    lora_key_ = 1469598103934665603ull;   // FNV-1a of the id, never 0
+    for (const char c : lora_id_) lora_key_ = (lora_key_ ^ (uint8_t) c) * 1099511628211ull;
+    lora_key_ |= 1;
     weight_bytes_ += bytes;
     basalt::log::info("basalt mistral5", "low-rank changes: %s (%s), %d matrices or blocks here, %.0f MiB; a request that does not say runs %s them",
                       word("name").c_str(), lora_id_.c_str(), found, (double) bytes / (1 << 20), lora_default_ ? "with" : "without");

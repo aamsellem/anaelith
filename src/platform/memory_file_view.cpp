@@ -2,6 +2,10 @@
 #include "memory_internal.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <fstream>
+#include <sstream>
+#include <string>
+
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #endif

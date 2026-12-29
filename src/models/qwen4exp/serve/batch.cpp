@@ -24,7 +24,10 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
-    if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
+    // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
+    // loan-protected experts would pick different victims than the synchronous refill's restored residency.
+    if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
+        !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
@@ -197,34 +200,24 @@ bool Engine::round_begin(int running, std::string& e) {
     return true;
 }
 
-// The window rows' control-vector switches: every row of a segment as its slot's request asked.  On the window's
-// chain's verifier stream ahead of the window, so the copy lands after the last window's reads and before this one's.
-void Engine::cvec_rows_segs(const int* slots, const int* lens, int n, basalt::core::Verifier& v) {
-    if (!basalt::kernels::cvec().loaded()) return;
-    int rows[basalt::kernels::kVerifyMaxT];
-    int R = 0;
-    for (int i = 0; i < n; ++i)
-        for (int j = 0; j < lens[i] && R < basalt::kernels::kVerifyMaxT; ++j) rows[R++] = slot_cvec(slots[i]) ? 1 : 0;
-    basalt::kernels::cvec_set_rows(rows, R, v.stream());
-    cvec_rows_solo_ = -1;
-}
-
-void Engine::cvec_rows_solo(int b) {
-    if (!basalt::kernels::cvec().loaded()) return;
-    const int on = slot_cvec(b) ? 1 : 0;
-    if (cvec_rows_solo_ == on) return;   // every row already holds it
-    int rows[basalt::kernels::kVerifyMaxT];
-    std::fill(rows, rows + basalt::kernels::kVerifyMaxT, on);
-    basalt::kernels::cvec_set_rows(rows, basalt::kernels::kVerifyMaxT, ver.stream());
-    cvec_rows_solo_ = on;
-}
-
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
 // commit lands first; each row's pick goes to win_out.  The window is two halves: s0 runs settle, the rings, the slot
 // tables and the card-0 stage; s1 runs the stages after it (the chain's tail) and the counters.
 bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     WinArgs w;
     return slot_windows_s0(ss, reqs, n, 0, w, e) && slot_windows_s1(w, e);
+}
+
+uint64_t Session::adapter_id(const std::string& name, bool& known) const {
+    return basalt::adapter::id_of(e_.g.adapters, name, known);
+}
+
+bool Session::adapter_decode_only(uint64_t id) const {
+    return basalt::adapter::decode_only_of(e_.g.adapters, id);
+}
+
+void Session::set_adapter(uint64_t id) {
+    if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
 }
 
 bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
@@ -279,6 +272,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
                 }
             }
             ch.v0->set_slot_sampling(s.b_, sp);
+            if (g.adapters != nullptr) ch.v0->set_slot_adapter(s.b_, adapter_of(s.b_));
         }
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
@@ -312,18 +306,26 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         }
     }
     ch.v0->set_batch_history(pen_h > 0 ? dh : nullptr, pen_h);
-    cvec_rows_segs(slots, lens, n, *ch.v0);
     if (!w.piped) {   // (a staged window rings no layer: it never reaches the host dispatch, and another thread may)
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+        drive.d.row_adapter = nullptr;
+        if (adapter_of(slots[0]) >= 0 && g.adapters->experts()) {
+            row_adapter.clear();
+            for (int i = 0; i < n; ++i) row_adapter.insert(row_adapter.end(), (size_t) lens[i], adapter_of(slots[i]));
+            drive.d.adapters = g.adapters;
+            drive.d.row_adapter = row_adapter.data();
+        }
     }
-    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
+    // A multi-slot server waits for the whole publication, never routing around a missing expert.
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
     if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (!w.piped && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     return true;
@@ -341,6 +343,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
     if (!ok || (rang && drive.d.failed)) {
         if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (rang && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
@@ -348,6 +351,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     const int n = w.n;
     ch.rows = R;
     ch.segs = n;
+    if (ch.v0->fold_on()) ch.ticket = ch.v0->fold_ticket();
     if (!w.piped) measure_link(w.chain);
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w.w0).count();
     ++bt_windows;

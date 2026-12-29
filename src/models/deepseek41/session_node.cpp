@@ -18,9 +18,12 @@ model::Result Session::node_window(const model::DecodeRequest& q) {
         const model::Result f = node_finish(q);
         mstash_.swap(mstash_new_);
         mstash_n_ = drafter_ ? q.n_tokens : 0;
+        if (f.ok()) kv_valid_ = q.pos + q.n_tokens;
         return f;
     }
-    return decode_batch_stage1(&self, &q, 1);
+    const model::Result b = decode_batch_stage1(&self, &q, 1);
+    if (b.ok()) kv_valid_ = q.pos + q.n_tokens;   // (batch_end's count may be the one of a window run ahead that did not leave)
+    return b;
 }
 
 // One conversation's window answered, as decode_batch_stage1 does it on a master: the picks where the request wants them.
@@ -104,6 +107,7 @@ bool Session::node_send(const model::BatchView& v, std::string& err) {
     h.pos = r.pos;
     h.chain = pipe_chain_ ? 1 : 0;
     h.rprior = rp_win_;   // < 0: the worker's own --route-prior
+    h.adapter = m_.adapters() ? m_.adapters()->id(adapter_) : 0;
     std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
     if (drafter_)
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
@@ -155,6 +159,7 @@ bool Session::node_head(const model::DecodeRequest& r, int head, NodeWin& h, Dra
     h.has_sampling = r.sampling ? 1 : 0;
     h.pos = r.pos;
     h.rprior = rp_win_;   // < 0: the worker's own --route-prior
+    h.adapter = m_.adapters() ? m_.adapters()->id(adapter_) : 0;
     std::fill(std::begin(h.tap_layer), std::end(h.tap_layer), -1);
     if (drafter_)
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl)

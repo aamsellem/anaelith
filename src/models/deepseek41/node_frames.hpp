@@ -51,6 +51,8 @@ struct NodeWin {
     /// The prior the window's routers take on the worker (the master's --route-prior-tools / -answer by the reply's phase);
     /// below 0 the worker's own --route-prior.
     float rprior;
+    /// The adapter the conversation runs with (adapter::Bank::id; 0: the base model): both nodes load the same --adapter files.
+    uint64_t adapter;
 };
 /// A window of several conversations, as the split pipeline's stage 0 ran them side by side: `n` NodeWin follow, then each
 /// conversation's own parts in a window frame's order (tokens, sampling, histories, drawn drafts), then the hand-off of all
@@ -98,6 +100,7 @@ struct NodeWinReply {
 struct NodePrompt {
     int32_t session, n_tokens, total_tokens, more, between, n_taps;
     int64_t pos, rows_after;
+    uint64_t adapter;   // as a window's
     int32_t tap_layer[kNodeTaps];
 };
 struct NodePromptReady {
