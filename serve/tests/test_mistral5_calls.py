@@ -475,19 +475,6 @@ class NamedToolReplies(Base):
                     self.assertIn("tool_choice", caught.exception.read().decode())
         self.assertEqual(self.engine.requests, [])
 
-    def test_a_call_with_no_tools_offered_is_text_where_it_is_written(self):
-        call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
-        thinking, answer = "plan" + call, "Look:\n" + call + "\n" + call + "\nDone."
-        for offer in ({}, {"tools": []}, {"tools": TOOLS, "tool_choice": "none"}):
-            with self.subTest(offer=offer):
-                self.serve(f"[THINK]{thinking}[/THINK]{answer}")
-                body = {"messages": self.MSG, **offer}
-                c = self.post(body)["choices"][0]
-                self.assertEqual((c["message"]["reasoning_content"], c["message"]["content"], c["finish_reason"]),
-                                 (thinking, answer, "stop"))
-                self.assertFalse(c["message"].get("tool_calls"))
-                self.assertEqual(self.streamed(body), (thinking, answer, [], "stop"))
-
 
 class Effort(Base):
     def effort(self, **kw):

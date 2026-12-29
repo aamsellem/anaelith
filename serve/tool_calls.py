@@ -94,7 +94,7 @@ def _param_close3(text: str, final: bool = False, name: str | None = None, shape
     `scan`: [start, fallback, depth, counted], kept by a caller whose `text` only grows: no later text changes what the
     tags before `start` mean, so they are not read again. Not for a `final` call."""
     # depth, counted: quoted parameters open before `at`; how far the marks were counted
-    start, fallback, depth, counted = scan or (0, -1, 0, 0)
+    start, fallback, depth, counted = (*(scan or (0, -1)), 0, 0)[:4]
     at = text.find(PARAM_END, start)
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)

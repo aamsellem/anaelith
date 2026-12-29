@@ -472,7 +472,7 @@ class RawRoutes:
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
-        tools, _, _ = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
+        tools, _, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
