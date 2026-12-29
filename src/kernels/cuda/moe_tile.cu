@@ -80,7 +80,7 @@ template<int H> using GateUpMidCompact = xt::TmaCfg<H, 4, 16, 2, false, 512>;
 template<int H> using GateUpCompact = xt::TmaCfg<H, 8, 16, 3>;
 using GateUpWideCompact = xt::TmaCfg<kHidden, 4, 32, 1, false, kHidden, 1, true>;
 constexpr int kSmallGateUp = 8;
-constexpr int kBulkGateUp = 192;   // anaelith: 8 upstream (#4066), slower on the RTX 5090 laptop card
+constexpr int kBulkGateUp = 8;
 constexpr int kCompactGateUp = 256;
 constexpr int kMidGateUp = 1024;
 
@@ -102,7 +102,7 @@ using DownWideCompact = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1, true>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kSmallDown = 16;
-constexpr int kMidDown = 128;       // anaelith: 1024 upstream (#4066)
+constexpr int kMidDown = 1024;
 constexpr int kCompactDown = 256;
 constexpr int kWideDown = 1024;
 // Integrated GPUs up to this SM count keep the narrower compact tile schedule.
