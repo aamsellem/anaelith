@@ -521,6 +521,8 @@ int main(int argc, char** argv) {
                                     ++bad;
                                 }
                     }
+            }
+        }
         // STQ_PAIR1 batches through start/finish as the expert tier issues them: experts of mixed rates, one to three
         // tokens each, against native_gu_rows / native_down_rows one expert at a time.
         {

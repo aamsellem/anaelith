@@ -367,7 +367,7 @@ int main() {
             CHECK(first_layer > 0 && held(0) + first_layer >= before[0] - 2);
             CHECK(cudaMemset(tier.lent_data() + front, 0x5a, tier.lent_bytes() - front) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
             CHECK(bytes_right());
-            CHECK(tier.reclaim(err, true, nullptr, front));
+            CHECK(tier.reclaim(err, true, nullptr, false, front));
             for (int i = 0; i < kLayers * kExperts; ++i) CHECK(!stay[(size_t) i] || tier.locate(i / kExperts, i % kExperts).dev == stay[(size_t) i]);
             CHECK(std::count(stay.begin(), stay.end(), nullptr) < kLayers * kExperts);
             CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr && tier.slots() == full);
