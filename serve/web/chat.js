@@ -150,7 +150,7 @@ function chatSnapshot(v) {
   const n = (x, d = 0) => x.toFixed(d), gib = mib => `${(mib / 1024).toFixed(1)}`;
   const L = [`Live server state${chatTxt(v.time) ? ` (as of ${chatTxt(v.time)})` : ""}`];
   const ver = [chatTxt(v.version) && (/^v/.test(v.version) ? v.version : `v${v.version}`), chatTxt(v.commit) && `commit ${v.commit}`].filter(Boolean).join(", ");
-  if (ver) L.push(`Basalt: ${ver}`);
+  if (ver) L.push(`Anaelith: ${ver}`);
   const gpus = Array.isArray(v.gpus) ? v.gpus : [];
   const gp = gpus.map(g => {
     const nm = `${chatOk(g && g.index) ? `GPU ${g.index} ` : ""}${chatTxt(g && g.name) || "GPU"}`;
@@ -201,7 +201,7 @@ function chatSnapshot(v) {
   return L.filter(Boolean).join("\n");
 }
 const SALTY_PROMPT = [
-  "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
+  "You are Salty, the assistant built into Anaelith's web console. Anaelith is an LLM inference server, a fork of Basalt.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card; Apply there opens it in the config editor, and only Save in the editor writes it. You cannot, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
@@ -212,7 +212,7 @@ const SALTY_PROMPT = [
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
-  { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
+  { type: "function", function: { name: "search_docs", description: "Search Anaelith's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } },
   { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card, whose Apply opens it in the config editor to save; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
     target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, \"server\" for the server's own options, or \"new\" to add a model" },

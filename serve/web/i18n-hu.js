@@ -227,7 +227,7 @@ window.BASALT_LOCALES.hu = {
   "static.main.openLogsTitle": "Naplók megnyitása (L)",
   "static.main.pricingAndTotals": "Árazás és összesítés",
   "static.main.supportBasalt": "Támogasd a Basaltot",
-  "static.monitor.basaltRequests": "Basalt-kérések",
+  "static.monitor.basaltRequests": "Anaelith-kérések",
   "static.monitor.requests": "Kérések",
   "static.monitor.clearAll": "Összes törlése",
   "topbar.chat": "Csevegés",

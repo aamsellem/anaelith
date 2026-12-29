@@ -66,7 +66,7 @@ function drawBench(c,d){
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
+ x.font='700 66px Geist';x.fillText("Anaelith",L+92,118);
  x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
  x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
@@ -89,7 +89,7 @@ function drawBest(c,d){
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);x.fillStyle="#E9ECEE";
+ x.font='700 66px Geist';x.fillText("Anaelith",L+92,118);x.fillStyle="#E9ECEE";
  x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
@@ -171,9 +171,9 @@ function drawSaltyCard(c, d, k) {
  }
  x.font = 'italic 400 16px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(`“${p.flavor}”`, L, 534, R - L);
  if (d.markImg) x.drawImage(d.markImg, L, 560, 32, 31);
- x.font = '700 30px Geist'; x.fillStyle = "#E9ECEE"; x.fillText("Basalt", L + 44, 587);
+ x.font = '700 30px Geist'; x.fillStyle = "#E9ECEE"; x.fillText("Anaelith", L + 44, 587);
  // the build beside the wordmark, small and dim, on its baseline
- if (d.build) { const vx = L + 44 + x.measureText("Basalt").width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
+ if (d.build) { const vx = L + 44 + x.measureText("Anaelith").width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
  // the site in the bottom-right corner, over the glow
  x.save(); x.textAlign = "right"; x.shadowColor = "rgba(0,0,0,.85)"; x.shadowBlur = 6; x.font = '400 15px "Geist Mono"'; x.fillStyle = "#E9ECEE";
  x.fillText("basaltllm.com", W - 40, 587); x.restore();

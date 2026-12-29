@@ -166,8 +166,8 @@ def _schemas() -> dict:
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
             "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
-            "repetition_penalty": {"type": "number", "description": "Basalt's own: the multiplier on the last `penalty_last_n` tokens' picks"},
-            "penalty_last_n": {"type": "integer", "description": "Basalt's own: the window `repetition_penalty` reads"},
+            "repetition_penalty": {"type": "number", "description": "Anaelith's own: the multiplier on the last `penalty_last_n` tokens' picks"},
+            "penalty_last_n": {"type": "integer", "description": "Anaelith's own: the window `repetition_penalty` reads"},
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "tools": {"type": "array", "items": _ref("ChatTool")},
             "tool_choice": {"description": "\"auto\", \"none\", \"required\", one tool, or `{\"type\": \"allowed_tools\", \"mode\": ..., \"tools\": [...]}`"},
@@ -178,9 +178,9 @@ def _schemas() -> dict:
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
             "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
             "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
-            "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
-            "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
-            "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"},
+            "thinking": {"type": "boolean", "description": "Anaelith's own: the thinking switch a request names"},
+            "thinking_temperature": {"type": "number", "description": "Anaelith's own: the thinking block's sampling"},
+            "session_id": {"type": "string", "description": "Anaelith's own: the conversation the request continues"},
             "enable_thinking": {"type": "boolean", "description": "llama.cpp's name for `thinking`"}},
             "required": ["messages"], "additionalProperties": True},
         "ChatCompletion": {"type": "object", "properties": {
@@ -481,7 +481,7 @@ def spec(version: str | None = None) -> dict:
     """The document. `version` is the engine's build when the server knows one, else None."""
     return {
         "openapi": OPENAPI,
-        "info": {"title": "Basalt", "version": version or "0",
+        "info": {"title": "Anaelith", "version": version or "0",
                  "summary": "a local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
                  "license": {"name": "MIT"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it

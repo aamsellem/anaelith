@@ -25,7 +25,7 @@ function boot(url) {
     history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); } },
     window: { addEventListener: (t, f) => { listeners[t] = f; } },
     BTViews: { console: view("console"), requests: view("requests") },
-    BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
+    BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Anaelith requests" : k, onChange(fn) { ctx.onLang = fn; } },
     BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
     BTLock: { init(cb) { ctx.onKey = cb; } },
   };
@@ -51,7 +51,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
   assert.equal(t.els["view-" + shown].hidden, false); assert.equal(t.els["foot-" + shown].hidden, false);
   assert.equal(t.els["view-" + hidden].hidden, true); assert.equal(t.els["foot-" + hidden].hidden, true);
   assert.equal(t.ctx.BTBar.page, shown);
-  assert.equal(t.doc.title, shown === "console" ? "Basalt" : "Basalt requests");
+  assert.equal(t.doc.title, shown === "console" ? "Anaelith" : "Anaelith requests");
   assert.equal(t.els["view-" + shown].focused, 0, "a cold load leaves focus alone");
 }
 
@@ -62,14 +62,14 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
   assert.ok(e.defaultPrevented);
   assert.equal(t.loc.pathname, "/api-monitor");
   assert.deepEqual([t.n.console.stop, t.n.requests.start, t.n.requests.stop], [1, 1, 0]);
-  assert.equal(t.doc.title, "Basalt requests");
+  assert.equal(t.doc.title, "Anaelith requests");
   assert.equal(t.ctx.BTBar.page, "requests");
   assert.equal(t.els["view-requests"].focused, 1);
   assert.equal(t.els["view-console"].hidden, true); assert.equal(t.els["view-requests"].hidden, false);
   t.click("console");
   assert.equal(t.loc.pathname, "/");
   assert.deepEqual([t.n.console.start, t.n.console.stop, t.n.requests.start, t.n.requests.stop], [2, 1, 1, 1]);
-  assert.equal(t.doc.title, "Basalt");
+  assert.equal(t.doc.title, "Anaelith");
   assert.equal(t.els["view-console"].focused, 1);
   // a click on the current view's own link neither pushes nor restarts
   const pushes = t.log.filter(x => x.startsWith("push")).length;
@@ -80,7 +80,7 @@ for (const [url, shown, hidden] of [["/", "console", "requests"], ["/api-monitor
   // Back and Forward: popstate follows the URL
   t.setUrl("/api-monitor"); t.listeners.popstate();
   assert.deepEqual([t.n.requests.start, t.n.console.stop], [2, 2]);
-  assert.equal(t.doc.title, "Basalt requests");
+  assert.equal(t.doc.title, "Anaelith requests");
   t.listeners.popstate();                                  // the same URL again: nothing changes
   assert.equal(t.n.requests.start, 2);
   t.setUrl("/"); t.listeners.popstate();

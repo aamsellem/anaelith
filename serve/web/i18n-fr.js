@@ -227,7 +227,7 @@ window.BASALT_LOCALES.fr = {
   "static.main.openLogsTitle": "Ouvrir les journaux (L)",
   "static.main.pricingAndTotals": "Tarifs et totaux",
   "static.main.supportBasalt": "Soutenir Basalt",
-  "static.monitor.basaltRequests": "Requêtes Basalt",
+  "static.monitor.basaltRequests": "Requêtes Anaelith",
   "static.monitor.requests": "Requêtes",
   "static.monitor.clearAll": "Tout effacer",
   "topbar.chat": "Chat",
