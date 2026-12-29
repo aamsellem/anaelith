@@ -744,8 +744,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.equal(name(), "Alpha", "the next message goes to the model now first");
   }
 
-  // with two or more loaded the header is a menu of the loaded models (asleep ones marked, parked and unloaded ones left out);
-  // the pick is kept, names the request, is shut while a reply streams and gives way to the default when its model unloads
+  // with two or more models the header is a menu of them (failed ones left out, the ones not on the card dimmed: a pick loads them);
+  // the pick is kept, names the request, is shut while a reply streams and gives way to the default when the server drops its model
   {
     const enc = new TextEncoder();
     let finish = null;
@@ -762,33 +762,37 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       },
     });
     const row = (id, value, extra = {}) => ({ id, status: { value }, asleep: false, parked_mib: null, ...extra });
-    let models = [row("Alpha", "loaded"), row("Gamma", "loaded", { asleep: true, parked_mib: 900 }), row("Delta", "unloaded")];
+    const away = [row("Gamma", "loaded", { asleep: true, parked_mib: 900 }), row("Delta", "unloaded")], posts = [];
+    let models = [row("Alpha", "loaded"), row("Broken", "failed")];
+    h.ctx.BTBar.control = (path, id) => posts.push([path, id]);
     h.ctx.BTBar.snapshot = () => ({ engine: { max_context: 8192 }, models });
     h.ctx.BTBar.model = () => (models.find(m => m.status.value === "loaded" && !m.asleep) || {}).id || "";
     const mdl = h.aside.querySelector(".mdl"), pk = h.aside.querySelector(".pk");
     const stored = () => JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).pick;
     const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
     h.ctx.BTChat.toggle();
-    assert.equal(pk.hidden, true, "one loaded (a parked one does not count): no menu");
+    assert.equal(pk.hidden, true, "one model (a failed one does not count): no menu");
     assert.equal(pk.innerHTML, "");
     assert.deepEqual([mdl.hidden, mdl.textContent], [false, "Alpha"], "the header stays the plain name");
 
-    models = [row("Alpha", "loaded"), row("Beta", "loaded", { asleep: true }), ...models.slice(1)];
+    models = [row("Alpha", "loaded"), row("Beta", "loaded", { asleep: true }), ...away];
     h.ctx.BTChat.sync();
     assert.equal(mdl.hidden, true);
-    assert.equal(pk.hidden, false, "two loaded: the menu");
+    assert.equal(pk.hidden, false, "several: the menu");
     assert.match(pk.innerHTML, /<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="false" aria-label="Model to chat with"/);
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "the default: the first loaded and awake");
     assert.doesNotMatch(pk.innerHTML, /role="menu"/, "shut until clicked");
     h.click(["data-pick"]);
     const items = [...pk.innerHTML.matchAll(/data-pm="([^"]*)"( aria-label="[^"]*")?><span class="tx"><span>[^<]*<\/span><\/span>(<svg class="ic zz")?/g)].map(m => [m[1], m[2] || "", !!m[3]]);
-    assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true]],
-      "the loaded models, the asleep one marked by the sleep icon and named asleep; not parked or unloaded");
+    assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true], ["Gamma", ' aria-label="Gamma, Asleep"', true], ["Delta", "", false]],
+      "every model, the asleep ones marked by the sleep icon and named asleep");
+    assert.deepEqual([...pk.innerHTML.matchAll(/data-off title="([^"]*)"/g)].map(m => m[1]), ["Gamma", "Delta"], "the ones not on the card are dimmed");
     assert.doesNotMatch(pk.innerHTML, />Asleep</, "no asleep text under the name");
     assert.match(pk.innerHTML, /title="Alpha" aria-checked="true" data-pm="Alpha"/);
     assert.match(pk.innerHTML, /title="Beta" aria-checked="false" data-pm="Beta"/);
     h.click([], { pm: "Beta" });
     assert.equal(stored(), "Beta", "the pick is kept with the chat");
+    assert.deepEqual(posts, [], "a loaded model is not loaded again");
     assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a pick shuts the menu");
     assert.match(pk.innerHTML, /<span>Beta<\/span>/);
 
@@ -817,8 +821,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
 
     h.click(["data-pick"]);
     h.click([], { pm: "Beta" });
-    models = [row("Alpha", "loaded"), row("Epsilon", "loaded"), row("Beta", "unloaded")];
-    h.ctx.BTChat.sync();                                   // the picked model unloaded
+    h.click(["data-pick"]);
+    h.click([], { pm: "Delta" });
+    assert.deepEqual([stored(), posts], ["Delta", [["v1/load", "Delta"]]], "a pick that is not on the card is loaded");
+    h.ctx.BTChat.choose("Gamma");
+    assert.deepEqual(posts.at(-1), ["v1/load", "Gamma"], "so is one parked in RAM, and one picked in the top bar");
+    models = [row("Alpha", "loaded"), row("Epsilon", "loaded"), row("Gamma", "failed")];
+    h.ctx.BTChat.sync();                                   // the picked model failed or is gone
     assert.equal(stored(), "", "the pick gives way to the default");
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
   }
@@ -851,6 +860,9 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.equal(await ask(), "Nano", "the choice holds for the next model, whichever of its names is the uncensored one");
     h.click(["data-uns"]);
     assert.equal(await ask(), "Nano-plain");
+    h.ctx.BTChat.choose("Nano");
+    assert.equal(uns.getAttribute("aria-checked"), "true", "picking a name puts the switch on its side");
+    assert.equal(await ask(), "Nano");
     models = [row("Muse")];
     h.ctx.BTChat.sync();
     assert.equal(uns.hidden, true, "a model with one name has no switch");

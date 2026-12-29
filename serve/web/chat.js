@@ -368,9 +368,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
   let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
   let picking = false;    // the header's model menu is open
-  // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
-  const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
-  // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
+  // the models the chat can talk to: every one the server has but those that failed; one that is not on the card is loaded when picked
+  const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value !== "failed") : []; };
+  const onCard = m => m.status.value === "loaded" && m.parked_mib == null;
+  // the model the chat sends to: the one picked, else the first loaded and awake
   const named = () => (S.pick && choices().some(m => m.id === S.pick) ? S.pick : BTBar.model());
   // a model served under two names, with and without its refusals: { off: the censored name, on: the uncensored one }, or null
   function pair(id) {
@@ -378,8 +379,20 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const base = row && twin(row) ? row.parent : id, other = rows.find(m => twin(m) && m.parent === base);
     return other ? (other.uncensored ? { off: base, on: other.id } : { off: other.id, on: base }) : null;
   }
+  // the pair's model entry, the name the menu lists: the switch beside it says the rest
+  const entryOf = p => (choices().find(m => m.id === p.on && !m.parent) ? p.on : p.off);
   const UNC = "anaelith.uncensored";
   const unc = () => { try { return localStorage.getItem(UNC) === "1"; } catch (_) { return false; } };
+  // a model picked here or in the top bar, by either of its names: the chat's from now on, and loaded unless it is
+  function choose(id) {
+    const row = choices().find(m => m.id === id), p = pair(id);
+    if (!row || streaming) return;
+    if (p) { try { localStorage.setItem(UNC, id === p.on ? "1" : "0"); } catch (_) { /* private mode */ } }
+    S.pick = p && row.parent ? row.parent : id; save();
+    const base = choices().find(m => m.id === S.pick);
+    if (base && !onCard(base) && base.status.value !== "loading") BTBar.control("v1/load", base.id);
+    if (root) header();
+  }
   const target = () => { const id = named(), p = pair(id); return p ? (unc() ? p.on : p.off) : id; };
   // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
   const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
@@ -730,8 +743,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (mdl.textContent !== name) mdl.textContent = name;
     const label = chatEsc(t("chat.pickModel"));
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
-      + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
-      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" title="${chatEsc(m.id)}" aria-checked="${m.id === model || !!two && m.id === two.off || !!two && m.id === two.on}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
+      + `<span>${chatEsc(two ? entryOf(two) : model)}</span><i class="chev" aria-hidden="true"></i></button>`
+      + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio"${onCard(m) ? "" : ` data-off`} title="${chatEsc(m.id)}" aria-checked="${m.id === model || !!two && m.id === two.off || !!two && m.id === two.on}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
         + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model || two && (m.id === two.off || m.id === two.on) ? CHAT_CHECK : ""}</button>`).join("")}</div>` : "");
     if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
   }
@@ -830,7 +843,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function build() {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
-    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><button type="button" class="uns" data-uns role="switch" aria-checked="false" hidden></button><span class="cx" hidden></span></span><span class="grow"></span>`
+    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><button type="button" class="uns" data-uns role="switch" aria-checked="false" hidden></button><span class="grow"></span>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
@@ -851,7 +864,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (!b) return;
       if (b.hasAttribute("data-uns")) { try { localStorage.setItem(UNC, unc() ? "0" : "1"); } catch (_) { /* private mode */ } header(); return; }
       if (b.hasAttribute("data-pick")) { if (!streaming) pickMenu(!picking); return; }
-      if (b.dataset.pm != null) { if (!streaming) { S.pick = b.dataset.pm; save(); } pickMenu(false); return; }
+      if (b.dataset.pm != null) {
+        const p = pair(b.dataset.pm);                       // the menu names the model: the side the switch is on stays
+        choose(p ? (unc() ? p.on : p.off) : b.dataset.pm); pickMenu(false); return;
+      }
       if (b.hasAttribute("data-send")) send();
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
@@ -891,7 +907,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.msgs.forEach(m => { if (m.card && m.card.state === "saving") m.card.state = "open"; });
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard, applied,
+  return { choose, toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard, applied,
     focus: m => log.querySelector(`[data-cf="${S.msgs.indexOf(m)}"]`)?.focus({ preventScroll: true }),
     card: () => [...S.msgs].reverse().find(m => m.card && m.card.state !== "saved" && m.card.p.paste !== "no-file") || null };
 })();

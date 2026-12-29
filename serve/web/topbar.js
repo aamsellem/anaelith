@@ -199,7 +199,7 @@ const BTBar = (function () {
     const refused = startupFailed();
     if (refused.length) tip = refused.map(f => `${f.model}: ${f.error}`).join("\n");
     // two or more loaded (a model parked in RAM is not): the bar counts them instead of naming one
-    const n = models.filter(m => m.status.value === "loaded" && m.parked_mib == null).length;
+    const n = models.filter(m => m.status.value === "loaded" && m.parked_mib == null && !m.parent).length;   // an adapter entry is its base model
     return { name: none ? "" : n > 1 ? t("topbar.modelsLoaded", { n }) : name, word, s, tip, icon, models, live, busy, none, off: false,
              count: ((live.slots || {}).active) || 0 };
   }
@@ -251,8 +251,8 @@ const BTBar = (function () {
       const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">${esc(tag)}</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}`;
       const copyLabel = esc(`${m.id}, ${t("topbar.copyModelTitle")}`);
       return `<div class="mi md${m.parent ? " sub" : ""}" role="group" title="${esc([rowName, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${rowName}, ${tip}`)}">`
-        + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`
-        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${tail}</div>`;
+        + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rpick" data-id="${esc(m.id)}" title="${esc(m.id)}" aria-label="${esc(m.id)}">`
+        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci" title="${copyLabel}">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${tail}</div>`;
     }).join("");
     return pp(" mdl r", rows, t("topbar.models"), "dialog");
   }
@@ -333,7 +333,9 @@ const BTBar = (function () {
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }
-    else if (a === "rcopy") {
+    // a row's name picks the model, for the chat and the card; the copy icon beside it copies the name
+    else if (a === "rpick" && !e.target.closest(".ci") && typeof BTChat !== "undefined" && BTChat) { open = null; BTChat.choose(id); render(); }
+    else if (a === "rcopy" || a === "rpick") {
       copyText(id).then(ok => { if (!ok) return; copiedModel = id; render(); clearTimeout(modelCopyTimer); modelCopyTimer = setTimeout(() => { copiedModel = null; render(); }, 1500); });
     }
     else if (a === "ver") {

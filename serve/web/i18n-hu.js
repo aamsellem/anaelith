@@ -235,7 +235,7 @@ window.BASALT_LOCALES.hu = {
   "chat.buddyTipKv": "Próbáld ki: \"Milyen KV-típust használjak nagyobb kontextushoz?\"",
   "chat.buddyTipReads": "Ellenőrzöm a dokumentációt és a konfigurációdat, így a javaslataim létező kulcsokat használnak.",
   "chat.buddyHide": "Salty elrejtése",
-  "chat.empty": "Küldj üzenetet a betöltött modell kipróbálásához.",
+  "chat.empty": "Írj egy üzenetet: a választott modell válaszol.",
   "chat.placeholder": "Üzenj a modellnek",
   "chat.message": "Üzenet",
   "chat.send": "Küldés",

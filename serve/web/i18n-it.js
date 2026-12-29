@@ -235,7 +235,7 @@ window.BASALT_LOCALES.it = {
   "chat.buddyTipKv": "Prova: «Che tipo di KV mi conviene usare per un contesto più grande?»",
   "chat.buddyTipReads": "Controllo la documentazione e la tua configurazione, così ti suggerisco solo chiavi che esistono davvero.",
   "chat.buddyHide": "Nascondi Salty",
-  "chat.empty": "Invia un messaggio per provare il modello caricato.",
+  "chat.empty": "Invia un messaggio: risponde il modello scelto.",
   "chat.placeholder": "Scrivi al modello",
   "chat.message": "Messaggio",
   "chat.send": "Invia",

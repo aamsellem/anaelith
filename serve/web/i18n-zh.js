@@ -235,7 +235,7 @@ window.BASALT_LOCALES.zh = {
   "chat.buddyTipKv": "试试问我：“想要更大的上下文，该用哪种 KV 类型？”",
   "chat.buddyTipReads": "我会对照文档和你的配置文件，确保推荐的都是真实存在的配置项。",
   "chat.buddyHide": "隐藏 Salty",
-  "chat.empty": "发条消息试试已加载的模型。",
+  "chat.empty": "发送消息，由所选模型回答。",
   "chat.placeholder": "给模型发消息",
   "chat.message": "消息",
   "chat.send": "发送",

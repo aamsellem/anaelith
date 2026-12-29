@@ -235,7 +235,7 @@ window.BASALT_LOCALES.en = {
   "chat.buddyTipKv": "Try: \"Which KV type should I use for a bigger context?\"",
   "chat.buddyTipReads": "I check the docs and your config, so my suggestions use keys that exist.",
   "chat.buddyHide": "Hide Salty",
-  "chat.empty": "Send a message to try the loaded model.",
+  "chat.empty": "Send a message: the model you picked answers.",
   "chat.placeholder": "Message the model",
   "chat.message": "Message",
   "chat.send": "Send",

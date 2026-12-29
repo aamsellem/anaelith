@@ -235,7 +235,7 @@ window.BASALT_LOCALES.ko = {
   "chat.buddyTipKv": "이렇게 물어보세요: \"컨텍스트를 더 크게 하려면 어떤 KV 형식을 써야 해?\"",
   "chat.buddyTipReads": "문서와 설정을 확인하므로, 제안할 때는 실제로 존재하는 설정 키만 사용합니다.",
   "chat.buddyHide": "Salty 숨기기",
-  "chat.empty": "모델과 대화하려면 메시지를 보내세요.",
+  "chat.empty": "메시지를 보내면 선택한 모델이 답합니다.",
   "chat.placeholder": "모델에게 메시지 보내기",
   "chat.message": "메시지",
   "chat.send": "보내기",

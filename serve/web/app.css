@@ -840,6 +840,7 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .pk .pp { top: calc(100% + 6px); left: -12px; }
 #chat .pk .mi { min-height: 0; height: 32px; }   /* every row one height, an icon or not */
 #chat .pk .mi .ic { width: 14px; height: 14px; }  /* the check and the sleep mark, sized to the row's text */
+#chat .pk .mi[data-off]:not([aria-checked="true"]) { color: var(--fg-3); }   /* not on the card: a pick loads it */
 #chat .pk .mi[aria-checked="true"] { color: var(--fg); }
 #chat .pk .mi .ic.zz { color: var(--accent); }
 /* the switch of a model served with and without its refusals */

@@ -235,7 +235,7 @@ window.BASALT_LOCALES.tr = {
   "chat.buddyTipKv": "Dene: \"Daha büyük bir bağlam için hangi KV türünü kullanmalıyım?\"",
   "chat.buddyTipReads": "Dokümanları ve yapılandırmını kontrol ederim, bu yüzden önerilerim var olan anahtarları kullanır.",
   "chat.buddyHide": "Salty'yi gizle",
-  "chat.empty": "Yüklenen modeli denemek için bir mesaj gönder.",
+  "chat.empty": "Bir mesaj gönderin: seçtiğiniz model yanıtlar.",
   "chat.placeholder": "Modele mesaj yaz",
   "chat.message": "Mesaj",
   "chat.send": "Gönder",

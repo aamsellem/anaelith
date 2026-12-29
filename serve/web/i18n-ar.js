@@ -235,7 +235,7 @@ window.BASALT_LOCALES.ar = {
   "chat.buddyTipKv": "جرّب أن تسأل: «أي نوع KV أستخدم لسياق أكبر؟»",
   "chat.buddyTipReads": "أراجع الوثائق وإعداداتك، فلا أقترح إلا خيارات موجودة فعلًا.",
   "chat.buddyHide": "إخفاء Salty",
-  "chat.empty": "أرسل رسالة لتجرّب النموذج المحمّل.",
+  "chat.empty": "اكتب رسالة: النموذج المختار يجيب.",
   "chat.placeholder": "اكتب رسالة إلى النموذج",
   "chat.message": "رسالة",
   "chat.send": "إرسال",
