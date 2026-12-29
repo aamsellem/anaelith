@@ -78,6 +78,13 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
   assert.equal(k.calls.at(-1).headers.Authorization, "Bearer k3y"); assert.equal(k.session["basalt.key"], "k3y");
   assert.doesNotMatch(k.$("#log").innerHTML, /password/);
 
+  // the 3D centre: without WebGL 2 it is null and the page draws its ring; every value its shaders ask for is set
+  const coreSrc = web("home-core.js"), cx = { window: {}, console }; vm.runInNewContext(coreSrc, cx);
+  assert.equal(cx.window.HomeCore({ getContext: () => null }), null); assert.equal(cx.window.HomeCore({}), null);
+  const asked = [...coreSrc.matchAll(/uniform (?:float|vec\d|mat4|sampler2D) ([\w, ]+);/g)].flatMap(m => m[1].split(/, */));
+  for (const n of asked) assert.ok(new RegExp(`\\b(u|v)\\.${n}\\b|[{ ,]${n}[,:}]`).test(coreSrc.slice(coreSrc.indexOf("return {\n"))), `uniform ${n} is never set`);
+  assert.ok(html.indexOf("home-core.js") < html.indexOf("web/home.js"), "the centre is loaded before the page asks for it");
+
   // split ports: the questions go to the API's address
   assert.match(js, /\$\{API\}v1\/chat\/completions/);
   console.log("home page: ok"); process.exit(0);

@@ -175,14 +175,18 @@ $("#ask").onsubmit = async e => {
 };
 
 /* ---- the scene ---- */
-const cv = $("#scene"), g = cv.getContext("2d"); let W = 0, H = 0, R = {}, heat = hot ? 1 : 0, born = performance.now(), shown = 0, px = 0, py = 0;
+const cv = $("#scene"), g = cv.getContext("2d"); let W = 0, H = 0, R = {}, heat = hot ? 1 : 0, born = performance.now(), shown = 0;
+const core = window.HomeCore ? window.HomeCore($("#core")) : null;     // the card's memory in 3D (web/home-core.js); without WebGL 2, a ring of ticks
 const COOL = [127, 227, 230], DEEP = [58, 128, 168], EMBER = [255, 138, 60], ROSE = [206, 44, 92], GREY = [170, 200, 205];
 const mix = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k), rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`, ease = k => 1 - Math.pow(1 - Math.min(1, Math.max(0, k)), 3);
 function measure() {
   const d = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
   R = { core: $(".core").getBoundingClientRect(), speed: $("#speed").getBoundingClientRect(), chat: $("#chat").getBoundingClientRect(), slabs: [] };
+  const c = $("#card").getBoundingClientRect(), k = R.core; R.rim = core ? Math.min(c.width / 2 - 8, (k.top + k.height / 2 - c.top + 22) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714, 340) : 86;
+  if (core) $(".core").style.setProperty("--mark", `${Math.round(Math.min(124, Math.max(48, R.rim * .365)))}px`);
+  if (core) core.place(k.left + k.width / 2, k.top + k.height / 2, k.width ? R.rim : 0);
 }
-addEventListener("resize", measure); addEventListener("pointermove", e => { px = e.clientX / W - .5; py = e.clientY / H - .5; }, { passive: true });
+addEventListener("resize", measure);
 const at = (p, k) => { const u = 1 - k; return [u * u * u * p[0] + 3 * u * u * k * p[2] + 3 * u * k * k * p[4] + k * k * k * p[6], u * u * u * p[1] + 3 * u * u * k * p[3] + 3 * u * k * k * p[5] + k * k * k * p[7]]; };
 const comets = [];                                  // light on the fibres: { path(): curve, k: 0..1, v, c, s }
 const seed = i => { const x = Math.sin(i * 127.1) * 43758.5453; return x - Math.floor(x); };
@@ -206,19 +210,21 @@ function frame(now) {
   g.clearRect(0, 0, W, H); const grow = still ? 1 : ease((now - born) / 1900), lit = mix(COOL, EMBER, heat), low = mix(DEEP, ROSE, heat), L = M && M.live || {};
   const cx = R.core.left + R.core.width / 2, cy = R.core.top + R.core.height / 2, now1 = mains().find(onCard), busy = L.state === "generating" || L.slots && L.slots.active > 0;
   if (R.core.width) {
-    planet(cx + px * -16, cy + py * -12, now, lit, low, !!now1, grow);
+    const gp = M && M.hardware && (M.hardware.gpus || [])[0], rim = R.rim;
+    if (core) core.frame(now, dt, { total: gp ? gp.mem_total / 2 ** 30 : 24, used: gp ? gp.mem_used / 2 ** 30 : 0, on: !!now1, busy, loading: mains().some(loading), hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });
     g.globalCompositeOperation = "lighter";
     /* models to the card */
+    const spread = core ? rim * .3 : 9;
     for (const s of R.slabs) {
       const m = mains().find(x => x.id === s.id); if (!m) continue;
       const on = onCard(m), ld = loading(m), parked = !on && (m.parked_mib != null || m.asleep), n = on || ld ? 22 : parked ? 9 : 5, c = on || ld ? lit : GREY, a = on ? .27 : ld ? .2 : parked ? .13 : .07;
-      const curve = i => fan(s.x, s.y, cx - 86, cy, s.h * .5, 9, n, i, now);
+      const curve = i => fan(s.x, s.y, cx - rim, cy, s.h * .5, spread, n, i, now);
       for (let i = 0; i < n; i++) strand(curve(i), on && i % 3 === 0 ? low : c, a * (.45 + seed(i + 3) * .8), i % 5 ? .8 : 1.3, grow);
-      if (ld && Math.random() < dt * 34) { const i = Math.random() * n | 0; comets.push({ p: () => fan(s.x, s.y, cx - 86, cy, s.h * .5, 9, n, i, last), k: 0, v: .75 + Math.random() * .5, s: 2.1 }); }
-      else if (on && !busy && Math.random() < dt * .8) { const i = Math.random() * n | 0; comets.push({ p: () => fan(s.x, s.y, cx - 86, cy, s.h * .5, 9, n, i, last), k: 0, v: .28, s: 1.3 }); }
+      if (ld && Math.random() < dt * 34) { const i = Math.random() * n | 0; comets.push({ p: () => fan(s.x, s.y, cx - rim, cy, s.h * .5, spread, n, i, last), k: 0, v: .75 + Math.random() * .5, s: 2.1 }); }
+      else if (on && !busy && Math.random() < dt * .8) { const i = Math.random() * n | 0; comets.push({ p: () => fan(s.x, s.y, cx - rim, cy, s.h * .5, spread, n, i, last), k: 0, v: .28, s: 1.3 }); }
     }
     /* the card to the conversation */
-    const y1 = R.chat.top + R.chat.height * .46, sp = R.chat.height * .78, nf = 26, out = i => fan(cx + 86, cy, R.chat.left, y1, 9, sp, nf, i, last);
+    const y1 = R.chat.top + R.chat.height * .46, sp = R.chat.height * .78, nf = 26, out = i => fan(cx + rim, cy, R.chat.left, y1, spread, sp, nf, i, last);
     for (let i = 0; i < nf; i++) strand(out(i), i % 4 ? lit : low, (now1 ? busy ? .24 : .1 : .04) * (.4 + seed(i + 40)), i % 6 ? .8 : 1.3, grow);
     let due = Math.min(3, pulse); pulse = 0; if (busy && !due && Math.random() < dt * 14) due = 1;
     for (; due > 0 && comets.length < 220; due--) { const i = Math.random() * nf | 0; comets.push({ p: () => out(i), k: 0, v: .9 + Math.random() * .6, w: Math.random() < .4, s: 2 }); }
@@ -228,54 +234,9 @@ function frame(now) {
       for (let j = 0; j < 7; j++) { const a = at(p, Math.max(0, o.k - j * .013)), b = at(p, Math.max(0, o.k - (j + 1) * .013)); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.strokeStyle = rgba(c, .75 * (1 - j / 7)); g.lineWidth = o.s * (1 - j / 9); g.stroke(); }
       const h = at(p, o.k), gl = g.createRadialGradient(h[0], h[1], 0, h[0], h[1], o.s * 5); gl.addColorStop(0, rgba(c, .6)); gl.addColorStop(1, rgba(c, 0)); g.fillStyle = gl; g.beginPath(); g.arc(h[0], h[1], o.s * 5, 0, 7); g.fill();
     }
-    ring(cx, cy, now, lit); ribbon(now, dt, lit, low, grow);
+    if (!core) ring(cx, cy, now, lit); ribbon(now, dt, lit, low, grow);
     g.globalCompositeOperation = "source-over";
   }
-}
-/* the planet's ground: a map of 1024 x 512, tileable along its first side, made once. LAND is relief in a low light with grain in it, VEIN the
-   thin lines of light that run over it and a few bright points. */
-const GW = 1024, GH = 512; let LAND = null, VEIN = null, globe = null;
-function ground() {
-  LAND = new Float32Array(GW * GH); VEIN = new Float32Array(GW * GH); const high = new Float32Array(GW * GH);
-  const rnd = (x, y, k) => { let h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(k, 974711) | 0; h = Math.imul(h ^ h >>> 13, 1274126177); return ((h ^ h >>> 16) >>> 0) / 4294967296; };
-  const noise = (x, y, per, k) => { const i = Math.floor(x), j = Math.floor(y), u = x - i, v = y - j, a = u * u * (3 - 2 * u), b = v * v * (3 - 2 * v), i0 = ((i % per) + per) % per, i1 = (i0 + 1) % per; const p = rnd(i0, j, k), q = rnd(i1, j, k), c = rnd(i0, j + 1, k), d = rnd(i1, j + 1, k); return p + (q - p) * a + (c - p) * b + (p - q - c + d) * a * b; };
-  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
-    let h = 0, amp = .5, f = 8; for (let o = 0; o < 5; o++) { h += amp * noise(x / GW * f, y / GW * f, f, o); amp *= .52; f *= 2; }
-    high[y * GW + x] = h; const w = noise(x / GW * 6 + h * 1.6, y / GW * 6 + h, 6, 9), line = 1 - Math.abs(2 * w - 1);
-    VEIN[y * GW + x] = Math.pow(line, 26) * (.35 + .65 * noise(x / GW * 32, y / GW * 32, 32, 11)) + (rnd(x, y, 21) > .9982 ? .9 * rnd(x, y, 22) : 0);
-  }
-  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
-    const i = y * GW + x, lee = high[Math.min(GH - 1, y + 2) * GW + (x + 3) % GW]; LAND[i] = Math.max(0, .12 + (high[i] - .42) * 1.25 + (high[i] - lee) * 7) * (.8 + .4 * rnd(x, y, 5));
-  }
-}
-function surface(cx, y, r, now, lit, low, a) {       // the ground under the glow: it rolls slowly from the horizon towards the reader
-  const w = Math.ceil(r * 2), h = Math.ceil(r * .92); if (!LAND) ground();
-  if (!globe || globe.w !== w) {
-    const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d"), n = w * h, G = globe = { c, x, w, at: -1e9, img: x.createImageData(w, h), lon: new Float32Array(n), row: new Int32Array(n), sun: new Float32Array(n) }, ca = Math.cos(.32), sa = Math.sin(.32);
-    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const nx = (i + .5 - r) / r, ny = (j + .5 - r) / r, q = 1 - nx * nx - ny * ny, k = j * w + i; if (q <= 0) { G.row[k] = -1; continue; }
-      const nz = Math.sqrt(q), ax = nx * ca + ny * sa, ay = ny * ca - nx * sa; G.lon[k] = Math.atan2(ay, nz) * GW / 2.1; G.row[k] = Math.min(GH - 1, (Math.asin(ax) / Math.PI + .5) * GH | 0) * GW;
-      G.sun[k] = Math.min(1, nz * 9) * Math.pow(Math.max(0, -.28 * nx - .86 * ny + .12 * nz), 1.5) * 1.25;       // light from above, a soft edge at the horizon
-    }
-  }
-  const G = globe; if (now - G.at > 45) {
-    G.at = now; const d = G.img.data, turn = still ? 0 : now / 1000 * 5.5, hot = mix(lit, [255, 255, 255], .35), base = mix(low, lit, .28);
-    for (let k = 0, o = 0; k < G.row.length; k++, o += 4) {
-      const row = G.row[k]; if (row < 0) continue;
-      const i = row + (G.lon[k] - turn & GW - 1), l = LAND[i] * G.sun[k], v = VEIN[i] * G.sun[k], t = l + v + .0001;
-      d[o] = (base[0] * l + hot[0] * v) / t; d[o + 1] = (base[1] * l + hot[1] * v) / t; d[o + 2] = (base[2] * l + hot[2] * v) / t; d[o + 3] = Math.min(255, (l * .95 + v * .8) * 255);
-    }
-    G.x.putImageData(G.img, 0, 0);
-  }
-  g.globalAlpha = Math.min(1, a * 1.9); g.drawImage(G.c, cx - r, y - r); g.globalAlpha = 1;
-}
-function planet(cx, cy, now, lit, low, on, grow) {   // the glow of a horizon behind the card
-  const r = Math.min(R.speed.top - 40, (R.chat.left - 340)) * .62, y = cy + r * .62, a = (on ? .5 : .22) * grow * (.95 + .05 * Math.sin(now / 1900));
-  const rim = g.createRadialGradient(cx, y, r * .72, cx, y, r * 1.22); rim.addColorStop(0, "rgba(0,0,0,0)"); rim.addColorStop(.46, rgba(low, a * .5)); rim.addColorStop(.55, rgba(mix(lit, [235, 248, 250], .4), a * .95)); rim.addColorStop(.585, rgba(lit, a * .5)); rim.addColorStop(.72, rgba(low, a * .2)); rim.addColorStop(1, "rgba(0,0,0,0)");
-  g.save(); g.beginPath(); g.rect(0, 0, W, H); g.clip(); g.globalCompositeOperation = "source-over"; surface(cx, y, r * .985, now, lit, low, a); g.fillStyle = rim; g.beginPath(); g.arc(cx, y, r * 1.24, Math.PI * 1.04, Math.PI * 1.96); g.arc(cx, y, r * .6, Math.PI * 1.96, Math.PI * 1.04, true); g.fill();
-  const cut = g.createLinearGradient(cx - r * 1.25, 0, cx + r * 1.25, 0); cut.addColorStop(0, "rgba(0,0,0,1)"); cut.addColorStop(.28, "rgba(0,0,0,.25)"); cut.addColorStop(.42, "rgba(0,0,0,0)"); cut.addColorStop(.62, "rgba(0,0,0,0)"); cut.addColorStop(.8, "rgba(0,0,0,.45)"); cut.addColorStop(1, "rgba(0,0,0,1)");
-  g.globalCompositeOperation = "destination-out"; g.fillStyle = cut; g.fillRect(cx - r * 1.26, y - r * 1.26, r * 2.52, r * 1.5);
-  const fall = g.createLinearGradient(0, y - r * .7, 0, y - r * .1); fall.addColorStop(0, "rgba(0,0,0,0)"); fall.addColorStop(1, "rgba(0,0,0,1)"); g.fillStyle = fall; g.fillRect(cx - r * 1.26, y - r * .7, r * 2.52, r); g.restore();
 }
 let used = 0;
 function ring(cx, cy, now, lit) {                    // how full the card's memory is

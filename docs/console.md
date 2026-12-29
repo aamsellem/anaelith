@@ -12,8 +12,9 @@ on the card goes to RAM when it fits (`model-cache-mib`) or back to the disk. A 
 Censored / Uncensored switch; it takes effect with the next message, with no load. A model that is still downloading (the file `BASALT_COMING`
 names) shows its progress. On the right is one conversation, with images when the model reads them.
 
-What moves behind them is the engine's state: the ring is the VRAM in use, the light on the lines is a load or an answer being
-written, and the ribbon is the writing speed of the last two minutes. The page asks for less motion when the system does, follows
+What moves behind them is the engine's state. In the middle is the card's memory, one ring of blocks a GiB: those in use stand and
+are lit, so a load builds them up, and waves cross them while an answer is written, faster with the speed (WebGL 2; a plain ring
+without it). The light on the lines is a load or an answer, and the ribbon is the writing speed of the last two minutes. The page asks for less motion when the system does, follows
 the console's language, and asks for the API key when the server has one.
 
 ## The top bar

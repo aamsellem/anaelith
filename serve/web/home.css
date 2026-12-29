@@ -9,6 +9,7 @@ body.hot { --lit: var(--ember); }
 html, body { height: 100%; }
 body { overflow: hidden; background: radial-gradient(120% 90% at 46% 30%, #20333A 0%, var(--slate) 38%, var(--night) 100%); color: var(--white);
   font: 400 16px/1.5 Outfit, system-ui, sans-serif; display: flex; flex-direction: column; -webkit-font-smoothing: antialiased; }
+#core { position: fixed; }
 #scene { position: fixed; inset: 0; width: 100%; height: 100%; }
 button, textarea { font: inherit; color: inherit; background: none; border: 0; }
 button, label.pic { cursor: pointer; }
@@ -44,9 +45,9 @@ main { position: relative; flex: 1; min-height: 0; display: grid; gap: 0 44px; p
 .slab.soon { opacity: .72; } .slab.soon:hover { border-color: var(--edge); }
 
 /* the graphics card, where one model at a time comes to life */
-#card { grid-area: card; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding-bottom: 6px; }
-.core { width: 136px; height: 136px; display: grid; place-items: center; margin-bottom: 34px; }
-.core img { width: 104px; height: 104px; transition: opacity .6s, filter .6s; }
+#card { grid-area: card; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding-top: 7.4vh; }
+.core { width: 136px; height: 136px; display: grid; place-items: center; margin-bottom: clamp(70px, min(16.4vh, 9.6vw), 165px); }
+.core img { width: var(--mark, 96px); height: var(--mark, 96px); transform: translateY(-27%); filter: drop-shadow(0 14px 18px rgba(4, 9, 11, .55)); transition: opacity .6s, filter .6s; }
 body.dark .core img { opacity: .38; filter: grayscale(.7); }
 #now { font-size: clamp(24px, 2.3vw, 34px); font-weight: 300; letter-spacing: -.015em; line-height: 1.15; }
 #fact { color: var(--mist); margin-top: 8px; }
