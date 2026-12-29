@@ -1,6 +1,7 @@
 "use strict";
-/* The home page's centre: the graphics card's memory as an arena of blocks around the mark, in WebGL 2, no library. One ring is one GiB: the rings in use
-   stand and are lit, the free ones lie flat, so a model that loads builds the arena up. While it writes, waves leave the centre, faster with the speed.
+/* The home page's centre: the model on the card, as an arena of blocks around the mark, in WebGL 2, no library. It holds as much of the arena as is loaded:
+   the blocks stand up ring after ring while it is read in, at 50 % half the blocks stand, and the arena is full when the model is ready. While it writes,
+   waves leave the centre, faster with the speed.
    The mark is the lamp: the faces turned to it take its warm light. A change of side (censored or not) runs outwards as a front of the new colour.
    HomeCore(canvas) gives { place(cx, cy, radius), frame(now, dt, state) }, or null where WebGL 2 is missing. */
 window.HomeCore = canvas => {
@@ -60,12 +61,15 @@ window.HomeCore = canvas => {
   const vao = gl.createVertexArray(), cells = gl.createBuffer(); gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(box), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
   gl.bindBuffer(gl.ARRAY_BUFFER, cells); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 16, 0); gl.vertexAttribDivisor(2, 1); gl.bindVertexArray(null); const none = gl.createVertexArray();
-  let rings = 0, count = 0; const PITCH = .0295;
+  let count = 0; const PITCH = .0295, rings = 24, before = [0];      // before[i]: the share of the blocks that stand in the rings inside ring i
   function build(n) {
-    rings = n; const out = []; let k = 1; const rnd = () => { k = Math.imul(k ^ k >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0; const x = Math.imul(k ^ k >>> 13, 0x297a2d39); return ((x ^ x >>> 16) >>> 0) / 4294967296; };
+    const out = []; let k = 1; const rnd = () => { k = Math.imul(k ^ k >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0; const x = Math.imul(k ^ k >>> 13, 0x297a2d39); return ((x ^ x >>> 16) >>> 0) / 4294967296; };
     for (let i = 0; i < n; i++) { const r = INNER + (1 - INNER) * (i + .5) / n, per = Math.max(3, Math.round(r * Math.PI * 2 / 12 / PITCH)); for (let s = 0; s < 12; s++) for (let j = 0; j < per; j++) out.push(i, (s + .055 / r * .5 + (1 - .055 / r) * (j + .5) / per) * Math.PI / 6, rnd(), rnd()); }
-    count = out.length / 4; gl.bindBuffer(gl.ARRAY_BUFFER, cells); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.STATIC_DRAW);
+    count = out.length / 4; const per = Array(n).fill(0); for (let i = 0; i < out.length; i += 4) per[out[i]]++; per.forEach((v, i) => { before[i + 1] = before[i] + v / count; }); gl.bindBuffer(gl.ARRAY_BUFFER, cells); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.STATIC_DRAW);
   }
+
+  build(rings);
+  const ringsFor = share => { if (share >= .9995) return rings + 1; let i = 0; while (i < rings - 1 && before[i + 1] <= share) i++; return i + (share - before[i]) / (before[i + 1] - before[i]); };
 
   /* the camera: fixed, from the front and above */
   const TILT = .62, FAR = 4.4, eye = [0, Math.sin(TILT) * FAR, Math.cos(TILT) * FAR], view = (() => {
@@ -86,16 +90,18 @@ window.HomeCore = canvas => {
   const bind = (i, t, u) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u, i); };
 
   let slow = 0, sharp = 2, box1 = null;             // a card that cannot keep up gets fewer pixels
-  let shown = false, used = 0, busy = 0, load = 0, flow = 0, turn = 0, awake = 0, fresh = 0, speed = 0, hot = null, front = 2;
+  let shown = false, half = 0, fill = 0, busy = 0, load = 0, flow = 0, turn = 0, awake = 0, fresh = 0, speed = 0, hot = null, front = 2;
   const COOL = [[.5, .89, .9], [.13, .42, .6]], EMBER = [[1, .54, .235], [.62, .13, .3]];
   return {
     halfWide: WIDE, halfTall: TALL,
     place(cx, cy, r) { box1 = [cx, cy, r]; const d = Math.min(sharp, window.devicePixelRatio || 1), w = r * 2 * WIDE, h = r * 2 * TALL; shown = r > 60; canvas.style.display = shown ? "" : "none"; if (!shown) return; Object.assign(canvas.style, { left: `${cx - w / 2}px`, top: `${cy - h / 2}px`, width: `${w}px`, height: `${h}px` }); size(Math.round(w * d), Math.round(h * d)); },
-    /* s: { total, used: GiB; on: a model is on the card; busy, loading, hot: booleans; speed: tokens a second; still: no motion asked; grow: 0..1 */
+    /* s: { fill: 0..1, how much of the model is loaded; on: a model is on the card; busy, loading, hot: booleans; speed: tokens a second; still: no motion asked; grow: 0..1 */
     frame(now, dt, s) {
-      if (!shown || !W || gl.isContextLost()) return; const n = Math.max(8, Math.min(48, Math.round(s.total || 24))); if (n !== rings) build(n);
+      if (!shown || !W || gl.isContextLost()) return;
       if (!s.still) { slow += (dt - slow) * .02; if (slow > .027 && sharp > .75) { sharp = sharp > 1 ? 1 : .75; slow = 0; this.place(...box1); } }
-      const near = (v, t, k) => v + (t - v) * (s.still ? 1 : 1 - Math.exp(-dt / k)); used = near(used, s.used, .55); busy = near(busy, s.busy ? 1 : 0, .6); load = near(load, s.loading ? 1 : 0, .4); awake = near(awake, s.on ? 1 : .25, .8); fresh = near(fresh, s.on || s.loading ? 1 : .35, .9);
+      // the server says the share once a second: two soft steps in a row make one even rise of it
+      const near = (v, t, k) => v + (t - v) * (s.still ? 1 : 1 - Math.exp(-dt / k)); half = near(half, s.fill, .38); fill = near(fill, half, .38); if (s.fill === 1 && fill > .997) fill = half = 1; const used = ringsFor(fill);
+      busy = near(busy, s.busy ? 1 : 0, .6); load = near(load, s.loading ? 1 : 0, .4); awake = near(awake, s.on ? 1 : .25, .8); fresh = near(fresh, s.on || s.loading ? 1 : .35, .9);
       speed = near(speed, s.busy ? 2.4 + Math.log2(1 + (s.speed || 0) / 30) * 1.5 : 1.6, .8); if (!s.still) { flow = (flow + dt * speed) % (Math.PI * 2 * 64); turn += dt * .018; }
       if (hot === null) hot = s.hot; if (hot !== s.hot) { hot = s.hot; front = .3; } front = s.still ? 2 : Math.min(2, front + dt * .95); const to = hot ? EMBER : COOL, from = hot ? COOL : EMBER;
       gl.bindFramebuffer(gl.FRAMEBUFFER, ms.f); gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 0); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);

@@ -210,8 +210,8 @@ function frame(now) {
   g.clearRect(0, 0, W, H); const grow = still ? 1 : ease((now - born) / 1900), lit = mix(COOL, EMBER, heat), low = mix(DEEP, ROSE, heat), L = M && M.live || {};
   const cx = R.core.left + R.core.width / 2, cy = R.core.top + R.core.height / 2, now1 = mains().find(onCard), busy = L.state === "generating" || L.slots && L.slots.active > 0;
   if (R.core.width) {
-    const gp = M && M.hardware && (M.hardware.gpus || [])[0], rim = R.rim;
-    if (core) core.frame(now, dt, { total: gp ? gp.mem_total / 2 ** 30 : 24, used: gp ? gp.mem_used / 2 ** 30 : 0, on: !!now1, busy, loading: mains().some(loading), hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });
+    const rim = R.rim, reads = mains().some(loading), share = L.load && Number.isFinite(L.load.percent) ? Math.min(.99, L.load.percent / 100) : 0;   // before the first figure, the model that leaves empties the arena
+    if (core) core.frame(now, dt, { fill: reads ? share : now1 ? 1 : 0, on: !!now1, busy, loading: reads, hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });
     g.globalCompositeOperation = "lighter";
     /* models to the card */
     const spread = core ? rim * .3 : 9;

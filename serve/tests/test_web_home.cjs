@@ -83,6 +83,14 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
   assert.equal(cx.window.HomeCore({ getContext: () => null }), null); assert.equal(cx.window.HomeCore({}), null);
   const asked = [...coreSrc.matchAll(/uniform (?:float|vec\d|mat4|sampler2D) ([\w, ]+);/g)].flatMap(m => m[1].split(/, */));
   for (const n of asked) assert.ok(new RegExp(`\\b(u|v)\\.${n}\\b|[{ ,]${n}[,:}]`).test(coreSrc.slice(coreSrc.indexOf("return {\n"))), `uniform ${n} is never set`);
+  // on a stand-in for WebGL 2: the rings that stand follow the share of the model that is loaded, all of them once it is ready, and the rest moves too
+  const set = {}, glx = new Proxy({}, { get: (_t, k) => k === "getProgramParameter" ? (_p, w) => w === "ACTIVE_UNIFORMS" ? asked.length : true : k === "getActiveUniform" ? (_p, i) => ({ name: asked[i] }) : k === "getUniformLocation" ? (_p, n) => n
+    : k === "uniform1f" ? (n, v) => { set[n] = v; } : k === "isContextLost" ? () => false : k === "getParameter" ? () => 4 : /^[A-Z]/.test(k) ? k : () => ({}) });
+  const cx2 = { window: { devicePixelRatio: 1 }, console }; vm.runInNewContext(coreSrc, cx2); const c3 = cx2.window.HomeCore({ getContext: () => glx, style: {} }); c3.place(300, 300, 250);
+  const run = (s, secs) => { for (let i = 0; i < secs * 60; i++) c3.frame(i * 16.7, 1 / 60, { on: true, busy: false, loading: false, hot: false, speed: 0, still: false, grow: 1, ...s }); return set.used; };
+  assert.ok(run({ fill: 1 }, 6) >= 25, "a model that is ready fills the arena"); assert.ok(set.fresh > .9 && set.awake > .9);
+  assert.ok(run({ fill: 0, loading: true }, 5) < .1, "it empties"); assert.ok(set.load > .9); const mid = run({ fill: .5, loading: true }, 5); assert.ok(mid > 13 && mid < 18, `half of the blocks: ${mid}`);
+  assert.ok(run({ fill: .99, loading: true }, 5) < 24, "not full before it is ready"); run({ fill: 1, busy: true }, 5); assert.ok(set.busy > .9);
   assert.ok(html.indexOf("home-core.js") < html.indexOf("web/home.js"), "the centre is loaded before the page asks for it");
 
   // split ports: the questions go to the API's address
