@@ -198,7 +198,7 @@ function strand(p, c, a, w, grow) {
 let last = 0, slabAt = 0;
 function frame(now) {
   requestAnimationFrame(frame);
-  if (document.hidden || !still && now - last < 15) return;
+  if (document.hidden || !still && now - last < 6) return;
   if (still && now - last < 1000) return;
   const dt = Math.min(.05, (now - last) / 1000); last = now;
   if (now - slabAt > 200) { slabAt = now; measureSlabs(); }
@@ -282,27 +282,45 @@ function ring(cx, cy, now, lit) {                    // how full the card's memo
   const gp = M && M.hardware && (M.hardware.gpus || [])[0]; used += ((gp ? gp.mem_used / gp.mem_total : 0) - used) * .06;
   const r = 74, n = 72; for (let i = 0; i < n; i++) { const a = -Math.PI / 2 + i / n * Math.PI * 2, f = i / n < used, r1 = r + (f ? 8 : 5); g.beginPath(); g.moveTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); g.lineTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1); g.strokeStyle = f ? rgba(lit, .85) : rgba(GREY, .2); g.lineWidth = f ? 1.6 : 1; g.stroke(); }
 }
-const N = 120; let past = new Float32Array(N + 1), top1 = 120, stamp = 0, hlen = "";
+/* The ribbon's speed: a line of its own, RATE points a second on the page's clock, so it glides whatever the rhythm of the server's messages. Two soft
+   steps in a row follow the speed the engine says, so a rise or a fall has no corner; it is drawn two points late, where both neighbours are known. */
+const N = 120, RATE = 5, STEP = 1000 / RATE, LEN = N * RATE + 4, SOFT = 1 - Math.exp(-1 / RATE / .9); let flow = null, laid = 0, f1 = 0, f2 = 0, top0 = 130, top1 = 130;
+const follow = v => { f1 += (v - f1) * SOFT; return f2 += (f1 - f2) * SOFT; }, speedNow = () => M && M.live && M.live.tok_s || 0;
+function lay(now) {
+  if (!flow || now - laid > 2500) {                  // the first time, or back from a hidden tab: the server's two minutes
+    if (!M) return;
+    const h = M.history && M.history.tok_s || [], had = k => h[k] || 0; flow = new Float32Array(LEN); f1 = f2 = had(h.length - 1 - N);
+    for (let i = 0; i < LEN; i++) { const k = Math.max(0, h.length - 1 - (LEN - 1 - i) / RATE), a = Math.floor(k); flow[i] = follow(had(a) + (had(a + 1) - had(a)) * (k - a)); }
+    laid = now; top0 = top1 = peak(); return;
+  }
+  for (; now - laid >= STEP; laid += STEP) { flow.copyWithin(0, 1); flow[LEN - 1] = follow(speedNow()); }
+}
+const peak = () => { let m = Math.max(120, speedNow()); for (const v of flow) if (v > m) m = v; return m * 1.08; };
+function flowAt(x, now) {                            // the speed at x (0: two minutes ago, 1: now); it spreads as it ages, so a rise or a fall rounds off
+  const age = (1 - x) * N, f = LEN - 3 - age * RATE + (now - laid) / STEP, wide = (.25 + 2.5 * (1 - Math.exp(-age / 5))) * RATE; let sum = 0, all = 0;
+  for (let j = Math.max(0, Math.ceil(f - 2.6 * wide)), end = Math.min(LEN - 1, f + 2.6 * wide); j <= end; j++) { const d = (j - f) / wide, q = d * d / 6.76, k = (1 - q) * (1 - q) * Math.exp(-d * d / 2); sum += flow[j] * k; all += k; }
+  return all ? sum / all : 0;
+}
 function ribbon(now, dt, lit, low, grow) {           // the speed of the last two minutes, as a skein of threads that opens with it
-  const h = M && M.history && M.history.tok_s || [], key = M && M._n; if (M && !M._n) { M._n = ++stamp; const s = h.slice(-N - 1); past = new Float32Array(N + 1); s.forEach((v, i) => { past[N + 1 - s.length + i] = v || 0; }); tick = now; }
-  const max = Math.max(120, ...past); top1 += (max * 1.08 - top1) * Math.min(1, dt * 2);
-  const x0 = R.speed.left, w = R.speed.width, mid = R.speed.top + 134, amp = 78, shift = Math.min(1, (now - tick) / 1000), K = 44;
-  const soft = i => { let s = 0, q = 0; for (let j = -3; j <= 3; j++) { const v = past[Math.min(N, Math.max(0, i + j))], k = Math.exp(-j * j / 4.5); s += v * k; q += k; } return s / q; }, sm = past.map((_, i) => soft(i));
-  const val = x => { const f = Math.min(N, x * N + shift), i = Math.floor(f), k = f - i, s = k * k * (3 - 2 * k); return (sm[i] * (1 - s) + sm[Math.min(N, i + 1)] * s) / top1; };
+  lay(now); if (!flow) return;
+  const ease1 = 1 - Math.exp(-dt / .7); top0 += (peak() - top0) * ease1; top1 += (top0 - top1) * ease1;
+  const x0 = R.speed.left, w = R.speed.width, mid = R.speed.top + 134, amp = 68, K = 44, slide = now / 1000 * w / N, val = x => flowAt(x, now) / top1;
   g.beginPath(); g.moveTo(x0, mid); g.lineTo(x0 + w * grow, mid); g.strokeStyle = rgba(GREY, .14); g.lineWidth = 1; g.stroke();
-  const steps = Math.max(100, w / 5 | 0), env = []; for (let s = 0; s <= steps; s++) env.push(val(s / steps));
+  // the threads' points ride along with the line instead of standing still under it: a steep rise keeps its shape as it glides
+  const steps = Math.max(100, w / 5 | 0), dx = w / steps, off = slide % dx, xs = []; for (let s = 0; s <= steps + 1; s++) xs.push(Math.min(w, Math.max(0, s * dx - off)));
+  const env = xs.map(x => val(x / w)), last1 = steps + 1;
   const wave = (s, f, k) => {                        // thread f (-.5 to .5) at step s: folds that cross each other, as wide as the speed
-    const x = s / steps, u = x * w / 118 + now / 9000, e = env[s];
+    const u = (xs[s] + slide) / 118, e = env[s];
     return mid - e * amp * (.3 * Math.sin(u * 1.15 + .8) + f * 1.5 * (.35 + .65 * Math.sin(u * 1.7 + 2 + f * 1.3)) + .24 * Math.sin(u * 3.3 + f * 5.5 + now / 2600) + .1 * Math.sin(u * 7.1 + k * .4)) - 9 * f * (.55 + .45 * Math.sin(u * .8 + now / 3100)) - 2.6 * Math.sin(u * 1.4 + f * 4 + now / 1700);
   };
   for (let k = -5; k < K; k++) {                     // five broad faint threads first: the haze around the others
     const haze = k < 0, f = haze ? (k + 3) / 5 : k / (K - 1) - .5, gr = g.createLinearGradient(x0, 0, x0 + w, 0), c = haze ? low : mix(low, lit, .4 + .6 * seed(k + 9)), a = haze ? .07 : .05 + .22 * seed(k);
     gr.addColorStop(0, rgba(c, 0)); gr.addColorStop(.14, rgba(c, a * .55)); gr.addColorStop(.82, rgba(c, a)); gr.addColorStop(1, rgba(mix(c, [255, 255, 255], haze ? 0 : .3), a * 1.8)); g.strokeStyle = gr; g.lineWidth = haze ? 13 : k % 8 ? .8 : 1.6; g.beginPath();
-    for (let s = 0; s <= steps * grow; s++) { const y = wave(s, f, k); s ? g.lineTo(x0 + s / steps * w, y) : g.moveTo(x0, y); }
+    for (let s = 0; s <= last1 * grow; s++) { const y = wave(s, f, k); s ? g.lineTo(x0 + xs[s], y) : g.moveTo(x0, y); }
     g.stroke();
   }
-  const e = env[steps]; shown += ((M && M.live && M.live.tok_s || 0) - shown) * Math.min(1, dt * 5); const s = String(Math.round(shown)); if ($("#tps").textContent !== s) $("#tps").textContent = s;
-  const gl = g.createRadialGradient(0, 0, 0, 0, 0, 1), hy = mid - e * amp * .3 * Math.sin(w / 118 * 1.15 + now / 9000 * 1.15 + .8); gl.addColorStop(0, rgba(lit, .1 + e * .6)); gl.addColorStop(.35, rgba(lit, .03 + e * .2)); gl.addColorStop(1, rgba(lit, 0));
+  const e = env[last1]; shown += (speedNow() - shown) * Math.min(1, dt * 5); const s = String(Math.round(shown)); if ($("#tps").textContent !== s) $("#tps").textContent = s;
+  const gl = g.createRadialGradient(0, 0, 0, 0, 0, 1), hy = mid - e * amp * .3 * Math.sin((w + slide) / 118 * 1.15 + .8); gl.addColorStop(0, rgba(lit, .1 + e * .6)); gl.addColorStop(.35, rgba(lit, .03 + e * .2)); gl.addColorStop(1, rgba(lit, 0));
   g.save(); g.translate(x0 + w - 6, hy); g.scale(18 + e * 120, 10 + e * 44); g.fillStyle = gl; g.beginPath(); g.arc(0, 0, 1, 0, 7); g.fill(); g.restore();
   const ol = $("#marks"), keep = marks.filter(m => now - m.at < N * 1000 - 4000); marks.splice(0, marks.length, ...keep);
   while (ol.children.length > keep.length) ol.firstChild.remove(); while (ol.children.length < keep.length) ol.append(document.createElement("li"));
@@ -312,7 +330,6 @@ function ribbon(now, dt, lit, low, grow) {           // the speed of the last tw
     li.style.left = `${at}px`; li.style.opacity = fits ? Math.min(1, x * 6, (1 - x) * 14) : 0;
   }
 }
-let tick = 0;
 function measureSlabs() { R.slabs = [...document.querySelectorAll(".slab")].map(e => { const b = e.getBoundingClientRect(); return { id: e.dataset.m, x: b.right, y: b.top + b.height / 2, h: b.height }; }); const c = $(".core").getBoundingClientRect(); if (c.top !== R.core.top || c.left !== R.core.left) measure(); }
 addEventListener("load", measure); measure(); requestAnimationFrame(frame); src.start();
 })();
