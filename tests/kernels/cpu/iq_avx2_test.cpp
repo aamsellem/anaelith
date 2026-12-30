@@ -205,6 +205,17 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (vnni_i8) {
+                    cpu::iq256_gu_rows_vnni_int8(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, fv, 0, FF);
+                    cpu::iq256_rows_vnni_int8(type, blob.data(), f.gu_row, H, ap, nt, dv, 0, FF);
+                    for (int t = 0; t < nt; ++t) {
+                        ++compared;
+                        if (std::memcmp(fb[t], fv[t], FF * 4) || std::memcmp(db[t], dv[t], FF * 4)) {
+                            std::printf("MISMATCH (vnni_i8) type %d nt %d mode %d token %d\n", type, nt, mode, t);
+                            ++bad;
+                        }
+                    }
+                }
                 if (type == 18 || type == 21 || type == 22) {   // the gathering kernels against the half-at-a-time decode
                     std::vector<std::vector<float>> g0(nt, std::vector<float>(FF)), gm(nt, std::vector<float>(FF)),
                         o0(nt, std::vector<float>(FF)), om(nt, std::vector<float>(FF));
@@ -226,14 +237,16 @@ int main(int argc, char** argv) {
                                              : use_i8 ? cpu::iq256_rows_mode_vnni_int8
                                              : use_vnni ? cpu::iq256_rows_mode_vnni : cpu::iq256_rows_mode_bmi2;
                         const char* tag = v == 0 ? "base" : use_i8 ? "vnni_i8" : use_vnni ? "vnni" : "bmi2";
-                        gu_fn(1, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, gmp, 0, FF);
-                        dot_fn(1, type, blob.data(), f.gu_row, H, ap, nt, omp, 0, FF);
-                        for (int t = 0; t < nt; ++t) {
-                            ++compared;
-                            if (std::memcmp(g0p[t], gmp[t], FF * 4) || std::memcmp(o0p[t], omp[t], FF * 4)) {
-                                std::printf("MISMATCH type %d nt %d mode %d token %d: gathered rows (%s) against mode 0\n",
-                                            type, nt, mode, t, tag);
-                                ++bad;
+                        for (int m = (v == 0 ? 1 : 0); m <= 1; ++m) {
+                            gu_fn(m, type, blob.data(), f.gu_row, f.up_off, H, ap, nt, gmp, 0, FF);
+                            dot_fn(m, type, blob.data(), f.gu_row, H, ap, nt, omp, 0, FF);
+                            for (int t = 0; t < nt; ++t) {
+                                ++compared;
+                                if (std::memcmp(g0p[t], gmp[t], FF * 4) || std::memcmp(o0p[t], omp[t], FF * 4)) {
+                                    std::printf("MISMATCH type %d nt %d mode %d token %d: mode %d rows (%s) against base mode 0\n",
+                                                type, nt, mode, t, m, tag);
+                                    ++bad;
+                                }
                             }
                         }
                     }
