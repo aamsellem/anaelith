@@ -23,7 +23,7 @@ from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.session_dates import session_date_kw
-from serve.startup import RETRY_AFTER_S, card_once, choose_settings, current_row
+from serve.startup import RETRY_AFTER_S, card_once, choose_download, choose_settings, current_row
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
@@ -78,6 +78,7 @@ OWN_PAGE_ROUTES = {
     "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
     "/api/model-settings": "a model's settings can be changed",
+    "/api/model-download": "a model can be downloaded",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
@@ -110,7 +111,7 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 WEB_PATHS = frozenset({
     "", "/console", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
-    "/api/pricing", "/api/totals-reset", "/api/model-settings", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/pricing", "/api/totals-reset", "/api/model-settings", "/api/model-download", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
@@ -738,6 +739,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if svc is not None:                      # a request that names none has these from now on, whether the server starts again or not
                         router.request_defaults(base_of(svc), done.get("effort"), done.get("temperature"))
                     self._json(200 if done["live"] else 202, {"status": "changed" if done["live"] else "restarting", **done})
+                    return
+                if path == "/api/model-download":
+                    if not (done := choose_download(req)):
+                        self._json(404, {"error": {"message": "no model of that name to download"}})
+                        return
+                    self._json(202, done)
                     return
                 if path in ("/api/pricing", "/api/totals-reset"):
                     # A model change since the dialog opened must not redirect an edit to another account.

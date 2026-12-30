@@ -39,7 +39,8 @@ def coming_models() -> dict[str, str]:
 
 def shelf() -> dict[str, dict]:
     """What the starter of the server says of the packs on the disk, for the page: {name: {"gib": loaded, "ssd_gib": what stays on the SSD for want of
-    memory, "found": it is not one of the app's own, "no": [reason, figure] when it cannot run here}}, from the JSON file BASALT_SHELF points at."""
+    memory, "found": it is not one of the app's own, "no": [reason, figure] when it cannot run here}}, from the JSON file BASALT_SHELF points at. A model
+    that is not on the disk has "offer" there: what the page says of it beside its download button (choose_download)."""
     path = os.environ.get("BASALT_SHELF")
     if not path:
         return {}
@@ -109,6 +110,36 @@ def choose_settings(req: dict, offers: dict | None = None) -> dict | None:
 
 
 CHOICES_LOCK = threading.Lock()
+
+
+def choose_download(req: dict) -> dict | None:
+    """The home page's choice of a model to download, {"model": NAME}, or to stop downloading, {"model": NAME, "stop": true}: kept in the JSON file
+    BASALT_GETS names, {NAME: true}, in the order asked, for the starter of the server, which downloads. None without the file or an offer of that name."""
+    path, name = os.environ.get("BASALT_GETS"), req.get("model")
+    offer = shelf().get(name, {}).get("offer") if isinstance(name, str) else None
+    if not path or not offer:
+        return None
+    if extra := set(req) - {"model", "stop"}:
+        raise ValueError(f"{sorted(extra)[0]}: not known here; model and stop are")
+    if type(stop := req.get("stop", False)) is not bool:
+        raise ValueError("stop: true or false")
+    if not stop and offer.get("short"):
+        raise ValueError(f"not enough disk: {offer['short']} GiB more are needed")
+    with CHOICES_LOCK:
+        try:
+            with open(path, encoding="utf-8") as f:
+                kept = json.load(f)
+            kept = kept if isinstance(kept, dict) else {}
+        except (OSError, ValueError):
+            kept = {}
+        if stop:
+            kept.pop(name, None)
+        else:
+            kept[name] = True
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        os.replace(path + ".tmp", path)
+    return {"model": name, "status": "stopped" if stop else "asked"}
 
 
 def current_name() -> str | None:

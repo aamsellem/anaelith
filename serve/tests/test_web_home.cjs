@@ -18,7 +18,7 @@ for (const [l, w] of Object.entries(words)) {
   assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
   for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
 }
-const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd", "next", "learnt", ...["context", "effort", "temperature", "kv", "slots", "cache_mib", "pictures"].flatMap(k => ["", "_is", "_less", "_more"].map(x => `l_${k}${x}`))));
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("o_light", "o_fast", "o_large", "turn", "vid", "img", "take", "goOn", "send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd", "next", "learnt", ...["context", "effort", "temperature", "kv", "slots", "cache_mib", "pictures"].flatMap(k => ["", "_is", "_less", "_more"].map(x => `l_${k}${x}`))));
 assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
 
 // the page
@@ -65,6 +65,16 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
     assert.ok(!/data-go="(Half|New)"/.test(f.html()), "one that cannot run is no button");
     f.ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: { message: "out of memory" } }) });
     f.$("#models").onclick(click({ go: "Hy4.1-flash-NVFP4" })); await tick(); assert.match(f.html(), /did not load.*out of memory/s); }
+
+  // the models to download: each with its button, one that is asked for with its progress; before any model the conversation's place says what to do
+  { const f = boot(), offer = (gib, is, x = {}) => ({ offer: { gib, is, context: 1048576, video: true, asked: false, left: gib, ...x } }), sent = () => JSON.parse(f.calls.filter(c => c.url === "api/model-download").pop().body);
+    const shelf = { "NemoChonk-Nano": offer(55, "large", { short: 7 }), "Qwen4-35B-A3B": offer(32, "fast", { left: 20 }), "Muse-Glimmer-1.5": offer(18, "light") }, coming = { "Muse-Glimmer-1.5": "it is not downloaded" }, s = { models: [], live: { state: "starting" }, startup: { state: "waiting" }, coming, shelf };
+    await f.state(s); assert.deepEqual([...f.html().matchAll(/<h2>([^<]*)/g)].map(m => m[1]), ["Muse Glimmer 1.5", "Qwen4 35B-A3B", "NemoChonk Nano"]);
+    assert.match(f.html(), /Download, 18 GB/); assert.match(f.html(), /Resume, 20 GB left/); assert.match(f.html(), /7 GB of disk space missing/); assert.ok(!f.html().includes('data-get="NemoChonk-Nano"')); assert.match(f.$("#log").innerHTML, /models you want/);
+    f.$("#models").onclick(click({ get: "Muse-Glimmer-1.5" })); assert.deepEqual(sent(), { model: "Muse-Glimmer-1.5" }); assert.match(f.html(), /data-halt="Muse-Glimmer-1.5"/);
+    shelf["Muse-Glimmer-1.5"].offer.asked = shelf["Qwen4-35B-A3B"].offer.asked = true; coming["Muse-Glimmer-1.5"] = "downloading, 43 % of 18.0 GiB"; await f.state(s); assert.match(f.html(), /Downloading, 43 %/); assert.match(f.html(), /Waiting its turn/); assert.match(f.$("#now").textContent, /Muse/);
+    f.$("#models").onclick(click({ halt: "Muse-Glimmer-1.5" })); assert.deepEqual(sent(), { model: "Muse-Glimmer-1.5", stop: true });
+    await f.state({ ...s, models: [model("Muse-Glimmer-1.5", { status: { value: "loaded" } })], startup: undefined }); assert.ok(!f.html().includes('data-halt="Muse')); assert.doesNotMatch(f.$("#log").innerHTML, /models you want/); }
 
   // the settings: opened from a slab without loading it, in the conversation's place; what is sent is what was changed
   { const f = boot(), usual = { context: 262144, pictures: true, kv: "int8", slots: 1, effort: null, temperature: null, cache_mib: 0 }, set = { now: { ...usual }, usual, max: 1048576, sees: true, slots: true, cache: false, kib: { int8: 9.2, nvfp4: 5.8 }, resident: null };

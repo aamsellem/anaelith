@@ -9,7 +9,7 @@ from unittest import mock
 
 from serve import handler
 from serve.router import Router
-from serve.startup import choose_settings
+from serve.startup import choose_download, choose_settings
 
 USUAL = {"context": 262144, "pictures": True, "kv": None, "slots": 1, "effort": None, "temperature": None, "cache_mib": 0}
 OFFERS = {"kv": ["fp16", "int8"], "effort": ["high", "low", "none"]}
@@ -64,6 +64,23 @@ class ModelSettings(unittest.TestCase):
             self.assertIsNone(choose_settings({"model": "A"}))
         self.assertFalse((self.dir / "choices.json").exists())
 
+    def test_a_download_asked_for_and_stopped(self):
+        self.rows.update(Away={"offer": {"gib": 18, "asked": False}}, Other={"offer": {"gib": 55}}, Big={"offer": {"gib": 900, "short": 12}})
+        self.write()
+        kept = lambda: json.loads((self.dir / "gets.json").read_text())
+        with mock.patch.dict(os.environ, {"BASALT_GETS": str(self.dir / "gets.json")}):
+            self.assertEqual(choose_download({"model": "Other"}), {"model": "Other", "status": "asked"})
+            choose_download({"model": "Away"})
+            self.assertEqual(list(kept()), ["Other", "Away"], "in the order asked")
+            self.assertEqual(choose_download({"model": "Other", "stop": True})["status"], "stopped")
+            self.assertEqual(kept(), {"Away": True})
+            for name in ("A", "Nobody", None, ["A"]):
+                self.assertIsNone(choose_download({"model": name}))
+            for bad in ({"model": "Big"}, {"model": "Away", "stop": 1}, {"model": "Away", "repo": "x/y"}):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    choose_download(bad)
+        self.assertIsNone(choose_download({"model": "Away"}), "nobody to download it")
+
     def test_the_defaults_change_on_the_running_model(self):
         svc = types.SimpleNamespace(sampling_defaults={"temperature": .5, "top_p": .9}, own_temperature=1.0, reasoning_effort=None)
         other = types.SimpleNamespace(sampling_defaults={"temperature": .5}, own_temperature=1.0, reasoning_effort=None)
@@ -76,6 +93,8 @@ class ModelSettings(unittest.TestCase):
     def test_the_route_is_the_pages_own(self):
         self.assertIn("/api/model-settings", handler.OWN_PAGE_ROUTES)
         self.assertIn("/api/model-settings", handler.WEB_PATHS)
+        self.assertIn("/api/model-download", handler.OWN_PAGE_ROUTES)
+        self.assertIn("/api/model-download", handler.WEB_PATHS)
 
 
 if __name__ == "__main__":

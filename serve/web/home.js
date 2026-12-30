@@ -75,6 +75,7 @@ const live = {
   },
   load(id) { fetch("v1/load", { method: "POST", headers: head(), body: JSON.stringify({ model: id }) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }).catch(e => { want = null; broke[id] = e.message; note(e.message); paint(); }); },
   set(body) { return fetch("api/model-settings", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
+  get(body) { return fetch("api/model-download", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
   async say(body, on, signal) {
     const r = await fetch(`${API}v1/chat/completions`, { method: "POST", signal, headers: head(), body: JSON.stringify({ ...body, stream: true }) });
     if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || `HTTP ${r.status}`);
@@ -139,7 +140,7 @@ function tune() {
   const box = $("#tune"), s = draft && shelf(draft.id).set; if (draft && !s) draft = null;
   document.body.classList.toggle("tuning", !!draft); box.hidden = !draft; if (!draft) { tuned = ""; plays = {}; explain(); return; }
   const id = draft.id, o = offers(id), k = kits(id), g = takes(id, draft), at = o.sizes.indexOf(draft.context), temp = draft.temperature ?? null, live = KEYS.every(x => x === "effort" || x === "temperature" || (draft[x] ?? null) === (s.now[x] ?? null)) && onCard(rowOf(id));
-  const slots = [1, 2, 4, 8].concat([1, 2, 4, 8].includes(draft.slots) ? [] : [draft.slots]), cache = [...new Set([0, 4096, 8192, 16384, s.usual.cache_mib, draft.cache_mib])].sort((a, b) => a - b), temps = [[.3, t("calm")], [s.usual.temperature ?? null, t("asIs")], [1.3, t("bold")]];
+  const slots = [1, 2, 4, 8].concat([1, 2, 4, 8].includes(draft.slots) ? [] : [draft.slots]).sort((a, b) => a - b), cache = [...new Set([0, 4096, 8192, 16384, s.usual.cache_mib, draft.cache_mib])].sort((a, b) => a - b), temps = [[.3, t("calm")], [s.usual.temperature ?? null, t("asIs")], [1.3, t("bold")]];
   const share = (list, v) => { const i = list.indexOf(v); return list.length > 1 ? Math.max(0, i) / (list.length - 1) : 1; }, kv = draft.kv || o.own, effort = draft.effort || o.ownEffort;
   plays = { context: { list: o.sizes.map(n => [n, size(n)]), on: draft.context, level: share(o.sizes, draft.context) },
     ...(o.effort.length > 1 ? { effort: { list: o.effort.map(v => [v, t(`e_${v}`)]), on: effort, level: share(o.effort, effort) } } : {}),
@@ -246,14 +247,32 @@ function settle(reset) {
 }
 /* the models on their way: the server says why each is not served yet, {name: reason}; one that is off is not shown, a censored and uncensored pair is one */
 function soon() {
-  return Object.entries(M && M.coming || {}).filter(([id, why]) => !rows().some(m => m.id === id) && !/-Uncensored$/.test(id) && !/^it is off/.test(why) && !shelf(id).no).map(([id, why]) => {
+  return Object.entries(M && M.coming || {}).filter(([id, why]) => !rows().some(m => m.id === id) && !/-Uncensored$/.test(id) && !/^it is off/.test(why) && !shelf(id).no && !shelf(id).offer).map(([id, why]) => {
     const p = /^downloading, (\d+) %/.exec(why);
     return { id, p: p ? +p[1] : null, is: p ? t("getP", { p: p[1] }) : /^waiting for its download/.test(why) ? t("get") : /^it joins/.test(why) ? t("soon") : why };
   });
 }
+/* the app's own models that are not on the disk: each with its download button, the smallest first. `taking`: what was just clicked, until the state says it */
+const taking = {}; let coming1 = null;                // coming1: the one being downloaded now
+function toTake() {
+  const l = Object.entries(M && M.shelf || {}).filter(([id, s]) => s.offer && !rows().some(m => m.id === id)).map(([id, s]) => {
+    const o = s.offer, why = (M.coming || {})[id] || "", p = /^downloading, (\d+) %/.exec(why); if (taking[id] && (taking[id].on === !!o.asked || performance.now() - taking[id].at > 8000)) delete taking[id];
+    return { id, o, asked: taking[id] ? taking[id].on : !!o.asked, p: p ? +p[1] : null, soon: /^it joins/.test(why), bad: /^waiting, next try/.test(why) ? why : "" };
+  }).sort((a, b) => a.o.gib - b.o.gib), one = l.find(x => x.asked && x.p != null); coming1 = one || null;
+  return l.map(x => {
+    const { id, o } = x, is = !x.asked ? t(`o_${o.is}`) : x.soon ? t("soon") : x.p != null ? t("getP", { p: x.p }) : one ? t("turn") : t("get"), part = o.left && o.left < o.gib;
+    return `<article class="slab offer${x.asked ? " coming" : ""}"><div class="go"><h2>${esc(pretty(id))}</h2><p class="is">${esc(is)}</p><p class="can">${esc([t(o.video ? "vid" : "img"), t("ctx", { n: size(o.context) })].join(lang === "ar" ? "، " : lang === "zh" ? "，" : ", "))}</p>`
+      + (x.asked && x.bad ? `<p class="why">${esc(x.bad)}</p>` : broke[id] ? `<p class="why">${esc(broke[id])}</p>` : "") + `</div>`
+      + (x.asked ? x.soon ? "" : `<button type="button" class="take halt" data-halt="${esc(id)}">${esc(t("halt"))}</button>` : o.short ? `<p class="short">${esc(t("short", { n: num(o.short) }))}</p>` : `<button type="button" class="take" data-get="${esc(id)}">${esc(t(part ? "goOn" : "take", { n: num(part ? o.left : o.gib) }))}</button>`)
+      + (x.asked && x.p != null ? `<div class="fill"><i style="width:${x.p}%"></i></div>` : "") + `</article>`;
+  }).join("");
+}
+function take(id, on) { taking[id] = { on, at: performance.now() }; delete broke[id]; Promise.resolve(src.get(on ? { model: id } : { model: id, stop: true })).catch(e => { delete taking[id]; broke[id] = e.message; paint(); }); paint(); }
+let bare = false;                                    // no model yet, only some to download: the conversation's place says what to do
 function paint() {
   const c = cur(), L = M && M.live || {}, now = mains().find(onCard), pct = L.load && Number.isFinite(L.load.percent) ? L.load.percent : null;
   const pair = c && twinOf(c); document.body.classList.toggle("hot", !!pair && hot); document.body.classList.toggle("dark", !now);
+  const nothing = !!M && (M.startup || {}).state === "waiting"; if (nothing !== bare) { bare = nothing; document.body.classList.toggle("bare", bare); hint(); }
   const gone = Object.entries(M && M.shelf || {}).filter(([, s]) => s.no).map(([id, s]) => `<article class="slab soon"><div class="go"><h2>${esc(pretty(id))}</h2><p class="is">${esc(t(`no_${s.no[0]}`, { n: s.no[1] }))}</p></div></article>`).join("");
   let named = false; const also = found => found && !named ? (named = true, `<p class="also">${esc(t("found"))}</p>`) : "";
   const html = mains().map(m => {
@@ -266,9 +285,9 @@ function paint() {
       + (box.set ? `<button type="button" class="gear" data-set="${esc(m.id)}" aria-pressed="${!!draft && draft.id === m.id}" aria-label="${esc(t("set"))}" title="${esc(t("set"))}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5h7M14.5 6.5H17M3 13.5h2.5M10 13.5h7"/><circle cx="12.2" cy="6.5" r="2.2"/><circle cx="7.7" cy="13.5" r="2.2"/></svg></button>` : "")
       + (w && c && c.id === m.id ? `<div class="sides" role="radiogroup" aria-label="${esc(pretty(m.id))}"><button type="button" role="radio" data-side="0" aria-checked="${!hot}">${esc(t("cen"))}</button><button type="button" role="radio" data-side="1" aria-checked="${hot}">${esc(t("unc"))}</button></div>` : "")
       + (ld ? `<div class="fill"><i style="width:${pct == null ? 12 : pct}%"></i></div>` : "") + `</article>`;
-  }).join("") + soon().map(x => `<article class="slab soon"><div class="go"><h2>${esc(pretty(x.id))}</h2><p class="is">${esc(x.is)}</p></div>${x.p == null ? "" : `<div class="fill"><i style="width:${x.p}%"></i></div>`}</article>`).join("") + (gone ? also(true) + gone : "");
+  }).join("") + soon().map(x => `<article class="slab soon"><div class="go"><h2>${esc(pretty(x.id))}</h2><p class="is">${esc(x.is)}</p></div>${x.p == null ? "" : `<div class="fill"><i style="width:${x.p}%"></i></div>`}</article>`).join("") + toTake() + (gone ? also(true) + gone : "");
   if (html !== drawn) {
-    const f = document.activeElement && document.activeElement.closest("#models") ? document.activeElement : null, sel = f && (f.dataset.k ? `[data-k="${f.dataset.k}"]` : f.dataset.set ? `[data-set="${CSS.escape(f.dataset.set)}"]` : f.dataset.go ? `[data-go="${CSS.escape(f.dataset.go)}"]` : `[data-side="${f.dataset.side}"]`);
+    const f = document.activeElement && document.activeElement.closest("#models") ? document.activeElement : null, sel = f && (f.dataset.k ? `[data-k="${f.dataset.k}"]` : f.dataset.set ? `[data-set="${CSS.escape(f.dataset.set)}"]` : f.dataset.go ? `[data-go="${CSS.escape(f.dataset.go)}"]` : f.dataset.get || f.dataset.halt ? `:is([data-get="${CSS.escape(f.dataset.get || f.dataset.halt)}"], [data-halt="${CSS.escape(f.dataset.get || f.dataset.halt)}"])` : `[data-side="${f.dataset.side}"]`);
     const box = $("#models"), sx = box.scrollLeft, sy = box.scrollTop; box.innerHTML = html; drawn = html; box.scrollLeft = sx; box.scrollTop = sy; edges();
     if (c && c.id !== centred && box.scrollHeight > box.clientHeight + 1 && box.scrollWidth <= box.clientWidth) { centred = c.id; const e = box.querySelector(`[data-m="${CSS.escape(c.id)}"]`); box.scrollTo({ top: e.offsetTop - box.offsetTop - (box.clientHeight - e.offsetHeight) / 2, behavior: still ? "auto" : "smooth" }); }
     if (c && c.id !== centred && box.scrollWidth > box.clientWidth) { centred = c.id; const e = box.querySelector(`[data-m="${CSS.escape(c.id)}"]`); box.scrollTo({ left: e.offsetLeft - box.offsetLeft - (box.clientWidth - e.offsetWidth) / 2, behavior: still ? "auto" : "smooth" }); }
@@ -277,15 +296,16 @@ function paint() {
   tune();
   const g = M && M.hardware && (M.hardware.gpus || [])[0], ld = mains().find(loading);
   const put = (s, v) => { const e = $(s); if (e.textContent !== v) e.textContent = v; };
-  put("#now", draft ? pretty(draft.id) : ld ? pretty(ld.id) : now ? pretty(now.id) : M ? t("none") : "");
-  put("#fact", draft && takes(draft.id, draft) != null ? `${t("takes", { n: num(takes(draft.id, draft), takes(draft.id, draft) < 10 ? 1 : 0) })}\n${t("legend")}` : ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : M ? t("pick") : "");
+  put("#now", draft ? pretty(draft.id) : ld ? pretty(ld.id) : now ? pretty(now.id) : bare && coming1 ? pretty(coming1.id) : M ? t("none") : "");
+  put("#fact", draft && takes(draft.id, draft) != null ? `${t("takes", { n: num(takes(draft.id, draft), takes(draft.id, draft) < 10 ? 1 : 0) })}\n${t("legend")}` : ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : bare ? coming1 ? t("getP", { p: coming1.p }) : t("firstPick") : M ? t("pick") : "");
   put("#speednote", L.queued ? t("queue", { n: L.queued }) : L.slots && L.slots.active > 1 ? t("many", { n: L.slots.active }) : L.state === "reading" ? t("reading") : "");
   document.querySelector(".pic").classList.toggle("no", !!c && !((c.architecture || {}).input_modalities || []).includes("image"));
 }
 function edges() { const b = $("#models"), room = b.scrollHeight - b.clientHeight; b.classList.toggle("above", room > 1 && b.scrollTop > 4); b.classList.toggle("below", room > 1 && b.scrollTop < room - 4); }      // the list goes on up or down: it fades there
 $("#models").onscroll = edges;
 $("#models").onclick = e => { const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.set) openTune(b.dataset.set);
+  if (b.dataset.get || b.dataset.halt) take(b.dataset.get || b.dataset.halt, !!b.dataset.get);
+  else if (b.dataset.set) openTune(b.dataset.set);
   else if (b.dataset.side) side(b.dataset.side === "1"); else choose(mains().find(m => m.id === b.dataset.go)); };
 
 $("#lesson").onclick = $("#tune").onclick = e => { const b = e.target.closest("button"); if (!b || !draft) return; const k = b.dataset.k; if (k === "why") { e.preventDefault && e.preventDefault(); teach(b.dataset.v); } else if (k === "learnt") teach(null); else if (k === "shut") { draft = null; paint(); } else if (k === "apply") settle(false); else if (k === "reset") settle(true); else turnTo(k, b.dataset.v); };
@@ -313,7 +333,7 @@ const md = s => {
 function hint() {
   if (talk.length && !locked) return;
   $("#log").innerHTML = locked ? `<form class="hint" id="key"><p>${esc(t("key"))}</p><input type="password" autocomplete="off" aria-label="${esc(t("keyHint"))}" placeholder="${esc(t("keyHint"))}"><button>${esc(t("keyGo"))}</button>${refused ? `<p class="bad" role="alert">${esc(t("keyBad"))}</p>` : ""}</form>`
-    : `<div class="hint">${esc(t("hint"))}${["try1", "try2", "try3"].map(k => `<button type="button">${esc(t(k))}</button>`).join("")}</div>`;
+    : bare ? `<div class="hint">${esc(t("first"))}</div>` : `<div class="hint">${esc(t("hint"))}${["try1", "try2", "try3"].map(k => `<button type="button">${esc(t(k))}</button>`).join("")}</div>`;
   if (locked) { $("#key").onsubmit = e => { e.preventDefault(); const v = $("#key input").value.trim(); if (v) locked(v); }; $("#key input").focus(); }
 }
 $("#log").onclick = e => { const b = e.target.closest("div.hint button"); if (b) { $("#text").value = b.textContent; $("#ask").requestSubmit(); } };
