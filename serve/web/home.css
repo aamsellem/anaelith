@@ -49,6 +49,15 @@ main { position: relative; flex: 1; min-height: 0; display: grid; gap: 0 44px; p
 .slab h2, .slab .why { overflow-wrap: anywhere; }
 .slab .why { margin-top: 5px; color: #FFC9A3; font-size: 14.5px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .also { margin: 8px 4px 0; color: var(--mist); font-size: 14.5px; line-height: 1.35; }
+.slab.can-set h2 { padding-inline-end: 30px; }
+.gear { position: absolute; top: 9px; inset-inline-end: 10px; padding: 7px; border-radius: 9px; line-height: 0; color: var(--mist); } .gear:hover, .gear[aria-expanded="true"] { color: var(--white); background: rgba(190, 222, 226, .09); }
+.gear svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.set { margin: 0 14px 14px; padding: 12px 14px; border-radius: 11px; background: rgba(9, 16, 19, .5); font-size: 14.5px; } .set label { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 34px; cursor: pointer; }
+.set select { font: inherit; color: var(--white); background: rgba(190, 222, 226, .08); border: 1px solid var(--edge); border-radius: 8px; padding: 5px 8px; max-width: 150px; } .set option { color: #EFF6F6; background: #1A272C; }
+.set input { appearance: none; flex: none; width: 38px; height: 22px; border-radius: 11px; background: rgba(190, 222, 226, .16); position: relative; cursor: pointer; transition: background .25s; } .set input::before { content: ""; position: absolute; top: 3px; inset-inline-start: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--white); transition: inset-inline-start .25s; }
+.set input:checked { background: rgb(var(--lit) / .75); } .set input:checked::before { inset-inline-start: 19px; }
+.set p { margin-top: 6px; color: var(--mist); line-height: 1.35; } .set .do { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 10px; } .set .do button { padding: 7px 12px; border-radius: 9px; color: var(--mist); } .set .do button:hover { color: var(--white); }
+.set .do .ok { font-weight: 500; color: #0C1417; background: rgb(var(--lit)); } .set .do .ok:hover { color: #0C1417; filter: brightness(1.1); } .set .do .ok:disabled { opacity: .35; cursor: default; filter: none; }
 .slab.soon { opacity: .72; } .slab.soon:hover { border-color: var(--edge); }
 
 /* the graphics card, where one model at a time comes to life */

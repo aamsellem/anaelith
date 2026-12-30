@@ -23,7 +23,7 @@ from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.session_dates import session_date_kw
-from serve.startup import RETRY_AFTER_S, card_once, current_row
+from serve.startup import RETRY_AFTER_S, card_once, choose_settings, current_row
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
@@ -77,6 +77,7 @@ OWN_PAGE_ROUTES = {
     "/models/load": "the model can be loaded or unloaded",
     "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
+    "/api/model-settings": "a model's settings can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
@@ -109,7 +110,7 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 WEB_PATHS = frozenset({
     "", "/console", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
-    "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/pricing", "/api/totals-reset", "/api/model-settings", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
@@ -706,6 +707,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         result = "loaded"
                     build = router.build()
                     self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
+                    return
+                if path == "/api/model-settings":
+                    done = choose_settings(req)
+                    self._json(202 if done else 404, {"status": "restarting", **done} if done else {"error": {"message": "model not found"}})
                     return
                 if path in ("/api/pricing", "/api/totals-reset"):
                     # A model change since the dialog opened must not redirect an edit to another account.

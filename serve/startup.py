@@ -50,6 +50,42 @@ def shelf() -> dict[str, dict]:
         return {}
 
 
+def choose_settings(req: dict) -> dict | None:
+    """The home page's settings of one model, kept in the JSON file BASALT_CHOICES names for the starter of the server, which starts it again with them:
+    {"model": NAME, "context": TOKENS, "pictures": BOOL}, or {"model": NAME, "reset": true} for the app's own. None without the file or such a model."""
+    path, name = os.environ.get("BASALT_CHOICES"), req.get("model")
+    known = shelf().get(name, {}).get("set") if isinstance(name, str) else None
+    if not path or not known:
+        return None
+    if extra := set(req) - {"model", "context", "pictures", "reset"}:
+        raise ValueError(f"{sorted(extra)[0]}: not a setting; context, pictures and reset are")
+    context, pictures = req.get("context", known["context"]), req.get("pictures", known["pictures"])
+    if type(context) is not int or not 4096 <= context <= known["max"]:
+        raise ValueError(f"context: a whole number from 4096 to {known['max']}")
+    if type(pictures) is not bool:
+        raise ValueError("pictures: true or false")
+    if pictures and not known["sees"]:
+        raise ValueError("pictures: this model reads none")
+    with CHOICES_LOCK:
+        try:
+            with open(path, encoding="utf-8") as f:
+                kept = json.load(f)
+        except (OSError, ValueError):
+            kept = {}
+        kept.pop(name, None)
+        usual = {"context": known["usual"], "pictures": known["usual_pictures"]}
+        if not req.get("reset") and {"context": context, "pictures": pictures} != usual:
+            kept[name] = {"context": context, "pictures": pictures}
+        kept["last"] = name
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        os.replace(path + ".tmp", path)
+    return {"model": name, **kept.get(name, usual)}
+
+
+CHOICES_LOCK = threading.Lock()
+
+
 def current_name() -> str | None:
     """The extra name BASALT_CURRENT_NAME gives to the model on the card, whichever it is: a request under it never switches models."""
     return os.environ.get("BASALT_CURRENT_NAME") or None

@@ -18,7 +18,7 @@ for (const [l, w] of Object.entries(words)) {
   assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
   for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
 }
-const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big"));
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off"));
 assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
 
 // the page
@@ -65,6 +65,15 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
     assert.ok(!/data-go="(Half|New)"/.test(f.html()), "one that cannot run is no button");
     f.ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: { message: "out of memory" } }) });
     f.$("#models").onclick(click({ go: "Hy4.1-flash-NVFP4" })); await tick(); assert.match(f.html(), /did not load.*out of memory/s); }
+
+  // the settings: opened from a slab without loading it, kept while the state goes on, sent with what was picked
+  { const f = boot(), set = { context: 262144, usual: 262144, max: 1048576, pictures: true, usual_pictures: true, sees: true }, s = { models: [model("Muse-Glimmer-1.5", { status: { value: "loaded" } }), model("Hy4.1-flash-NVFP4")], live: { state: "idle", slots: { active: 0 } }, shelf: { "Hy4.1-flash-NVFP4": { gib: 88, ssd_gib: 0, set } } };
+    await f.state(s); assert.equal(f.html().split('class="gear"').length, 2); f.$("#models").onclick(click({ set: "Hy4.1-flash-NVFP4" }));
+    assert.match(f.html(), /<option value="262144" selected>256K \(usual\)/); assert.match(f.html(), /1M<\/option>/); assert.match(f.html(), /data-k="apply" disabled/); assert.ok(!f.calls.some(c => c.url === "v1/load"));
+    f.$("#models").onchange({ target: { dataset: { k: "context" }, value: "65536" } }); f.$("#models").onchange({ target: { dataset: { k: "pictures" }, checked: false } });
+    await f.state(s); assert.match(f.html(), /value="65536" selected/); assert.doesNotMatch(f.html(), /data-k="apply" disabled/);
+    f.$("#models").onclick(click({ k: "apply" })); await tick(); const c = f.calls.find(c => c.url === "api/model-settings");
+    assert.deepEqual(JSON.parse(c.body), { model: "Hy4.1-flash-NVFP4", context: 65536, pictures: false }); assert.doesNotMatch(f.html(), /class="set"/); assert.match(f.html(), /slab can-set ld/); }
 
   // the switch changes the name a question goes to, with no load
   b.$("#models").onclick(click({ side: "1" }));
