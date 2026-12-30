@@ -729,8 +729,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
                 if path == "/api/model-settings":
-                    done = choose_settings(req)
-                    self._json(202 if done else 404, {"status": "restarting", **done} if done else {"error": {"message": "model not found"}})
+                    svc = router.service_for(req["model"]) if isinstance(req.get("model"), str) else None
+                    row = base_of(svc).model_entry() if svc is not None else {}
+                    done = choose_settings(req, {"kv": (row.get("kv") or {}).get("supported"), "effort": (row.get("reasoning") or {}).get("supported_efforts")})
+                    if not done:
+                        self._json(404, {"error": {"message": "model not found"}})
+                        return
+                    if svc is not None:                      # a request that names none has these from now on, whether the server starts again or not
+                        router.request_defaults(base_of(svc), done.get("effort"), done.get("temperature"))
+                    self._json(200 if done["live"] else 202, {"status": "changed" if done["live"] else "restarting", **done})
                     return
                 if path in ("/api/pricing", "/api/totals-reset"):
                     # A model change since the dialog opened must not redirect an edit to another account.

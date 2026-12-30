@@ -250,6 +250,12 @@ class Router(RouterQueue, RouterStatus):
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
+    def request_defaults(self, svc, effort: str | None, temperature: float | None) -> None:
+        """What a request to `svc`, or to an adapter entry on it, gets when it names no effort or temperature; None: the model's own."""
+        for one in [s for s in [*self.services, *self.adapted] if base_of(s) is svc]:
+            one.reasoning_effort = effort
+            one.sampling_defaults = {k: v for k, v in {**(one.sampling_defaults or {}), "temperature": getattr(svc, "own_temperature", None) if temperature is None else temperature}.items() if v is not None}
+
     def models(self) -> list[dict]:
         """The rows listed by id. Pending and refused rows come from the config."""
         if self.registry is not None:

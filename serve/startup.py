@@ -50,22 +50,48 @@ def shelf() -> dict[str, dict]:
         return {}
 
 
-def choose_settings(req: dict) -> dict | None:
+LIVE_SETTINGS = ("effort", "temperature")      # what a request that names none gets: changed without a restart
+
+
+def _setting(key: str, value, known: dict, offers: dict):
+    """One of the page's settings as it is kept, or ValueError with what it can be."""
+    if value is None and known["usual"].get(key) is None:       # the model's own
+        return None
+    if key == "context":
+        if type(value) is not int or not 4096 <= value <= known["max"]:
+            raise ValueError(f"context: a whole number from 4096 to {known['max']}")
+    elif key == "pictures":
+        if type(value) is not bool:
+            raise ValueError("pictures: true or false")
+        if value and not known["sees"]:
+            raise ValueError("pictures: this model reads none")
+    elif key == "slots":
+        if type(value) is not int or not 1 <= value <= (16 if known["slots"] else 1):
+            raise ValueError(f"slots: a whole number from 1 to {16 if known['slots'] else 1}")
+    elif key == "cache_mib":
+        if not known["cache"] or type(value) is not int or not 0 <= value <= 32768:
+            raise ValueError("cache_mib: a whole number from 0 to 32768" if known["cache"] else "cache_mib: not a setting of this model")
+    elif key == "temperature":
+        if type(value) not in (int, float) or not 0 <= value <= 2:
+            raise ValueError("temperature: a number from 0 to 2, or null for the model's own")
+    elif value not in (offers.get(key) or ()):
+        raise ValueError(f"{key}: one of {', '.join(offers.get(key) or ['nothing: not a setting of this model'])}")
+    return value
+
+
+def choose_settings(req: dict, offers: dict | None = None) -> dict | None:
     """The home page's settings of one model, kept in the JSON file BASALT_CHOICES names for the starter of the server, which starts it again with them:
-    {"model": NAME, "context": TOKENS, "pictures": BOOL}, or {"model": NAME, "reset": true} for the app's own. None without the file or such a model."""
+    {"model": NAME, "context": TOKENS, "pictures": BOOL, "kv": FORMAT, "slots": N, "effort": LEVEL, "temperature": T, "cache_mib": MIB}, each as it is when
+    left out, or {"model": NAME, "reset": true} for the app's own. `offers`: the "kv" formats and "effort" levels the model takes. The answer has "live": true
+    when only what a request can name changed, so nothing has to start again. None without the file or such a model."""
     path, name = os.environ.get("BASALT_CHOICES"), req.get("model")
     known = shelf().get(name, {}).get("set") if isinstance(name, str) else None
     if not path or not known:
         return None
-    if extra := set(req) - {"model", "context", "pictures", "reset"}:
-        raise ValueError(f"{sorted(extra)[0]}: not a setting; context, pictures and reset are")
-    context, pictures = req.get("context", known["context"]), req.get("pictures", known["pictures"])
-    if type(context) is not int or not 4096 <= context <= known["max"]:
-        raise ValueError(f"context: a whole number from 4096 to {known['max']}")
-    if type(pictures) is not bool:
-        raise ValueError("pictures: true or false")
-    if pictures and not known["sees"]:
-        raise ValueError("pictures: this model reads none")
+    now, usual = known["now"], known["usual"]
+    if extra := set(req) - {"model", "reset", *usual}:
+        raise ValueError(f"{sorted(extra)[0]}: not a setting; {', '.join(usual)} and reset are")
+    asked = dict(usual) if req.get("reset") else {k: _setting(k, req[k], known, offers or {}) if k in req else now.get(k) for k in usual}
     with CHOICES_LOCK:
         try:
             with open(path, encoding="utf-8") as f:
@@ -73,14 +99,13 @@ def choose_settings(req: dict) -> dict | None:
         except (OSError, ValueError):
             kept = {}
         kept.pop(name, None)
-        usual = {"context": known["usual"], "pictures": known["usual_pictures"]}
-        if not req.get("reset") and {"context": context, "pictures": pictures} != usual:
-            kept[name] = {"context": context, "pictures": pictures}
+        if own := {k: v for k, v in asked.items() if v != usual[k]}:
+            kept[name] = own
         kept["last"] = name
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(kept, f)
         os.replace(path + ".tmp", path)
-    return {"model": name, **kept.get(name, usual)}
+    return {"model": name, **asked, "live": all(asked[k] == now.get(k) for k in usual if k not in LIVE_SETTINGS)}
 
 
 CHOICES_LOCK = threading.Lock()

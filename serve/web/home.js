@@ -16,7 +16,7 @@ const t = (k, p = {}) => WORDS[lang][k].replace(/\{(\w)\}/g, (_, x) => p[x]);
 const num = (v, d = 0) => v.toLocaleString(lang === "ar" ? "ar-u-nu-latn" : lang, { minimumFractionDigits: d, maximumFractionDigits: d });
 
 /* ---- the state, live or played ---- */
-let draft = null, applying = 0;                      // the settings open on a slab: { id, context, pictures }; when some were sent: the server starts again
+let draft = null, applying = 0;                      // the settings being made: { id, and each of KEYS }; when some were sent: the server starts again
 const broke = {};                                    // the last load of a model that failed: { id: why }
 let M = null, pick = "", hot = mem.get("anaelith.uncensored") === "1", want = null;      // want: { id, at } a load asked for
 const rows = () => (M && M.models) || [];
@@ -70,7 +70,7 @@ const live = {
           buf += dec.decode(value, { stream: true });
           let i; while ((i = buf.indexOf("\n\n")) >= 0) { const ev = buf.slice(0, i); buf = buf.slice(i + 2); const d = ev.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trim()).join(""); if (d.startsWith("{")) receive(JSON.parse(d)); }
         }
-      } catch (_) { note(t(performance.now() - applying < 60000 && applying ? "applying" : "off")); await new Promise(r => setTimeout(r, 2000)); }
+      } catch (_) { if (want) want.again = false; note(t(performance.now() - applying < 60000 && applying ? "applying" : "off")); await new Promise(r => setTimeout(r, 2000)); }
     }
   },
   load(id) { fetch("v1/load", { method: "POST", headers: head(), body: JSON.stringify({ model: id }) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }).catch(e => { want = null; broke[id] = e.message; note(e.message); paint(); }); },
@@ -90,18 +90,69 @@ const src = window.ANAELITH_PLAYED ? window.ANAELITH_PLAYED({ receive, marks, on
 
 /* ---- the models and the card ---- */
 let drawn = "", centred = "";
-/* a model's settings, open on its slab: how much it remembers and whether it sees pictures; they are kept, and the server starts again with them */
-const size = n => n >= 1048576 ? `${n / 1048576}M` : `${Math.round(n / 1024)}K`, SIZES = [16384, 32768, 65536, 131072, 262144, 524288, 1048576];
-function panel(id) {
-  const s = shelf(id).set; if (!s || !draft || draft.id !== id) return "";
-  const all = [...new Set([...SIZES.filter(n => n <= s.max), s.usual, s.context])].sort((a, b) => a - b), same = draft.context === s.context && draft.pictures === s.pictures, usual = s.context === s.usual && s.pictures === s.usual_pictures;
-  return `<div class="set"><label><span>${esc(t("setCtx"))}</span><select data-k="context">${all.map(n => `<option value="${n}"${n === draft.context ? " selected" : ""}>${size(n)}${n === s.usual ? ` ${esc(t("setUsual"))}` : ""}</option>`).join("")}</select></label>`
-    + (s.sees ? `<label><span>${esc(t("setPics"))}</span><input type="checkbox" role="switch" data-k="pictures"${draft.pictures ? " checked" : ""}></label>` : "")
-    + `<p>${esc(t("setNote"))}</p><div class="do">${usual ? "" : `<button type="button" data-k="reset">${esc(t("setReset"))}</button>`}<button type="button" class="ok" data-k="apply"${same ? " disabled" : ""}>${esc(t("setApply"))}</button></div></div>`;
+/* a model's settings, in the conversation's place while they are open; the arena shows what they take of the card: the model's blocks, then the context's */
+const size = n => n >= 1048576 ? `${n / 1048576}M` : `${Math.round(n / 1024)}K`, SIZES = [16384, 32768, 65536, 131072, 262144, 524288, 1048576], KEYS = ["context", "pictures", "kv", "slots", "effort", "temperature", "cache_mib"];
+const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"], FINE = { fp16: "kvFine", int8: "kvEven", fp8: "kvEven", nvfp4: "kvTight" };
+const rowOf = id => rows().find(m => m.id === id) || {}, same = (a, b) => KEYS.every(k => (a[k] ?? null) === (b[k] ?? null));
+function offers(id) {                                // what this model takes: the engine's own lists, in the page's order
+  const s = shelf(id).set, r = rowOf(id), kv = (r.kv || {}).supported || [], own = s.usual.kv || (r.kv || {}).default, even = ["int8", "fp8"].includes(own) ? own : ["int8", "fp8"].find(k => kv.includes(k));
+  return { sizes: [...new Set([...SIZES.filter(n => n <= s.max), s.usual.context, s.now.context])].sort((a, b) => a - b), kv: ["fp16", even, "nvfp4"].filter(k => k && kv.includes(k)), own,
+    effort: ((r.reasoning || {}).supported_efforts || []).slice().sort((a, b) => LEVELS.indexOf(a) - LEVELS.indexOf(b)), ownEffort: s.usual.effort || (r.reasoning || {}).default_effort };
 }
-function settle(body) {
-  const id = draft.id; draft = null; pick = id; delete broke[id]; applying = performance.now(); want = { id, at: applying, again: true };
-  Promise.resolve(src.set && src.set(body)).catch(e => { want = null; applying = 0; broke[id] = e.message; paint(); }); paint();
+function kits(id) {                                  // three ready-made choices
+  const s = shelf(id).set, o = offers(id), least = o.effort.find(e => e !== "none");
+  return { fast: { ...s.usual, context: Math.min(65536, s.max), slots: 1, ...(least ? { effort: least } : {}) }, usual: { ...s.usual }, long: { ...s.usual, context: s.max, slots: 1, ...(o.kv.includes("nvfp4") ? { kv: "nvfp4" } : {}) } };
+}
+function takes(id, d) {                              // GB of the card a full context takes with these settings; null when it is not known
+  const s = shelf(id).set, k = s.kib[d.kv || offers(id).own], n = s.resident ? Math.min(d.context, s.resident) : d.context; return k ? k * n / 1048576 : null;
+}
+const CARD = 23.9;
+function planned() {                                 // the arena's share where the context begins, while the settings are open
+  if (!draft) return null; const g = takes(draft.id, draft), box = shelf(draft.id); if (g == null) return null;
+  const full = box.dense ? Math.min(CARD, box.gib + g) : CARD; return { part: Math.max(.08, (full - Math.min(g, CARD * .8)) / CARD), fill: full / CARD };
+}
+const NAMES = { kv: "setKv", effort: "setEffort", temperature: "setTemp", slots: "setSlots", cache_mib: "setCache" }, seg = (k, list, on) => `<div class="seg" role="radiogroup" aria-label="${esc(t(NAMES[k]))}">${list.map(([v, text]) => `<button type="button" role="radio" data-k="${k}" data-v="${esc(String(v))}" aria-checked="${v === on}">${esc(text)}</button>`).join("")}</div>`;
+const line = (k, body, note) => `<div class="line"><p class="name">${esc(t(k))}</p>${body}${note ? `<p class="more">${esc(note)}</p>` : ""}</div>`;
+let tuned = "";
+function tune() {
+  const box = $("#tune"), s = draft && shelf(draft.id).set; if (draft && !s) draft = null;
+  document.body.classList.toggle("tuning", !!draft); box.hidden = !draft; if (!draft) { tuned = ""; return; }
+  const id = draft.id, o = offers(id), k = kits(id), g = takes(id, draft), at = o.sizes.indexOf(draft.context), temp = draft.temperature ?? null, live = KEYS.every(x => x === "effort" || x === "temperature" || (draft[x] ?? null) === (s.now[x] ?? null)) && onCard(rowOf(id));
+  const slots = [1, 2, 4, 8].concat([1, 2, 4, 8].includes(draft.slots) ? [] : [draft.slots]), cache = [...new Set([0, 4096, 8192, 16384, s.usual.cache_mib, draft.cache_mib])].sort((a, b) => a - b), temps = [[.3, t("calm")], [s.usual.temperature ?? null, t("asIs")], [1.3, t("bold")]];
+  const html = `<div class="top"><h2>${esc(pretty(id))}</h2><button type="button" class="shut" data-k="shut" aria-label="${esc(t("close"))}" title="${esc(t("close"))}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg></button></div><div class="body">`
+    + `<div class="kits">${["fast", "usual", "long"].map(x => `<button type="button" data-k="kit" data-v="${x}" aria-pressed="${same(k[x], draft)}"><b>${esc(t(`kit_${x}`))}</b><span>${esc(t(`kit_${x}_is`))}</span></button>`).join("")}</div>`
+    + `<div class="line ctx"><p class="name">${esc(t("setCtx"))}</p><p class="big">${size(draft.context)}</p><p class="more">${esc(t("pages", { n: num(Number((draft.context / 400).toPrecision(2))) }))}</p>`
+    + `<input type="range" data-k="context" min="0" max="${o.sizes.length - 1}" step="1" value="${at}" style="--at:${o.sizes.length > 1 ? at / (o.sizes.length - 1) : 1}" aria-label="${esc(t("setCtx"))}" aria-valuetext="${size(draft.context)}"><div class="ticks" aria-hidden="true">${o.sizes.map((n, i) => `<i${i === at ? ' class="on"' : n === s.usual.context ? ' class="own"' : ""}>${size(n)}</i>`).join("")}</div>`
+    + (g == null ? "" : `<p class="room"><i class="bar" style="--m:${planned().part};--f:${planned().fill}"></i>${esc(t("takes", { n: num(g, g < 10 ? 1 : 0) }))}</p>`) + `</div>`
+    + (o.kv.length > 1 ? line("setKv", seg("kv", o.kv.map(v => [v, t(FINE[v])]), draft.kv || o.own), t("kvNote")) : "")
+    + (o.effort.length > 1 ? line("setEffort", seg("effort", o.effort.map(v => [v, t(`e_${v}`)]), draft.effort || o.ownEffort)) : "")
+    + line("setTemp", seg("temperature", temps, temp))
+    + (s.slots ? line("setSlots", seg("slots", slots.map(n => [n, String(n)]), draft.slots), draft.slots > 1 ? t("slotsNote") : t("slotOne")) : "")
+    + (s.cache ? line("setCache", seg("cache_mib", cache.map(n => [n, n ? t("size", { n: num(n / 1024) }) : t("none0")]), draft.cache_mib), t("cacheNote")) : "")
+    + (s.sees ? `<label class="line flip"><span class="name">${esc(t("setPics"))}</span><input type="checkbox" role="switch" data-k="pictures"${draft.pictures ? " checked" : ""}></label>` : "")
+    + `</div><div class="do"><p>${esc(same(s.now, draft) ? "" : t(live ? "liveNote" : "setNote"))}</p>${same(s.now, s.usual) ? "" : `<button type="button" data-k="reset">${esc(t("setReset"))}</button>`}<button type="button" class="ok" data-k="apply"${same(s.now, draft) && onCard(rowOf(id)) ? " disabled" : ""}>${esc(t(live ? "setKeep" : "setApply"))}</button></div>`;
+  if (html === tuned) return; tuned = html;
+  const f = document.activeElement && document.activeElement.closest("#tune") ? document.activeElement : null, sel = f && f.dataset.k && `[data-k="${f.dataset.k}"]${f.dataset.v ? `[data-v="${CSS.escape(f.dataset.v)}"]` : ""}`, was = box.querySelector(".body"), y = was ? was.scrollTop : 0;
+  if (f && f.type === "range" && f.dataset.held) {   // under the finger: its own element stays, the words around it change
+    const n = document.createElement("div"); n.innerHTML = html; for (const q of [".big", ".ctx .more", ".ticks", ".room", ".kits", ".do"]) { const a = box.querySelector(q), b = n.querySelector(q); if (a && b) a.replaceWith(b); } f.style.setProperty("--at", o.sizes.length > 1 ? at / (o.sizes.length - 1) : 1); return;
+  }
+  box.innerHTML = html; const now = box.querySelector(".body"); if (now) now.scrollTop = y; if (sel) { const e = box.querySelector(sel); if (e) e.focus(); }
+}
+function openTune(id) { const s = shelf(id).set; draft = draft && draft.id === id || !s ? null : { id, ...s.now }; paint(); if (draft) { const e = $("#tune").querySelector(".shut"); if (e && e.focus) e.focus(); } }
+function turnTo(k, v) {
+  const s = shelf(draft.id).set, o = offers(draft.id);
+  if (k === "kit") Object.assign(draft, kits(draft.id)[v]);
+  else if (k === "context") draft.context = o.sizes[+v]; else if (k === "slots" || k === "cache_mib") draft[k] = +v; else if (k === "temperature") draft.temperature = v === "null" ? null : +v;
+  else if (k === "kv") draft.kv = v === o.own ? s.usual.kv : v; else if (k === "effort") draft.effort = v === o.ownEffort ? s.usual.effort : v; else draft[k] = v;
+  paint();
+}
+function settle(reset) {
+  const { id, ...d } = draft, s = shelf(id).set, body = reset ? { model: id, reset: true } : { model: id, ...Object.fromEntries(KEYS.filter(k => (d[k] ?? null) !== (s.now[k] ?? null)).map(k => [k, d[k] ?? null])) };
+  const to = reset ? s.usual : d, live = KEYS.every(x => x === "effort" || x === "temperature" || (to[x] ?? null) === (s.now[x] ?? null));
+  draft = null; pick = id; delete broke[id];
+  if (live && !reset && same(s.now, d)) { choose(rowOf(id)); return; }                                 // nothing changed: just load it
+  if (!live) { applying = performance.now(); want = { id, at: applying, again: true }; }
+  Promise.resolve(src.set && src.set(body)).then(() => { if (live && !onCard(rowOf(id))) choose(rowOf(id)); }).catch(e => { want = null; applying = 0; broke[id] = e.message; paint(); }); paint();
 }
 /* the models on their way: the server says why each is not served yet, {name: reason}; one that is off is not shown, a censored and uncensored pair is one */
 function soon() {
@@ -122,7 +173,7 @@ function paint() {
     return also(box.found) + `<article class="slab${box.set ? " can-set" : ""}${on ? " on" : ""}${ld ? " ld" : ""}" data-m="${esc(m.id)}"><button type="button" class="go" data-go="${esc(m.id)}"${on ? ' aria-current="true"' : ""}><h2>${esc(pretty(m.id))}</h2><p class="is">${esc(why ? t("broke") : is)}</p>`
       + `<p class="can">${esc([ins.includes("video") ? t("vid") : ins.includes("image") ? t("img") : "", k ? t("ctx", { n: k }) : "", box.gib ? t("size", { n: num(box.gib) }) : ""].filter(Boolean).join(lang === "ar" ? "، " : lang === "zh" ? "，" : ", "))}</p>`
       + (why ? `<p class="why">${esc(why)}</p>` : box.ssd_gib ? `<p class="why">${esc(t("ssd", { n: box.ssd_gib }))}</p>` : "") + `</button>`
-      + (box.set ? `<button type="button" class="gear" data-set="${esc(m.id)}" aria-expanded="${!!draft && draft.id === m.id}" aria-label="${esc(t("set"))}" title="${esc(t("set"))}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5h7M14.5 6.5H17M3 13.5h2.5M10 13.5h7"/><circle cx="12.2" cy="6.5" r="2.2"/><circle cx="7.7" cy="13.5" r="2.2"/></svg></button>` : "") + panel(m.id)
+      + (box.set ? `<button type="button" class="gear" data-set="${esc(m.id)}" aria-pressed="${!!draft && draft.id === m.id}" aria-label="${esc(t("set"))}" title="${esc(t("set"))}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5h7M14.5 6.5H17M3 13.5h2.5M10 13.5h7"/><circle cx="12.2" cy="6.5" r="2.2"/><circle cx="7.7" cy="13.5" r="2.2"/></svg></button>` : "")
       + (w && c && c.id === m.id ? `<div class="sides" role="radiogroup" aria-label="${esc(pretty(m.id))}"><button type="button" role="radio" data-side="0" aria-checked="${!hot}">${esc(t("cen"))}</button><button type="button" role="radio" data-side="1" aria-checked="${hot}">${esc(t("unc"))}</button></div>` : "")
       + (ld ? `<div class="fill"><i style="width:${pct == null ? 12 : pct}%"></i></div>` : "") + `</article>`;
   }).join("") + soon().map(x => `<article class="slab soon"><div class="go"><h2>${esc(pretty(x.id))}</h2><p class="is">${esc(x.is)}</p></div>${x.p == null ? "" : `<div class="fill"><i style="width:${x.p}%"></i></div>`}</article>`).join("") + (gone ? also(true) + gone : "");
@@ -133,21 +184,24 @@ function paint() {
     if (c && c.id !== centred && box.scrollWidth > box.clientWidth) { centred = c.id; const e = box.querySelector(`[data-m="${CSS.escape(c.id)}"]`); box.scrollTo({ left: e.offsetLeft - box.offsetLeft - (box.clientWidth - e.offsetWidth) / 2, behavior: still ? "auto" : "smooth" }); }
     if (sel) { const e = $("#models " + sel); if (e) e.focus(); }
   }
+  tune();
   const g = M && M.hardware && (M.hardware.gpus || [])[0], ld = mains().find(loading);
   const put = (s, v) => { const e = $(s); if (e.textContent !== v) e.textContent = v; };
-  put("#now", ld ? pretty(ld.id) : now ? pretty(now.id) : M ? t("none") : "");
-  put("#fact", ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : M ? t("pick") : "");
+  put("#now", draft ? pretty(draft.id) : ld ? pretty(ld.id) : now ? pretty(now.id) : M ? t("none") : "");
+  put("#fact", draft && takes(draft.id, draft) != null ? t("legend") : ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : M ? t("pick") : "");
   put("#speednote", L.queued ? t("queue", { n: L.queued }) : L.slots && L.slots.active > 1 ? t("many", { n: L.slots.active }) : L.state === "reading" ? t("reading") : "");
   document.querySelector(".pic").classList.toggle("no", !!c && !((c.architecture || {}).input_modalities || []).includes("image"));
 }
 function edges() { const b = $("#models"), room = b.scrollHeight - b.clientHeight; b.classList.toggle("above", room > 1 && b.scrollTop > 4); b.classList.toggle("below", room > 1 && b.scrollTop < room - 4); }      // the list goes on up or down: it fades there
 $("#models").onscroll = edges;
 $("#models").onclick = e => { const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.set) { const id = b.dataset.set, s = shelf(id).set; draft = draft && draft.id === id || !s ? null : { id, context: s.context, pictures: s.pictures }; paint(); }
-  else if (b.dataset.k === "apply") settle({ model: draft.id, context: draft.context, pictures: draft.pictures }); else if (b.dataset.k === "reset") settle({ model: draft.id, reset: true });
+  if (b.dataset.set) openTune(b.dataset.set);
   else if (b.dataset.side) side(b.dataset.side === "1"); else choose(mains().find(m => m.id === b.dataset.go)); };
 
-$("#models").onchange = e => { const k = e.target.dataset && e.target.dataset.k; if (!draft || !k) return; if (k === "context") draft.context = +e.target.value; else if (k === "pictures") draft.pictures = e.target.checked; paint(); };
+$("#tune").onclick = e => { const b = e.target.closest("button"); if (!b || !draft) return; const k = b.dataset.k; if (k === "shut") { draft = null; paint(); } else if (k === "apply") settle(false); else if (k === "reset") settle(true); else turnTo(k, b.dataset.v); };
+$("#tune").oninput = e => { const x = e.target; if (!draft || !x.dataset) return; if (x.dataset.k === "context") { x.dataset.held = 1; turnTo("context", x.value); } else if (x.dataset.k === "pictures") { draft.pictures = x.checked; paint(); } };
+$("#tune").onchange = e => { if (e.target.dataset) delete e.target.dataset.held; };
+$("#tune").onkeydown = e => { if (e.key === "Escape") { draft = null; paint(); } };
 
 /* ---- the conversation ---- */
 let talk = [], ctl = null, pics = [], pulse = 0;
@@ -248,7 +302,7 @@ function frame(now) {
   const cx = R.core.left + R.core.width / 2, cy = R.core.top + R.core.height / 2, now1 = mains().find(onCard), busy = L.state === "generating" || L.slots && L.slots.active > 0;
   if (R.core.width) {
     const reads = mains().some(loading), share = L.load && Number.isFinite(L.load.percent) ? Math.min(.99, L.load.percent / 100) : 0;   // before the first figure, the model that leaves empties the arena
-    if (core) core.frame(now, dt, { fill: reads ? share : now1 ? 1 : 0, on: !!now1, busy, loading: reads, hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });
+    if (core) core.frame(now, dt, { fill: draft && planned() ? planned().fill : reads ? share : now1 ? 1 : 0, part: draft && planned() ? planned().part : null, on: !!now1, busy, loading: reads, hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });
     g.globalCompositeOperation = "lighter";
     /* models to the card */
     const BACK = -.24, FRONT = .84, part = (FRONT - BACK) / Math.max(1, R.slabs.length);      // the edge that faces a side, clear of the blocks at the back; the models share it

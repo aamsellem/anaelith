@@ -341,6 +341,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
+    svc.own_temperature = None if a.mock_engine else sampling_defaults_from_config(cfg).get("temperature")      # the model file's, under --temperature
     svc.terse = a.terse
     svc.tools_min_effort = a.tools_min_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens

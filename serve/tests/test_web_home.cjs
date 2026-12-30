@@ -18,7 +18,7 @@ for (const [l, w] of Object.entries(words)) {
   assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
   for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
 }
-const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off"));
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd"));
 assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
 
 // the page
@@ -66,14 +66,19 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
     f.ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: { message: "out of memory" } }) });
     f.$("#models").onclick(click({ go: "Hy4.1-flash-NVFP4" })); await tick(); assert.match(f.html(), /did not load.*out of memory/s); }
 
-  // the settings: opened from a slab without loading it, kept while the state goes on, sent with what was picked
-  { const f = boot(), set = { context: 262144, usual: 262144, max: 1048576, pictures: true, usual_pictures: true, sees: true }, s = { models: [model("Muse-Glimmer-1.5", { status: { value: "loaded" } }), model("Hy4.1-flash-NVFP4")], live: { state: "idle", slots: { active: 0 } }, shelf: { "Hy4.1-flash-NVFP4": { gib: 88, ssd_gib: 0, set } } };
-    await f.state(s); assert.equal(f.html().split('class="gear"').length, 2); f.$("#models").onclick(click({ set: "Hy4.1-flash-NVFP4" }));
-    assert.match(f.html(), /<option value="262144" selected>256K \(usual\)/); assert.match(f.html(), /1M<\/option>/); assert.match(f.html(), /data-k="apply" disabled/); assert.ok(!f.calls.some(c => c.url === "v1/load"));
-    f.$("#models").onchange({ target: { dataset: { k: "context" }, value: "65536" } }); f.$("#models").onchange({ target: { dataset: { k: "pictures" }, checked: false } });
-    await f.state(s); assert.match(f.html(), /value="65536" selected/); assert.doesNotMatch(f.html(), /data-k="apply" disabled/);
-    f.$("#models").onclick(click({ k: "apply" })); await tick(); const c = f.calls.find(c => c.url === "api/model-settings");
-    assert.deepEqual(JSON.parse(c.body), { model: "Hy4.1-flash-NVFP4", context: 65536, pictures: false }); assert.doesNotMatch(f.html(), /class="set"/); assert.match(f.html(), /slab can-set ld/); }
+  // the settings: opened from a slab without loading it, in the conversation's place; what is sent is what was changed
+  { const f = boot(), usual = { context: 262144, pictures: true, kv: "int8", slots: 1, effort: null, temperature: null, cache_mib: 0 }, set = { now: { ...usual }, usual, max: 1048576, sees: true, slots: true, cache: false, kib: { int8: 9.2, nvfp4: 5.8 }, resident: null };
+    const hy = model("Hy4.1-flash-NVFP4", { kv: { supported: ["fp16", "int8", "fp8", "nvfp4"], default: "fp16" }, reasoning: { supported_efforts: ["high", "low", "none"], default_effort: "high" } });
+    const s = { models: [model("Muse-Glimmer-1.5", { status: { value: "loaded" } }), hy], live: { state: "idle", slots: { active: 0 } }, shelf: { "Hy4.1-flash-NVFP4": { gib: 88, ssd_gib: 0, set } } }, T = () => f.$("#tune").innerHTML;
+    const press = d => f.$("#tune").onclick(click(d)), open = () => f.$("#models").onclick(click({ set: "Hy4.1-flash-NVFP4" })), sent = () => JSON.parse(f.calls.filter(c => c.url === "api/model-settings").pop().body);
+    await f.state(s); assert.equal(f.html().split('class="gear"').length, 2); open(); assert.ok(!f.$("#tune").hidden); assert.ok(f.ctx.document.body.classList.contains("tuning"));
+    assert.match(T(), /class="big">256K/); assert.match(T(), /about 660 pages/); assert.match(T(), /takes 2\.3 GB/); assert.match(T(), /data-v="usual" aria-pressed="true"/); assert.doesNotMatch(T(), /data-v="fp8"/); assert.ok(!f.calls.some(c => c.url === "v1/load"));
+    f.$("#tune").oninput({ target: { dataset: { k: "context" }, value: "6" } }); assert.match(T(), /class="big">1M/); press({ k: "kv", v: "nvfp4" }); assert.match(T(), /takes 5\.8 GB/); assert.match(T(), /data-v="long" aria-pressed="true"/);
+    press({ k: "effort", v: "low" }); press({ k: "temperature", v: "0.3" }); f.$("#tune").oninput({ target: { dataset: { k: "pictures" }, checked: false } }); await f.state(s); assert.match(T(), /class="big">1M/);
+    press({ k: "apply" }); await tick(); assert.deepEqual(sent(), { model: "Hy4.1-flash-NVFP4", context: 1048576, pictures: false, kv: "nvfp4", effort: "low", temperature: .3 }); assert.ok(f.$("#tune").hidden); assert.match(f.html(), /slab can-set ld/);
+    open(); press({ k: "kit", v: "fast" }); assert.match(T(), /class="big">64K/); press({ k: "effort", v: "high" }); press({ k: "kv", v: "int8" }); press({ k: "apply" }); await tick(); assert.deepEqual(sent(), { model: "Hy4.1-flash-NVFP4", context: 65536 }, "back on the model's own is no setting");
+    await f.state(s); hy.status.value = "loaded"; s.models[0].status.value = "unloaded"; await f.state(s); open(); press({ k: "effort", v: "none" }); assert.match(T(), /without a restart/); press({ k: "apply" }); await tick(); assert.deepEqual(sent(), { model: "Hy4.1-flash-NVFP4", effort: "none" }); assert.doesNotMatch(f.html(), /slab can-set on ld/);
+    open(); press({ k: "shut" }); assert.ok(f.$("#tune").hidden); }
 
   // the switch changes the name a question goes to, with no load
   b.$("#models").onclick(click({ side: "1" }));
