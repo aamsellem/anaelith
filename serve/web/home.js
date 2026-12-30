@@ -111,34 +111,100 @@ function planned() {                                 // the arena's share where 
   if (!draft) return null; const g = takes(draft.id, draft), box = shelf(draft.id); if (g == null) return null;
   const full = box.dense ? Math.min(CARD, box.gib + g) : CARD; return { part: Math.max(.08, (full - Math.min(g, CARD * .8)) / CARD), fill: full / CARD };
 }
-const NAMES = { kv: "setKv", effort: "setEffort", temperature: "setTemp", slots: "setSlots", cache_mib: "setCache" }, seg = (k, list, on) => `<div class="seg" role="radiogroup" aria-label="${esc(t(NAMES[k]))}">${list.map(([v, text]) => `<button type="button" role="radio" data-k="${k}" data-v="${esc(String(v))}" aria-checked="${v === on}">${esc(text)}</button>`).join("")}</div>`;
-const line = (k, body, note) => `<div class="line"><p class="name">${esc(t(k))}</p>${body}${note ? `<p class="more">${esc(note)}</p>` : ""}</div>`;
+/* the settings are instruments: the context is a crown around the arena, its light dragged along it; the others each draw what they do (gauge, below) */
+const NAMES = { kv: "setKv", effort: "setEffort", temperature: "setTemp", slots: "setSlots", cache_mib: "setCache" };
+const tool = (k, list, on, note, level) => `<div class="tool pane" data-tool="${k}" data-level="${level}" title="${esc(note || "")}"><canvas aria-hidden="true"></canvas><p class="name">${esc(t(NAMES[k]))}</p><div class="opts" role="radiogroup" aria-label="${esc(t(NAMES[k]))}">${list.map(([v, text]) => `<button type="button" role="radio" data-k="${k}" data-v="${esc(String(v))}" aria-checked="${v === on}">${esc(text)}</button>`).join("")}</div></div>`;
 let tuned = "";
 function tune() {
   const box = $("#tune"), s = draft && shelf(draft.id).set; if (draft && !s) draft = null;
   document.body.classList.toggle("tuning", !!draft); box.hidden = !draft; if (!draft) { tuned = ""; return; }
   const id = draft.id, o = offers(id), k = kits(id), g = takes(id, draft), at = o.sizes.indexOf(draft.context), temp = draft.temperature ?? null, live = KEYS.every(x => x === "effort" || x === "temperature" || (draft[x] ?? null) === (s.now[x] ?? null)) && onCard(rowOf(id));
   const slots = [1, 2, 4, 8].concat([1, 2, 4, 8].includes(draft.slots) ? [] : [draft.slots]), cache = [...new Set([0, 4096, 8192, 16384, s.usual.cache_mib, draft.cache_mib])].sort((a, b) => a - b), temps = [[.3, t("calm")], [s.usual.temperature ?? null, t("asIs")], [1.3, t("bold")]];
-  const html = `<div class="top"><h2>${esc(pretty(id))}</h2><button type="button" class="shut" data-k="shut" aria-label="${esc(t("close"))}" title="${esc(t("close"))}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg></button></div><div class="body">`
-    + `<div class="kits">${["fast", "usual", "long"].map(x => `<button type="button" data-k="kit" data-v="${x}" aria-pressed="${same(k[x], draft)}"><b>${esc(t(`kit_${x}`))}</b><span>${esc(t(`kit_${x}_is`))}</span></button>`).join("")}</div>`
-    + `<div class="line ctx"><p class="name">${esc(t("setCtx"))}</p><p class="big">${size(draft.context)}</p><p class="more">${esc(t("pages", { n: num(Number((draft.context / 400).toPrecision(2))) }))}</p>`
-    + `<input type="range" data-k="context" min="0" max="${o.sizes.length - 1}" step="1" value="${at}" style="--at:${o.sizes.length > 1 ? at / (o.sizes.length - 1) : 1}" aria-label="${esc(t("setCtx"))}" aria-valuetext="${size(draft.context)}"><div class="ticks" aria-hidden="true">${o.sizes.map((n, i) => `<i${i === at ? ' class="on"' : n === s.usual.context ? ' class="own"' : ""}>${size(n)}</i>`).join("")}</div>`
-    + (g == null ? "" : `<p class="room"><i class="bar" style="--m:${planned().part};--f:${planned().fill}"></i>${esc(t("takes", { n: num(g, g < 10 ? 1 : 0) }))}</p>`) + `</div>`
-    + (o.kv.length > 1 ? line("setKv", seg("kv", o.kv.map(v => [v, t(FINE[v])]), draft.kv || o.own), t("kvNote")) : "")
-    + (o.effort.length > 1 ? line("setEffort", seg("effort", o.effort.map(v => [v, t(`e_${v}`)]), draft.effort || o.ownEffort)) : "")
-    + line("setTemp", seg("temperature", temps, temp))
-    + (s.slots ? line("setSlots", seg("slots", slots.map(n => [n, String(n)]), draft.slots), draft.slots > 1 ? t("slotsNote") : t("slotOne")) : "")
-    + (s.cache ? line("setCache", seg("cache_mib", cache.map(n => [n, n ? t("size", { n: num(n / 1024) }) : t("none0")]), draft.cache_mib), t("cacheNote")) : "")
-    + (s.sees ? `<label class="line flip"><span class="name">${esc(t("setPics"))}</span><input type="checkbox" role="switch" data-k="pictures"${draft.pictures ? " checked" : ""}></label>` : "")
-    + `</div><div class="do"><p>${esc(same(s.now, draft) ? "" : t(live ? "liveNote" : "setNote"))}</p>${same(s.now, s.usual) ? "" : `<button type="button" data-k="reset">${esc(t("setReset"))}</button>`}<button type="button" class="ok" data-k="apply"${same(s.now, draft) && onCard(rowOf(id)) ? " disabled" : ""}>${esc(t(live ? "setKeep" : "setApply"))}</button></div>`;
-  if (html === tuned) return; tuned = html;
-  const f = document.activeElement && document.activeElement.closest("#tune") ? document.activeElement : null, sel = f && f.dataset.k && `[data-k="${f.dataset.k}"]${f.dataset.v ? `[data-v="${CSS.escape(f.dataset.v)}"]` : ""}`, was = box.querySelector(".body"), y = was ? was.scrollTop : 0;
-  if (f && f.type === "range" && f.dataset.held) {   // under the finger: its own element stays, the words around it change
-    const n = document.createElement("div"); n.innerHTML = html; for (const q of [".big", ".ctx .more", ".ticks", ".room", ".kits", ".do"]) { const a = box.querySelector(q), b = n.querySelector(q); if (a && b) a.replaceWith(b); } f.style.setProperty("--at", o.sizes.length > 1 ? at / (o.sizes.length - 1) : 1); return;
+  const share = (list, v) => { const i = list.indexOf(v); return list.length > 1 ? Math.max(0, i) / (list.length - 1) : 1; }, kv = draft.kv || o.own, effort = draft.effort || o.ownEffort;
+  const html = `<div class="crown"><svg aria-hidden="true"></svg><p class="big">${size(draft.context)}</p><p class="pages">${esc(t("pages", { n: num(Number((draft.context / 400).toPrecision(2))) }))}</p>`
+    + `<input type="range" data-k="context" min="0" max="${o.sizes.length - 1}" step="1" value="${at}" style="--at:${share(o.sizes, draft.context)}" aria-label="${esc(t("setCtx"))}" aria-valuetext="${size(draft.context)}"><div class="ticks" aria-hidden="true">${o.sizes.map((n, i) => `<i${i === at ? ' class="on"' : n === s.usual.context ? ' class="own"' : ""}>${size(n)}</i>`).join("")}</div></div>`
+    + `<div class="kits" role="group">${["fast", "usual", "long"].map(x => `<button type="button" class="pane" data-k="kit" data-v="${x}" aria-pressed="${same(k[x], draft)}"><b>${esc(t(`kit_${x}`))}</b><span>${esc(t(`kit_${x}_is`))}</span></button>`).join("")}</div>`
+    + (g == null ? "" : `<p class="room"><i class="bar" style="--m:${planned().part};--f:${planned().fill}"></i>${esc(t("takes", { n: num(g, g < 10 ? 1 : 0) }))}</p>`)
+    + `<div class="tools">`
+    + (o.effort.length > 1 ? tool("effort", o.effort.map(v => [v, t(`e_${v}`)]), effort, "", share(o.effort, effort)) : "")
+    + tool("temperature", temps, temp, "", temp == null || temp === s.usual.temperature ? .45 : temp < .6 ? .06 : 1)
+    + (o.kv.length > 1 ? tool("kv", o.kv.map(v => [v, t(FINE[v])]), kv, t("kvNote"), 1 - share(o.kv, kv)) : "")
+    + (s.slots ? tool("slots", slots.map(n => [n, String(n)]), draft.slots, draft.slots > 1 ? t("slotsNote") : t("slotOne"), draft.slots) : "")
+    + (s.cache ? tool("cache_mib", cache.map(n => [n, n ? t("size", { n: num(n / 1024) }) : t("none0")]), draft.cache_mib, t("cacheNote"), draft.cache_mib / 16384) : "")
+    + (s.sees ? `<label class="tool pane" data-tool="pictures" data-level="${draft.pictures ? 1 : 0}"><canvas aria-hidden="true"></canvas><span class="name">${esc(t("setPics"))}</span><input type="checkbox" role="switch" data-k="pictures"${draft.pictures ? " checked" : ""}></label>` : "")
+    + `</div><div class="do"><p>${esc(same(s.now, draft) ? "" : t(live ? "liveNote" : "setNote"))}</p><button type="button" class="shut" data-k="shut">${esc(t("close"))}</button>${same(s.now, s.usual) ? "" : `<button type="button" data-k="reset">${esc(t("setReset"))}</button>`}<button type="button" class="ok" data-k="apply"${same(s.now, draft) && onCard(rowOf(id)) ? " disabled" : ""}>${esc(t(live ? "setKeep" : "setApply"))}</button></div>`;
+  if (html === tuned) return; const first = !tuned; tuned = html;
+  const f = document.activeElement && document.activeElement.closest("#tune") ? document.activeElement : null, sel = f && f.dataset.k && `[data-k="${f.dataset.k}"]${f.dataset.v ? `[data-v="${CSS.escape(f.dataset.v)}"]` : ""}`;
+  const parts = [".big", ".pages", ".ticks", ".room", ".kits", ".do"];
+  if (!first && box.querySelector(".crown") && box.querySelectorAll) {      // the instruments go on moving: only the words around them change
+    const n = document.createElement("div"); n.innerHTML = html;
+    if (n.querySelectorAll && n.querySelectorAll(".tool").length === box.querySelectorAll(".tool").length) {
+      for (const q of parts) { const a = box.querySelector(q), b = n.querySelector(q); if (a && b) a.replaceWith(b); }
+      const was = [...box.querySelectorAll(".tool")]; n.querySelectorAll(".tool").forEach((b, i) => { const a = was[i]; a.dataset.level = b.dataset.level; a.title = b.title; const p = a.querySelector(".opts"), q = b.querySelector(".opts"); if (p && q) p.replaceWith(q); const c = a.querySelector("input"), d = b.querySelector("input"); if (c && d) c.checked = d.checked; });
+      const r = box.querySelector("input[type=range]"); r.max = o.sizes.length - 1; r.value = at; r.style.setProperty("--at", share(o.sizes, draft.context)); r.setAttribute("aria-valuetext", size(draft.context));
+      if (sel) { const e = box.querySelector(sel); if (e && e !== document.activeElement) e.focus(); } return;
+    }
   }
-  box.innerHTML = html; const now = box.querySelector(".body"); if (now) now.scrollTop = y; if (sel) { const e = box.querySelector(sel); if (e) e.focus(); }
+  box.innerHTML = html; if (sel) { const e = box.querySelector(sel); if (e) e.focus(); }
 }
-function openTune(id) { const s = shelf(id).set; draft = draft && draft.id === id || !s ? null : { id, ...s.now }; paint(); if (draft) { const e = $("#tune").querySelector(".shut"); if (e && e.focus) e.focus(); } }
+/* the crown: stops on an arc of the floor outside the arena, from the left round the front to the right */
+const A0 = Math.PI + .1, A1 = -.1, OUT = 1.13; let crownAt = null, glide = null;
+const crownPoint = (k, r) => { const a = A0 + (A1 - A0) * k, e = core.edge(a, r); return [R.core.left + R.core.width / 2 + e[0] * R.rim, R.core.top + R.core.height / 2 + e[1] * R.rim]; };
+function crown(now, dt, lit) {
+  if (!draft || !core || !R.core.width) { glide = null; return; } const s = shelf(draft.id).set; if (!s) return;
+  const sizes = offers(draft.id).sizes, n = sizes.length - 1, to = n ? sizes.indexOf(draft.context) / n : 1, usual = n ? sizes.indexOf(s.usual.context) / n : 1; glide = glide == null ? 0 : glide + (to - glide) * (still ? 1 : 1 - Math.exp(-dt / .11));
+  const arc = (a, b, r, c, al, w) => { g.beginPath(); const m = Math.max(2, Math.ceil(Math.abs(b - a) * 90)); for (let i = 0; i <= m; i++) { const p = crownPoint(a + (b - a) * i / m, r); i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1]); } g.strokeStyle = rgba(c, al); g.lineWidth = w; g.stroke(); };
+  g.lineCap = "round"; arc(0, 1, OUT, GREY, .2, 1); arc(0, 1, OUT + .115, GREY, .1, 1);
+  for (let i = 0; i <= n * 8; i++) { const k = i / (n * 8 || 1), big = i % 8 === 0, on = k <= glide + .001, p = crownPoint(k, OUT + (big ? -.012 : .018)), q = crownPoint(k, OUT + (big ? .098 : .05)); g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(q[0], q[1]); g.strokeStyle = rgba(on ? lit : GREY, on ? big ? .95 : .55 : big ? .42 : .17); g.lineWidth = big ? 1.7 : 1; g.stroke(); }
+  for (const [w, a] of [[15, .07], [7, .16], [2.4, .95]]) arc(0, glide, OUT, lit, a, w);
+  g.textAlign = "center"; g.textBaseline = "middle"; g.font = "400 14px Outfit, system-ui, sans-serif";
+  sizes.forEach((v, i) => { const k = n ? i / n : 1, p = crownPoint(k, OUT + .225), here = v === draft.context; g.fillStyle = here ? "#fff" : rgba([157, 181, 186], k === usual ? 1 : .72); g.fillText(size(v), p[0], p[1]); if (k === usual && !here) { g.beginPath(); g.arc(p[0], p[1] + 13, 1.8, 0, 7); g.fillStyle = rgba(lit, .9); g.fill(); } });
+  const ring1 = document.activeElement; if (ring1 && ring1.type === "range" && ring1.matches(":focus-visible")) { const p = crownPoint(glide, OUT); g.beginPath(); g.arc(p[0], p[1], 21, 0, 7); g.strokeStyle = rgba(lit, .9); g.lineWidth = 2; g.stroke(); }
+  const h = crownPoint(glide, OUT), beat = 1 + (still ? 0 : .06 * Math.sin(now / 420)), z = 11 * beat; crownAt = h;
+  const gl = g.createRadialGradient(h[0], h[1], 0, h[0], h[1], 46); gl.addColorStop(0, rgba(lit, .75)); gl.addColorStop(.35, rgba(lit, .2)); gl.addColorStop(1, rgba(lit, 0)); g.fillStyle = gl; g.beginPath(); g.arc(h[0], h[1], 46, 0, 7); g.fill();
+  const c = [R.core.left + R.core.width / 2, R.core.top + R.core.height / 2], ray = g.createLinearGradient(h[0], h[1], c[0], c[1]); ray.addColorStop(0, rgba(lit, .5)); ray.addColorStop(.62, rgba(lit, 0)); g.beginPath(); g.moveTo(h[0], h[1]); g.lineTo(c[0], c[1]); g.strokeStyle = ray; g.lineWidth = 1.2; g.stroke();
+  const face = (pts, col) => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(h[0] + p[0] * z, h[1] + p[1] * z) : g.moveTo(h[0] + p[0] * z, h[1] + p[1] * z)); g.closePath(); g.fillStyle = col; g.fill(); }, was = g.globalCompositeOperation; g.globalCompositeOperation = "source-over";
+  face([[0, -1.25], [.86, -.1], [0, .16]], "#fff"); face([[0, -1.25], [-.86, -.1], [0, .16]], rgba(mix(lit, [255, 255, 255], .55), 1)); face([[-.86, -.1], [0, .16], [0, 1.25]], rgba(mix(lit, [10, 30, 36], .35), 1)); face([[.86, -.1], [0, .16], [0, 1.25]], rgba(lit, 1)); g.globalCompositeOperation = was;
+}
+function grab(e) {                                   // the stop nearest to the pointer
+  const sizes = offers(draft.id).sizes, n = sizes.length - 1; let best = 0, d = 1e9; for (let i = 0; i <= n; i++) { const p = crownPoint(n ? i / n : 1, OUT + .05), q = Math.hypot(p[0] - e.clientX, p[1] - e.clientY); if (q < d) { d = q; best = i; } } return { i: best, d };
+}
+/* what each instrument draws: the setting's effect, live. v: its level, glided */
+const gauge = {
+  effort(c, w, h, v, s, lit) {                       // a thought on its way to the answer: the longer it thinks, the more loops it makes
+    const loops = Math.round(v * 5), y = h * .74, seg1 = (w - 30) / Math.max(1, loops), r = Math.min(h * .27, seg1 * .42), path = k => { const x = 13 + k * (w - 30); if (!loops) return [x, y - h * .16 - Math.sin(k * Math.PI) * 4]; const p = Math.min(loops - 1e-6, k * loops), f = Math.min(1, Math.max(0, (p % 1 - .16) / .68)), a = Math.PI * 2 * f; return [x + Math.sin(a) * r, y - (1 - Math.cos(a)) * r]; };
+    c.beginPath(); for (let i = 0; i <= 420; i++) { const p = path(i / 420); i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]); } c.strokeStyle = rgba(lit, .34); c.lineWidth = 1.2; c.stroke();
+    const at = s * (.62 - v * .3) % 1.15; for (let j = 0; j < 26; j++) { const k = at - j * .008; if (k < 0 || k > 1) continue; const p = path(k); c.beginPath(); c.arc(p[0], p[1], 2.6 * (1 - j / 30), 0, 7); c.fillStyle = rgba(j ? lit : [255, 255, 255], .9 * (1 - j / 26)); c.fill(); }
+    c.beginPath(); c.arc(w - 13, path(1)[1], at > .97 ? 5.5 : 3, 0, 7); c.fillStyle = rgba(lit, .95); c.fill();
+  },
+  temperature(c, w, h, v, s, lit) {                  // a wave: still when precise, wild when inventive
+    for (let l = 0; l < 7; l++) { const f = l / 6 - .5; c.beginPath(); for (let x = 8; x <= w - 8; x += 3) { const u = x / w, e = Math.sin(u * Math.PI), y = h * .5 + e * (h * (.05 + .07 * v) * Math.sin(u * 9 + s * 1.3) + f * h * .5 * v * Math.sin(u * (7 + l * 2.3) + s * (1 + l * .31) + l * 2) + h * .11 * v * v * Math.sin(u * 31 + s * 3.1 + l * 4)); x === 8 ? c.moveTo(x, y) : c.lineTo(x, y); } c.strokeStyle = rgba(l === 3 ? mix(lit, [255, 255, 255], .5) : lit, l === 3 ? .95 : .12 + .3 * v); c.lineWidth = l === 3 ? 1.8 : 1; c.stroke(); }
+  },
+  kv(c, w, h, v, s, lit) {                           // the same curve kept with more or fewer steps
+    const n = Math.round(9 + v * v * 62), y = u => .5 + .3 * Math.sin(u * 6.2 + s * .5) * Math.cos(u * 2.4 - s * .22), q = 4 + Math.round(v * 40), d = (w - 24) / n; for (let i = 0; i < n; i++) { const a = Math.round(y((i + .5) / n) * q) / q, x = 12 + i * d, top = h * (.1 + .8 * (1 - a)); const gr = c.createLinearGradient(0, top, 0, h * .92); gr.addColorStop(0, rgba(lit, .5)); gr.addColorStop(1, rgba(lit, 0)); c.fillStyle = gr; c.fillRect(x, top, Math.max(1, d - Math.min(3, d * .3)), h * .92 - top); c.fillStyle = rgba(mix(lit, [255, 255, 255], .45), .95); c.fillRect(x, top, Math.max(1, d - Math.min(3, d * .3)), 1.6); }
+  },
+  slots(c, w, h, v, s, lit) {                        // the threads that run side by side
+    const n = Math.max(1, Math.round(v)); for (let i = 0; i < n; i++) { const f = n > 1 ? i / (n - 1) - .5 : 0, y = k => h * .5 + f * h * .74 * Math.sin(Math.min(1, k * 2.6) * Math.PI / 2) + Math.sin(k * 7 + s + i) * 1.6; c.beginPath(); for (let k = 0; k <= 1.001; k += .02) { const x = 10 + k * (w - 20); k ? c.lineTo(x, y(k)) : c.moveTo(x, y(k)); } c.strokeStyle = rgba(lit, .34); c.lineWidth = n > 4 ? 1 : 1.5; c.stroke();
+      const k = (s * (.5 - .035 * n) + seed(i + 5) * 1.3) % 1.1; for (let j = 0; j < 10; j++) { const z = k - j * .014; if (z < 0 || z > 1) continue; c.beginPath(); c.arc(10 + z * (w - 20), y(z), (n > 4 ? 1.9 : 2.6) * (1 - j / 12), 0, 7); c.fillStyle = rgba(j ? lit : [255, 255, 255], .95 * (1 - j / 10)); c.fill(); } }
+  },
+  cache_mib(c, w, h, v, s, lit) {                    // sheets of past conversations, kept one behind the other
+    const n = 9, full = v * n; for (let i = n - 1; i >= 0; i--) { const on = Math.min(1, Math.max(0, full - i)), x = w * .17 + i * w * .055, y = h * .93 - i * h * .038, a = w * .24, b = h * .38, lift = on * 2 * Math.sin(s * 1.4 - i * .5); c.beginPath(); c.moveTo(x, y - lift); c.lineTo(x + a, y - h * .13 - lift); c.lineTo(x + a, y - h * .13 - b - lift); c.lineTo(x, y - b - lift); c.closePath(); c.fillStyle = on ? rgba(lit, .05 + .1 * on) : rgba(GREY, .02); c.fill(); c.strokeStyle = on ? rgba(lit, .25 + .6 * on) : rgba(GREY, .16); c.lineWidth = 1; c.stroke(); }
+  },
+  pictures(c, w, h, v, s, lit) {                     // an iris, open when it sees
+    const x = w / 2, y = h * .5, r = h * .4, open = r * (.1 + .62 * v), n = 7; c.lineWidth = 1.1; c.beginPath(); c.arc(x, y, r, 0, 7); c.strokeStyle = rgba(lit, .3 + .4 * v); c.stroke(); if (v > .05) { const gl = c.createRadialGradient(x, y, 0, x, y, open); gl.addColorStop(0, rgba([255, 255, 255], .75 * v)); gl.addColorStop(.4, rgba(lit, .4 * v)); gl.addColorStop(1, rgba(lit, 0)); c.fillStyle = gl; c.beginPath(); c.arc(x, y, open, 0, 7); c.fill(); }
+    for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2 + s * .12, b = a + 1.25 - .35 * v; c.beginPath(); c.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r); c.lineTo(x + Math.cos(b) * open, y + Math.sin(b) * open); const d = b + Math.PI * 2 / n; c.lineTo(x + Math.cos(d) * open, y + Math.sin(d) * open); c.strokeStyle = rgba(lit, .35 + .5 * v); c.stroke(); }
+    if (v > .5) { const k = s * .35 % 1, yy = y - r + 2 * r * k, half = Math.sqrt(Math.max(0, r * r - (yy - y) ** 2)); c.beginPath(); c.moveTo(x - half, yy); c.lineTo(x + half, yy); c.strokeStyle = rgba([255, 255, 255], .5 * Math.sin(k * Math.PI)); c.stroke(); }
+  } };
+const levels = new WeakMap();
+function instruments(now, dt, lit) {
+  if (!draft) return; const d = Math.min(2, devicePixelRatio || 1);
+  for (const e of document.querySelectorAll("#tune .tool")) {
+    const cv1 = e.querySelector("canvas"), w = cv1.clientWidth, h = cv1.clientHeight; if (!w || !h) continue; if (cv1.width !== Math.round(w * d) || cv1.height !== Math.round(h * d)) { cv1.width = Math.round(w * d); cv1.height = Math.round(h * d); }
+    const to = +e.dataset.level, v = levels.has(e) ? levels.get(e) + (to - levels.get(e)) * (still ? 1 : 1 - Math.exp(-dt / .16)) : to; levels.set(e, v);
+    const c = cv1.getContext("2d"); c.setTransform(d, 0, 0, d, 0, 0); c.clearRect(0, 0, w, h); c.globalCompositeOperation = "lighter"; c.lineCap = c.lineJoin = "round"; gauge[e.dataset.tool](c, w, h, v, still ? 3 : now / 1000, lit);
+  }
+}
+function openTune(id) { const s = shelf(id).set; draft = draft && draft.id === id || !s ? null : { id, ...s.now }; paint(); if (draft) { const e = $("#tune").querySelector("input[type=range]"); if (e && e.focus) e.focus({ preventScroll: true }); measure(); } }
 function turnTo(k, v) {
   const s = shelf(draft.id).set, o = offers(draft.id);
   if (k === "kit") Object.assign(draft, kits(draft.id)[v]);
@@ -188,7 +254,7 @@ function paint() {
   const g = M && M.hardware && (M.hardware.gpus || [])[0], ld = mains().find(loading);
   const put = (s, v) => { const e = $(s); if (e.textContent !== v) e.textContent = v; };
   put("#now", draft ? pretty(draft.id) : ld ? pretty(ld.id) : now ? pretty(now.id) : M ? t("none") : "");
-  put("#fact", draft && takes(draft.id, draft) != null ? t("legend") : ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : M ? t("pick") : "");
+  put("#fact", draft && takes(draft.id, draft) != null ? `${t("takes", { n: num(takes(draft.id, draft), takes(draft.id, draft) < 10 ? 1 : 0) })}\n${t("legend")}` : ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : M ? t("pick") : "");
   put("#speednote", L.queued ? t("queue", { n: L.queued }) : L.slots && L.slots.active > 1 ? t("many", { n: L.slots.active }) : L.state === "reading" ? t("reading") : "");
   document.querySelector(".pic").classList.toggle("no", !!c && !((c.architecture || {}).input_modalities || []).includes("image"));
 }
@@ -199,8 +265,11 @@ $("#models").onclick = e => { const b = e.target.closest("button"); if (!b) retu
   else if (b.dataset.side) side(b.dataset.side === "1"); else choose(mains().find(m => m.id === b.dataset.go)); };
 
 $("#tune").onclick = e => { const b = e.target.closest("button"); if (!b || !draft) return; const k = b.dataset.k; if (k === "shut") { draft = null; paint(); } else if (k === "apply") settle(false); else if (k === "reset") settle(true); else turnTo(k, b.dataset.v); };
-$("#tune").oninput = e => { const x = e.target; if (!draft || !x.dataset) return; if (x.dataset.k === "context") { x.dataset.held = 1; turnTo("context", x.value); } else if (x.dataset.k === "pictures") { draft.pictures = x.checked; paint(); } };
-$("#tune").onchange = e => { if (e.target.dataset) delete e.target.dataset.held; };
+$("#tune").oninput = e => { const x = e.target; if (!draft || !x.dataset) return; if (x.dataset.k === "context") { turnTo("context", x.value); } else if (x.dataset.k === "pictures") { draft.pictures = x.checked; paint(); } };
+let held = false;
+$("#tune").onpointerdown = e => { if (!draft || !core || !R.core.width || e.target.closest("button, .tool, input")) return; const p = grab(e); if (p.d > 90) return; held = true; $("#tune").setPointerCapture(e.pointerId); turnTo("context", p.i); };
+$("#tune").onpointermove = e => { if (!draft || !core || !R.core.width) return; if (held) { const p = grab(e); if (offers(draft.id).sizes[p.i] !== draft.context) turnTo("context", p.i); } else $("#tune").classList.toggle("near", !e.target.closest("button, .tool") && grab(e).d < 70); };
+$("#tune").onpointerup = $("#tune").onpointercancel = () => { held = false; };
 $("#tune").onkeydown = e => { if (e.key === "Escape") { draft = null; paint(); } };
 
 /* ---- the conversation ---- */
@@ -268,8 +337,9 @@ function measure() {
   edges();
   const d = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
   R = { core: $(".core").getBoundingClientRect(), speed: $("#speed").getBoundingClientRect(), chat: $("#chat").getBoundingClientRect(), slabs: [] };
-  const c = $("#card").getBoundingClientRect(), k = R.core; R.rim = core ? Math.min(c.width / 2 - 8, (k.top + k.height / 2 - c.top + 22) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714, 340) : 86;
+  const c = $("#card").getBoundingClientRect(), k = R.core; const wide = document.body.classList.contains("tuning") ? 1.33 : 1; R.rim = core ? Math.min((c.width / 2 - 8) / wide, (k.top + k.height / 2 - c.top + 22) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714 / wide, 340) : 86;
   if (core) $(".core").style.setProperty("--mark", `${Math.round(Math.min(124, Math.max(48, R.rim * .365)))}px`);
+  if (core) { $("#tune").style.setProperty("--cx", `${k.left + k.width / 2}px`); $("#tune").style.setProperty("--cy", `${k.top + k.height / 2}px`); $("#tune").style.setProperty("--rim", `${Math.round(R.rim)}px`); }
   if (core) core.place(k.left + k.width / 2, k.top + k.height / 2, k.width ? R.rim : 0);
 }
 addEventListener("resize", measure);
@@ -317,9 +387,9 @@ function frame(now) {
     }
     /* the card to the conversation */
     const y1 = R.chat.top + R.chat.height * .46, sp = R.chat.height * .78, nf = 26, out = i => { const f = i / (nf - 1) - .5, e = rimAt(cx, cy, BACK + (f + .5) * (FRONT - BACK)); return fan(e[0], e[1], R.chat.left, y1 + f * sp, i, last); };
-    if (now1) lip(BACK, FRONT, cx, cy, lit, (busy ? .8 : .28) * grow);
-    for (let i = 0; i < nf; i++) strand(out(i), i % 4 ? lit : low, (now1 ? busy ? .24 : .1 : .04) * (.4 + seed(i + 40)), i % 6 ? .8 : 1.3, grow);
-    let due = Math.min(3, pulse); pulse = 0; if (busy && !due && Math.random() < dt * 14) due = 1;
+    if (now1 && !draft) lip(BACK, FRONT, cx, cy, lit, (busy ? .8 : .28) * grow);
+    for (let i = 0; !draft && i < nf; i++) strand(out(i), i % 4 ? lit : low, (now1 ? busy ? .24 : .1 : .04) * (.4 + seed(i + 40)), i % 6 ? .8 : 1.3, grow);
+    let due = Math.min(3, pulse); pulse = 0; if (busy && !due && Math.random() < dt * 14) due = 1; if (draft) due = 0;
     for (; due > 0 && comets.length < 220; due--) { const i = Math.random() * nf | 0; comets.push({ p: () => out(i), k: 0, v: .9 + Math.random() * .6, w: Math.random() < .4, s: 2 }); }
     for (let q = comets.length - 1; q >= 0; q--) {
       const o = comets[q]; o.k += dt * o.v; if (o.k >= 1) { if (o.in) { const e = o.p(); lands.push({ x: e[6], y: e[7], at: now, s: o.s }); } comets.splice(q, 1); continue; }
@@ -331,9 +401,11 @@ function frame(now) {
       const o = lands[q], k = (now - o.at) / 420; if (k >= 1) { lands.splice(q, 1); continue; }
       const rr = o.s * (5 + 9 * k), gl = g.createRadialGradient(0, 0, 0, 0, 0, rr); gl.addColorStop(0, rgba(lit, .7 * (1 - k) * (1 - k))); gl.addColorStop(1, rgba(lit, 0)); g.save(); g.translate(o.x, o.y); g.scale(1, .7); g.fillStyle = gl; g.beginPath(); g.arc(0, 0, rr, 0, 7); g.fill(); g.restore();
     }
-    if (!core) ring(cx, cy, now, lit); ribbon(now, dt, lit, low, grow);
+    if (!core) ring(cx, cy, now, lit); if (!draft) ribbon(now, dt, lit, low, grow);
+    crown(now, dt, lit);
     g.globalCompositeOperation = "source-over";
   }
+  instruments(now, dt, lit);
 }
 let used = 0;
 function ring(cx, cy, now, lit) {                    // how full the card's memory is
