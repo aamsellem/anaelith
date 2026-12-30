@@ -184,6 +184,15 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
+// The conversations of the window that have the low-rank additions: 1 all, 0 none, -1 some. All or none run in one launch over the
+// window's rows, which names no segment: a captured graph serves any split of them (batch_stage's key).
+int Session::lora_segs() const {
+    if (segs_.empty()) return lora_on_;
+    size_t n = 0;
+    for (const Seg& sg : segs_) n += sg.s->lora_on_;
+    return n == 0 ? 0 : n == segs_.size() ? 1 : -1;
+}
+
 // y += the low-rank addition of the rows a product has just read: its first factor on the same codes (w.xq, or the chunk's planes),
 // for the conversations that have it on.
 void Session::lora(Work& w, const LoraPair& l, int rows, float* y, int64_t ld_y) {
@@ -192,12 +201,11 @@ void Session::lora(Work& w, const LoraPair& l, int rows, float* y, int64_t ld_y)
         if (lora_on_) prompt_->lora(l, prompt_->last_planes(y == w.upd), rows, y, ld_y, stream_);
         return;
     }
-    bool any = segs_.empty() && lora_on_;
-    for (const Seg& sg : segs_) any = any || sg.s->lora_on_;
-    if (!any) return;
+    const int on = lora_segs();
+    if (on == 0) return;
     const int ld = l.parts.n * kLoraRank;   // a window's product needs no more
     mx8(w, {l.a.w, ld, l.a.K}, nullptr, rows, w.lt);
-    if (segs_.empty()) lora_add(w.lt, ld, l.b, l.parts, y, ld_y, rows, stream_);
+    if (on > 0) return (void) lora_add(w.lt, ld, l.b, l.parts, y, ld_y, rows, stream_);
     for (const Seg& sg : segs_)
         if (sg.s->lora_on_) lora_add(w.lt + (size_t) sg.row0 * ld, ld, l.b, l.parts, y + (size_t) sg.row0 * ld_y, ld_y, sg.rows, stream_);
 }
@@ -206,7 +214,9 @@ void Session::lora(Work& w, const LoraPair& l, int rows, float* y, int64_t ld_y)
 void Session::undo(const BlockWeights& b, int rows, float* y) {
     if (b.undo == nullptr) return;
     const int E = g_.n_embd;
-    if (segs_.empty() && !lora_on_) dirs_scale(b.undo, b.undo_c, y, E, rows, stream_);
+    const int on = lora_segs();
+    if (on > 0) return;
+    if (on == 0) return (void) dirs_scale(b.undo, b.undo_c, y, E, rows, stream_);
     for (const Seg& sg : segs_)
         if (!sg.s->lora_on_) dirs_scale(b.undo, b.undo_c, y + (size_t) sg.row0 * E, E, sg.rows, stream_);
 }
@@ -338,6 +348,12 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    if (!segs_.empty() && state >= 0) {
+        auto* table = m_.batch().row_kv + (size_t) (2 * state) * kBatchCap;
+        sdsa_store_batch(w.proj + k_off, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H,
+                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_);
+        return;
+    }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         const float* key = w.proj + (size_t) r0 * ld + k_off;
         kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
@@ -547,8 +563,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
-        // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
+        // Index selection skips short segments. Only the indexer tiles; attention stays whole.
         IdxSeg index[kBatchCap];
         int count = 0;
         int64_t most = 1;
@@ -558,7 +573,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
         idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        const int layer = state == kMtpState ? g_.sdsa_layers() : state;
+        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (2 * layer) * kBatchCap);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     lora(w, s.add_out, rows, out, g_.n_embd);
