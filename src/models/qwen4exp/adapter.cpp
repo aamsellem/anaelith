@@ -91,11 +91,13 @@ public:
     }
     // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
     // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start that names
-    // an MTP drafter never reads beside them, so it keeps lazy kernel loading (read_beside_ok asks for the eager one)
+    // an MTP drafter, or whose experts are larger than the card, never reads beside them, so it keeps lazy kernel loading
+    // (read_beside_ok asks for the eager one)
     bool reads_beside(const program::CommonOptions& o) const override {
         const std::string& drafter = static_cast<const Options&>(o).drafter;
         if (static_cast<const Options&>(o).node_on()) return false;   // (the other node's half of a read owns its card)
-        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp";
+        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp" &&
+               !experts_exceed_card(o);
     }
     // a two-node run: each node runs half of what loads a single engine's kernels before its first window
     bool eager_kernels(const program::CommonOptions& o) const override { return static_cast<const Options&>(o).node_on(); }
@@ -147,6 +149,21 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));
+    }
+
+private:
+    // Asked before any CUDA call. False when the pack or the card's memory cannot be read.
+    static bool experts_exceed_card(const program::CommonOptions& o) {
+        program::GpuSpec spec;
+        core::ModelFile file;
+        std::string err;
+        if (o.model.empty() || !program::parse_gpu_spec(o.gpu, spec, err) || !file.open(o.model, err)) return false;
+        bool known = false;
+        const std::vector<program::GpuCard> visible = program::visible_gpus(known);
+        const program::GpuChoice choice = program::choose_gpus(spec, program::GpuMode::One, "", visible, known);
+        if (!choice.error.empty() || choice.cards.empty() || (size_t) choice.cards[0] >= visible.size()) return false;
+        const uint64_t vram = visible[(size_t) choice.cards[0]].vram;
+        return vram > 0 && file.range("experts").size() > vram;
     }
 };
 

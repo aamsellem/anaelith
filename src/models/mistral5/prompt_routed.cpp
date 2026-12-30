@@ -123,8 +123,10 @@ void PromptPath::routed_measure() {
     }
     const double gbps = core::probe_h2d_gbps();
     if (gbps > 0 && cudaEventCreate(&pass_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_ev_[1]) == cudaSuccess &&
-        cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess) {
+        cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess &&
+        cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ || exl3_layers() ? 0 : held_copy_ms());
+        pass_copy_ms_ = copy_ms_.locked;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
     } else {
         cudaGetLastError();
@@ -230,6 +232,14 @@ bool PromptPath::routed_pays(int rows) {
         }
         timed_rows_ = 0;
     }
+    if (pass_link_timed_ > 0) {
+        float ms = 0;
+        if (cudaEventQuery(pass_link_ev_[1]) != cudaSuccess || cudaEventElapsedTime(&ms, pass_link_ev_[0], pass_link_ev_[1]) != cudaSuccess)
+            cudaGetLastError();
+        else if (ms > 0)
+            pass_copy_ms_ = routed_retimed(pass_copy_ms_, ms, pass_link_timed_), pass_staged_ = pass_link_timed_;
+        pass_link_timed_ = 0;
+    }
     if (card_rows_ <= 0) {   // no routed read yet: what the pool's batches took so far, a job an expert's weights read once
         const bk::cpu::ExpertPool* pool = tier->pool();
         const double ms = pool->ms_multi_gu + pool->ms_multi_down;
@@ -250,7 +260,7 @@ bool PromptPath::routed_pays(int rows) {
         const int ahead = l > 0 && card_rows_ > 0 && (locked || streamed) ? std::min({ahead_most(), (int) (card_ms_ / card_rows_ * rows / copy_ms), half}) : 0;
         const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * half - ahead, bk::cpu::MAXT, copy_ms, job_ms_, ahead);
         split += streamed ? std::max(s.copies * copy_ms, s.pool_units * job_ms_) : routed_layer_ms(s, copy_ms, job_ms_);
-        copies += n * copy_ms;
+        copies += pass_layer_ms(n, pass_staged_, locked ? pass_copy_ms_ : 0, copy_ms);
         judged_pool_ = std::max(judged_pool_, (size_t) s.pool_rows);
     }
     // streamed, the card works beside the link and the pool; a pass brings every expert, those the tier gives up for its room too

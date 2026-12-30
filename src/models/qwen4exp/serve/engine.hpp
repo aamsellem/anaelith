@@ -202,6 +202,7 @@ private:
         int32_t first_now = -1;        // where its buffers are laid out now
         int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
+        const basalt::core::WeightTable* wt = nullptr;   // this card's weight table, for per-card STQ prefill sizing
         // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
         // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
         void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
@@ -748,6 +749,7 @@ private:
     void pair_probe_round(int64_t pos);
     void pair_probe_report();
     int node_slot_ = 0;   ///< a node worker: the slot the master's messages are about (NodeWorker::slot)
+    int solo_repair_ = 0;   // the alternate row replacing an early draft commit, if any
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;

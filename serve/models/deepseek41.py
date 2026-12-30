@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from json.encoder import encode_basestring as _encode_str
 
 from serve import frontend
@@ -112,6 +113,9 @@ class DeepseekParser:
         self.stream_tools = stream_tools
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
+        # every call of one response carries the response's mark, "call_<16 hex>_<n>": a client that merges a turn's
+        # steps into one assistant message can then be read back in the order they were written (_split_tool_steps)
+        self.step, self.ncalls = uuid.uuid4().hex[:16], 0
         self.args: dict = {}
         self.first = True               # no argument written yet
         self.pname, self.pstring = "", True
@@ -175,7 +179,8 @@ class DeepseekParser:
         return False if isinstance(kind, str) else None
 
     def _open_call(self, out: list, name: str) -> None:
-        self.call = ToolCall(name=name, arguments={})
+        self.ncalls += 1
+        self.call = ToolCall(name=name, arguments={}, id=f"call_{self.step}_{self.ncalls}")
         self.args, self.first, self.sub, self.block_called = {}, True, "invoke", True
         if self.stream_tools:
             out.append(Event("tool_start", call=self.call))

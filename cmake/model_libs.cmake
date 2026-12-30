@@ -27,6 +27,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/dense_i8.cpp
   src/models/qwen4exp/serve/node_stage.cpp
   src/models/qwen4exp/serve/node_engine.cpp
+  src/models/qwen4exp/load/dense_stq.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -200,6 +201,19 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_split_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_split_budget_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_split_budget_test COMMAND qwen4exp_split_budget_test)
+  # which card holds each dense STQ-Trellis projection (meta.dense_stq), its byte sizes, and the weight table's
+  # set_stq (host only)
+  add_executable(qwen4exp_dense_stq_test tests/models/qwen4exp/load/dense_stq_test.cpp)
+  target_include_directories(qwen4exp_dense_stq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dense_stq_test PRIVATE core warnings)
+  basalt_cpu_test(NAME qwen4exp_dense_stq_test COMMAND qwen4exp_dense_stq_test)
+  # the dense STQ-Trellis prompt path on the GPU: prompt GEMM/MLP parity vs the CPU f64 reference, the store
+  # epilogue, the kStqPromptChunk chunk split, decode T-identity and the scalar gate (GPU, synthetic)
+  add_executable(qwen4exp_dense_stq_parity tests/models/qwen4exp/dense_stq_parity.cu)
+  target_include_directories(qwen4exp_dense_stq_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dense_stq_parity PRIVATE model_qwen4exp_prefill kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_dense_stq_parity COMMAND qwen4exp_dense_stq_parity)
+  set_tests_properties(qwen4exp_dense_stq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -513,7 +527,8 @@ endif()
 
 if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp src/models/deepseek41/places.cpp
-  src/models/deepseek41/model.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
+  src/models/deepseek41/model.cpp
+  src/models/deepseek41/model_split_plan.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/session_node.cpp src/models/deepseek41/session_node_chain.cpp src/models/deepseek41/session_node_serve.cpp src/models/deepseek41/session_node_state.cpp src/models/deepseek41/session_node_worker.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
@@ -570,6 +585,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen35_split_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen35_split_plan_test COMMAND qwen35_split_plan_test)
+  # the words that tell a split's conversations on disk apart (host only)
+  add_executable(qwen35_state_words_test tests/models/qwen35/state_words_test.cpp)
+  target_include_directories(qwen35_state_words_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen35_state_words_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+  basalt_cpu_test(NAME qwen35_state_words_test COMMAND qwen35_state_words_test)
 endif()
 endif()
 

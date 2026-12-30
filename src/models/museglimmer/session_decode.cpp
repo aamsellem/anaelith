@@ -28,8 +28,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_logits_ = window_logits(head);
         head_gen_ = head_logits_ == sh_->blog ? sh_->blog_gen : 0;
         if (!want) continue;
+        err.clear();
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (!p) return {model::Status::Error, model::pick_failure_message("museglimmer", nullptr, err)};
+        if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+            return {model::Status::Error, model::pick_failure_message("museglimmer", "host sync", {}, cudaGetErrorString(se))};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -86,9 +89,14 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     head_rows_ = N;
     head_logits_ = logits_;
     head_gen_ = 0;
+    err.clear();
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
-        res = {model::Status::Error, "museglimmer: the pick failed"};
+    if (!p) {
+        res = {model::Status::Error, model::pick_failure_message("museglimmer", "tree", err)};
+        return true;
+    }
+    if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess) {
+        res = {model::Status::Error, model::pick_failure_message("museglimmer", "tree host sync", {}, cudaGetErrorString(se))};
         return true;
     }
     // the kept path: path[k] the node at depth k, out[k] the pick after it
