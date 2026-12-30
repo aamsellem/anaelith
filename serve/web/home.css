@@ -116,7 +116,7 @@ form.hint input { display: block; width: 100%; margin-top: 16px; padding: 10px 1
   main { display: flex; flex-direction: column; gap: 14px; padding: 16px 14px; min-height: calc(100% - 60px); } header { padding: 14px 16px 0; gap: 14px; } .brand { margin-inline-end: auto; font-size: 21px; gap: 9px; } #note { display: none; } #lang { max-width: 88px; font-size: 14.5px; } .adv { min-width: 0; font-size: 14.5px; line-height: 1.25; text-align: end; }
   .bar > .pic { padding: 9px; } .pic span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #card, #speed { display: none; }
-  #models { flex-direction: row; overflow-x: auto; justify-content: flex-start; margin: 0 -14px; padding: 0 14px 4px; scrollbar-width: none; flex: none; } .slab { flex: 0 0 236px; } .slab .can, .also { display: none; }
+  #models { flex-direction: row; overflow-x: auto; justify-content: flex-start; margin: 0 -14px; padding: 0 14px 4px; scrollbar-width: none; flex: none; } .slab { flex: 0 0 236px; } .slab .can, .also { display: none; } #models { align-items: flex-start; } .slab h2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .slab .is, .slab .why { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
   #chat { flex: 1; min-height: 60vh; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
