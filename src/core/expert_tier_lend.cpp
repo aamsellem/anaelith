@@ -41,11 +41,19 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
         before_e.clear();
         before_e.reserve(held.size());
         for (int32_t s : held) before_e.push_back(owner_[(size_t) s]);
+        // A copy the driver refuses is not fatal where RAM holds the expert too: its slot stays empty and the expert is
+        // recalled later. (Seen once in some forty Mistral 5 agent sessions of 82K tokens, "invalid argument", not reproduced.)
         auto copy = [&](uint8_t* dst, const uint8_t* src, uint64_t bytes) {
-            if (const cudaError_t ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, copy_stream_); ce != cudaSuccess) {
-                basalt::log::error(s_.area.c_str(), "tier keep copy: %s", cudaGetErrorString(ce));
-                tier_failed_ = true;
-            }
+            const cudaError_t ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, copy_stream_);
+            if (ce == cudaSuccess) return true;
+            (void) cudaGetLastError();
+            const uint8_t* arena = cache_.device_slot(0);
+            basalt::log::warn(s_.area.c_str(), "tier keep copy: %s (layer %d, %llu bytes from %+lld to %+lld; %lld of %lld bytes mapped, %llu lent, "
+                              "%lld of %lld slots live, %lld kept here of %lld)", cudaGetErrorString(ce), l, (unsigned long long) bytes,
+                              src ? (long long) (src - arena) : -1ll, dst ? (long long) (dst - arena) : -1ll, (long long) cache_.mapped_bytes(),
+                              (long long) cache_.full_mapped_bytes(), (unsigned long long) lent_bytes_, (long long) live_base(), (long long) nb, (long long) kept,
+                              (long long) live_n(l));
+            return false;
         };
         uint8_t* vacant = nullptr;
         auto move_slot = [&](int32_t src, int32_t dst) {
@@ -54,16 +62,18 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             if (old >= 0) {
                 // For equal-sized slots the previous move left a slot free on the same stream. Save the
                 // displaced copy there without making it resident or changing the order of later refills.
-                if (vacant && (vacant < save_end || l < staged_layers)) {
-                    copy(vacant, to, blob_bytes_at(l, old));
+                if (vacant && (vacant < save_end || l < staged_layers) && copy(vacant, to, blob_bytes_at(l, old)))
                     lent_copies_[base + old] = vacant;
-                }
                 res_[base + old] = -1;
             }
-            copy(to, slot_ptr(src), blob_bytes_at(l, e));
-            vacant = scratch && base_cap_.empty() && src < nb ? const_cast<uint8_t*>(slot_ptr(src)) : nullptr;
-            owner_[(size_t) dst] = e;
-            res_[base + e] = dst;
+            const bool there = copy(to, slot_ptr(src), blob_bytes_at(l, e));
+            if (!there) {
+                hot[(size_t) e] = 0;   // recalled below like every expert that was not kept
+                if (!pinned(l, e)) tier_failed_ = true;   // the card held the only copy
+            }
+            vacant = there && scratch && base_cap_.empty() && src < nb ? const_cast<uint8_t*>(slot_ptr(src)) : nullptr;
+            owner_[(size_t) dst] = there ? e : -1;
+            res_[base + e] = there ? dst : -1;
             owner_[(size_t) src] = -1;
         };
         if (base_cap_.empty()) {
