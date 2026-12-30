@@ -37,6 +37,19 @@ def coming_models() -> dict[str, str]:
         return {}
 
 
+def shelf() -> dict[str, dict]:
+    """What the starter of the server says of the packs on the disk, for the page: {name: {"gib": loaded, "ssd_gib": what stays on the SSD for want of
+    memory, "found": it is not one of the app's own, "no": [reason, figure] when it cannot run here}}, from the JSON file BASALT_SHELF points at."""
+    path = os.environ.get("BASALT_SHELF")
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {name: row for name, row in json.load(f).items() if isinstance(row, dict)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def current_name() -> str | None:
     """The extra name BASALT_CURRENT_NAME gives to the model on the card, whichever it is: a request under it never switches models."""
     return os.environ.get("BASALT_CURRENT_NAME") or None

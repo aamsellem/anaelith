@@ -3,7 +3,7 @@ import json
 import threading
 import time
 
-from serve.startup import coming_models
+from serve.startup import coming_models, shelf
 
 
 class UIState:
@@ -49,6 +49,8 @@ class UIState:
                         else self.router.starting_frame()
                     if coming := coming_models():
                         data = {**data, "coming": coming}
+                    if packs := shelf():
+                        data = {**data, "shelf": packs}
                     pack = lambda d: b"event: state\ndata: " + json.dumps(d, ensure_ascii=False).encode() + b"\n\n"
                     frame, config = pack(data), getattr(getattr(self.router, "shared", None), "config_text", None)
                     edit_frame = pack({**data, "config_restart": True}) if config is not None and config.pending() else frame

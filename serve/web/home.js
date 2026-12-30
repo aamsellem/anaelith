@@ -16,9 +16,11 @@ const t = (k, p = {}) => WORDS[lang][k].replace(/\{(\w)\}/g, (_, x) => p[x]);
 const num = (v, d = 0) => v.toLocaleString(lang === "ar" ? "ar-u-nu-latn" : lang, { minimumFractionDigits: d, maximumFractionDigits: d });
 
 /* ---- the state, live or played ---- */
+const broke = {};                                    // the last load of a model that failed: { id: why }
 let M = null, pick = "", hot = mem.get("anaelith.uncensored") === "1", want = null;      // want: { id, at } a load asked for
 const rows = () => (M && M.models) || [];
-const mains = () => rows().filter(m => !m.parent).sort((a, b) => a.id < b.id ? -1 : 1);      // always in the same place, whatever was used last
+const shelf = id => (M && M.shelf || {})[id] || {};      // what is known of its pack: its size, whether memory takes it, whether the app found it
+const mains = () => rows().filter(m => !m.parent).sort((a, b) => !!shelf(a.id).found - !!shelf(b.id).found || (a.id < b.id ? -1 : 1));      // always in the same place, whatever was used last
 const twinOf = m => rows().find(x => x.parent === m.id && typeof x.uncensored === "boolean");
 const onCard = m => m.status.value === "loaded" && m.parked_mib == null && !m.asleep;
 const cur = () => mains().find(m => m.id === pick) || mains().find(onCard) || null;
@@ -28,7 +30,7 @@ const loading = m => m.status.value === "loading" || !!(want && want.id === m.id
 
 function choose(m) {
   pick = m.id;
-  if (!onCard(m) && !(want && want.id === m.id)) { want = { id: m.id, at: performance.now() }; src.load(m.id); }
+  if (!onCard(m) && !(want && want.id === m.id)) { want = { id: m.id, at: performance.now() }; delete broke[m.id]; src.load(m.id); }
   paint();
 }
 function side(v) { hot = v; mem.set("anaelith.uncensored", v ? "1" : "0"); paint(); }
@@ -69,7 +71,7 @@ const live = {
       } catch (_) { note(t("off")); await new Promise(r => setTimeout(r, 2000)); }
     }
   },
-  load(id) { fetch("v1/load", { method: "POST", headers: head(), body: JSON.stringify({ model: id }) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }).catch(e => { want = null; note(e.message); paint(); }); },
+  load(id) { fetch("v1/load", { method: "POST", headers: head(), body: JSON.stringify({ model: id }) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }).catch(e => { want = null; broke[id] = e.message; note(e.message); paint(); }); },
   async say(body, on, signal) {
     const r = await fetch(`${API}v1/chat/completions`, { method: "POST", signal, headers: head(), body: JSON.stringify({ ...body, stream: true }) });
     if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || `HTTP ${r.status}`);
@@ -87,7 +89,7 @@ const src = window.ANAELITH_PLAYED ? window.ANAELITH_PLAYED({ receive, marks, on
 let drawn = "", centred = "";
 /* the models on their way: the server says why each is not served yet, {name: reason}; one that is off is not shown, a censored and uncensored pair is one */
 function soon() {
-  return Object.entries(M && M.coming || {}).filter(([id, why]) => !rows().some(m => m.id === id) && !/-Uncensored$/.test(id) && !/^it is off/.test(why)).map(([id, why]) => {
+  return Object.entries(M && M.coming || {}).filter(([id, why]) => !rows().some(m => m.id === id) && !/-Uncensored$/.test(id) && !/^it is off/.test(why) && !shelf(id).no).map(([id, why]) => {
     const p = /^downloading, (\d+) %/.exec(why);
     return { id, p: p ? +p[1] : null, is: p ? t("getP", { p: p[1] }) : /^waiting for its download/.test(why) ? t("get") : /^it joins/.test(why) ? t("soon") : why };
   });
@@ -95,17 +97,22 @@ function soon() {
 function paint() {
   const c = cur(), L = M && M.live || {}, now = mains().find(onCard), pct = L.load && Number.isFinite(L.load.percent) ? L.load.percent : null;
   const pair = c && twinOf(c); document.body.classList.toggle("hot", !!pair && hot); document.body.classList.toggle("dark", !now);
+  const gone = Object.entries(M && M.shelf || {}).filter(([, s]) => s.no).map(([id, s]) => `<article class="slab soon"><div class="go"><h2>${esc(pretty(id))}</h2><p class="is">${esc(t(`no_${s.no[0]}`, { n: s.no[1] }))}</p></div></article>`).join("");
+  let named = false; const also = found => found && !named ? (named = true, `<p class="also">${esc(t("found"))}</p>`) : "";
   const html = mains().map(m => {
+    const box = shelf(m.id), why = !onCard(m) && !loading(m) && (broke[m.id] || m.status.value === "failed" && m.status.error) || "";
     const w = twinOf(m), ld = loading(m), on = onCard(m), ins = (m.architecture || {}).input_modalities || [], k = m.context_length ? (m.context_length >= 1e6 ? `${Math.round(m.context_length / 1048576)}M` : `${Math.round(m.context_length / 1024)}K`) : "";
     const secs = mem.get(`anaelith.load.${m.id}`), is = ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : on ? t("on") : m.parked_mib != null || m.asleep ? t("parked") : secs ? t("awayT", { s: secs }) : t("away");
-    return `<article class="slab${on ? " on" : ""}${ld ? " ld" : ""}" data-m="${esc(m.id)}"><button type="button" class="go" data-go="${esc(m.id)}"${on ? ' aria-current="true"' : ""}><h2>${esc(pretty(m.id))}</h2><p class="is">${esc(is)}</p>`
-      + `<p class="can">${esc([ins.includes("video") ? t("vid") : ins.includes("image") ? t("img") : "", k ? t("ctx", { n: k }) : ""].filter(Boolean).join(lang === "ar" ? "، " : lang === "zh" ? "，" : ", "))}</p></button>`
+    return also(box.found) + `<article class="slab${on ? " on" : ""}${ld ? " ld" : ""}" data-m="${esc(m.id)}"><button type="button" class="go" data-go="${esc(m.id)}"${on ? ' aria-current="true"' : ""}><h2>${esc(pretty(m.id))}</h2><p class="is">${esc(why ? t("broke") : is)}</p>`
+      + `<p class="can">${esc([ins.includes("video") ? t("vid") : ins.includes("image") ? t("img") : "", k ? t("ctx", { n: k }) : "", box.gib ? t("size", { n: num(box.gib) }) : ""].filter(Boolean).join(lang === "ar" ? "، " : lang === "zh" ? "，" : ", "))}</p>`
+      + (why ? `<p class="why">${esc(why)}</p>` : box.ssd_gib ? `<p class="why">${esc(t("ssd", { n: box.ssd_gib }))}</p>` : "") + `</button>`
       + (w && c && c.id === m.id ? `<div class="sides" role="radiogroup" aria-label="${esc(pretty(m.id))}"><button type="button" role="radio" data-side="0" aria-checked="${!hot}">${esc(t("cen"))}</button><button type="button" role="radio" data-side="1" aria-checked="${hot}">${esc(t("unc"))}</button></div>` : "")
       + (ld ? `<div class="fill"><i style="width:${pct == null ? 12 : pct}%"></i></div>` : "") + `</article>`;
-  }).join("") + soon().map(x => `<article class="slab soon"><div class="go"><h2>${esc(pretty(x.id))}</h2><p class="is">${esc(x.is)}</p></div>${x.p == null ? "" : `<div class="fill"><i style="width:${x.p}%"></i></div>`}</article>`).join("");
+  }).join("") + soon().map(x => `<article class="slab soon"><div class="go"><h2>${esc(pretty(x.id))}</h2><p class="is">${esc(x.is)}</p></div>${x.p == null ? "" : `<div class="fill"><i style="width:${x.p}%"></i></div>`}</article>`).join("") + (gone ? also(true) + gone : "");
   if (html !== drawn) {
     const f = document.activeElement && document.activeElement.closest("#models") ? document.activeElement : null, sel = f && (f.dataset.go ? `[data-go="${CSS.escape(f.dataset.go)}"]` : `[data-side="${f.dataset.side}"]`);
-    const box = $("#models"), sx = box.scrollLeft; box.innerHTML = html; drawn = html; box.scrollLeft = sx;
+    const box = $("#models"), sx = box.scrollLeft, sy = box.scrollTop; box.innerHTML = html; drawn = html; box.scrollLeft = sx; box.scrollTop = sy; edges();
+    if (c && c.id !== centred && box.scrollHeight > box.clientHeight + 1 && box.scrollWidth <= box.clientWidth) { centred = c.id; const e = box.querySelector(`[data-m="${CSS.escape(c.id)}"]`); box.scrollTo({ top: e.offsetTop - box.offsetTop - (box.clientHeight - e.offsetHeight) / 2, behavior: still ? "auto" : "smooth" }); }
     if (c && c.id !== centred && box.scrollWidth > box.clientWidth) { centred = c.id; const e = box.querySelector(`[data-m="${CSS.escape(c.id)}"]`); box.scrollTo({ left: e.offsetLeft - box.offsetLeft - (box.clientWidth - e.offsetWidth) / 2, behavior: still ? "auto" : "smooth" }); }
     if (sel) { const e = $("#models " + sel); if (e) e.focus(); }
   }
@@ -116,6 +123,8 @@ function paint() {
   put("#speednote", L.queued ? t("queue", { n: L.queued }) : L.slots && L.slots.active > 1 ? t("many", { n: L.slots.active }) : L.state === "reading" ? t("reading") : "");
   document.querySelector(".pic").classList.toggle("no", !!c && !((c.architecture || {}).input_modalities || []).includes("image"));
 }
+function edges() { const b = $("#models"), room = b.scrollHeight - b.clientHeight; b.classList.toggle("above", room > 1 && b.scrollTop > 4); b.classList.toggle("below", room > 1 && b.scrollTop < room - 4); }      // the list goes on up or down: it fades there
+$("#models").onscroll = edges;
 $("#models").onclick = e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.side) side(b.dataset.side === "1"); else choose(mains().find(m => m.id === b.dataset.go)); };
 
 /* ---- the conversation ---- */
@@ -180,6 +189,7 @@ const core = window.HomeCore ? window.HomeCore($("#core")) : null;     // the ca
 const COOL = [127, 227, 230], DEEP = [58, 128, 168], EMBER = [255, 138, 60], ROSE = [206, 44, 92], GREY = [170, 200, 205];
 const mix = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k), rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`, ease = k => 1 - Math.pow(1 - Math.min(1, Math.max(0, k)), 3);
 function measure() {
+  edges();
   const d = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
   R = { core: $(".core").getBoundingClientRect(), speed: $("#speed").getBoundingClientRect(), chat: $("#chat").getBoundingClientRect(), slabs: [] };
   const c = $("#card").getBoundingClientRect(), k = R.core; R.rim = core ? Math.min(c.width / 2 - 8, (k.top + k.height / 2 - c.top + 22) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714, 340) : 86;
@@ -302,6 +312,6 @@ function ribbon(now, dt, lit, low, grow) {           // the speed of the last tw
     li.style.left = `${at}px`; li.style.opacity = fits ? Math.min(1, x * 6, (1 - x) * 14) : 0;
   }
 }
-function measureSlabs() { R.slabs = [...document.querySelectorAll(".slab")].map(e => { const b = e.getBoundingClientRect(); return { id: e.dataset.m, x: b.right, y: b.top + b.height / 2, h: b.height }; }); const c = $(".core").getBoundingClientRect(); if (c.top !== R.core.top || c.left !== R.core.left) measure(); }
+function measureSlabs() { const box = $("#models").getBoundingClientRect(); R.slabs = [...document.querySelectorAll(".slab[data-m]")].map(e => { const b = e.getBoundingClientRect(); return { id: e.dataset.m, x: b.right, y: b.top + b.height / 2, h: b.height }; }).filter(s => s.y > box.top && s.y < box.bottom); const c = $(".core").getBoundingClientRect(); if (c.top !== R.core.top || c.left !== R.core.left) measure(); }
 addEventListener("load", measure); measure(); requestAnimationFrame(frame); src.start();
 })();

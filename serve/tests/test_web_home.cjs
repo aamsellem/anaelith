@@ -18,7 +18,7 @@ for (const [l, w] of Object.entries(words)) {
   assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
   for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
 }
-const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name"));
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big"));
 assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
 
 // the page
@@ -53,6 +53,18 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
   assert.equal((b.html().match(/<article/g) || []).length, 3, "two models and one on its way: the pair is one slab, one that is off is none");
   assert.match(b.html(), /Downloading, 43 %/); assert.doesNotMatch(b.html(), /Off-Model|stale/);
   assert.match(b.html(), /data-side="1" aria-checked="false">Uncensored/);
+
+  // the packs that were found: after the app's own, with their size, what memory cannot take, and why one cannot run; a load that fails says so until the next try
+  { const f = boot(), found = [model("Hy4.1-flash-NVFP4"), model("Muse-Glimmer-1.5"), model("A-Broken", { status: { value: "failed", error: "no such <tensor>" } })];
+    const shelf = { "Hy4.1-flash-NVFP4": { gib: 88.8, found: true, ssd_gib: 9 }, "Muse-Glimmer-1.5": { gib: 18, found: false, ssd_gib: 0 }, "A-Broken": { gib: 3, found: true, ssd_gib: 0 }, "Half": { gib: 80, found: true, ssd_gib: 0, no: ["half", ""] }, "New": { gib: 8, found: true, ssd_gib: 0, no: ["family", "kimi3"] } };
+    const s = { models: found, live: { state: "idle", slots: { active: 0 } }, coming: { Half: "it cannot run here: half of a model", New: "it cannot run here: a family" }, shelf };
+    await f.state(s);
+    const names = [...f.html().matchAll(/<h2>([^<]*)/g)].map(m => m[1]);
+    assert.deepEqual(names, ["Muse Glimmer 1.5", "A-Broken", "Hy4.1-flash-NVFP4", "Half", "New"]); assert.equal(f.html().split('class="also"').length, 2, "one heading");
+    assert.match(f.html(), /1M context, 89\sGB/); assert.match(f.html(), /9 GB will not fit/); assert.match(f.html(), /no such &lt;tensor&gt;/); assert.match(f.html(), /\(kimi3\)/); assert.doesNotMatch(f.html(), /it cannot run here/);
+    assert.ok(!/data-go="(Half|New)"/.test(f.html()), "one that cannot run is no button");
+    f.ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: { message: "out of memory" } }) });
+    f.$("#models").onclick(click({ go: "Hy4.1-flash-NVFP4" })); await tick(); assert.match(f.html(), /did not load.*out of memory/s); }
 
   // the switch changes the name a question goes to, with no load
   b.$("#models").onclick(click({ side: "1" }));

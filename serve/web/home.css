@@ -27,7 +27,11 @@ main { position: relative; flex: 1; min-height: 0; display: grid; gap: 0 44px; p
   grid-template: "models card chat" minmax(0, 1fr) "speed speed chat" 214px / 300px minmax(240px, 1fr) minmax(360px, 440px); }
 
 /* the models: slabs of dark glass, the one on the card catches the light */
-#models { grid-area: models; display: flex; flex-direction: column; gap: 14px; justify-content: center; }
+#models { grid-area: models; display: flex; flex-direction: column; gap: 14px; justify-content: safe center; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(157, 181, 186, .3) transparent; }
+#models > * { flex-shrink: 0; }
+#models.below { -webkit-mask-image: linear-gradient(#000 calc(100% - 44px), transparent); mask-image: linear-gradient(#000 calc(100% - 44px), transparent); }
+#models.above { -webkit-mask-image: linear-gradient(transparent, #000 44px); mask-image: linear-gradient(transparent, #000 44px); }
+#models.above.below { -webkit-mask-image: linear-gradient(transparent, #000 44px, #000 calc(100% - 44px), transparent); mask-image: linear-gradient(transparent, #000 44px, #000 calc(100% - 44px), transparent); }
 .slab { position: relative; border-radius: 6px 20px 20px 6px; background: linear-gradient(100deg, var(--slab), rgba(46, 66, 73, .38)); border: 1px solid var(--edge); transition: border-color .5s, background .5s; }
 .slab > .go { display: block; width: 100%; text-align: start; padding: 16px 20px 15px; border-radius: inherit; }
 .slab h2 { font-size: 19px; font-weight: 500; line-height: 1.25; }
@@ -42,6 +46,9 @@ main { position: relative; flex: 1; min-height: 0; display: grid; gap: 0 44px; p
 .sides button { flex: 1; padding: 6px 8px; border-radius: 9px; font-size: 14.5px; color: var(--mist); transition: background .35s, color .35s; }
 .sides button[aria-checked="true"] { background: rgb(var(--lit) / .2); color: var(--white); }
 
+.slab h2, .slab .why { overflow-wrap: anywhere; }
+.slab .why { margin-top: 5px; color: #FFC9A3; font-size: 14.5px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.also { margin: 8px 4px 0; color: var(--mist); font-size: 14.5px; line-height: 1.35; }
 .slab.soon { opacity: .72; } .slab.soon:hover { border-color: var(--edge); }
 
 /* the graphics card, where one model at a time comes to life */
@@ -109,7 +116,7 @@ form.hint input { display: block; width: 100%; margin-top: 16px; padding: 10px 1
   main { display: flex; flex-direction: column; gap: 14px; padding: 16px 14px; min-height: calc(100% - 60px); } header { padding: 14px 16px 0; gap: 14px; } .brand { margin-inline-end: auto; font-size: 21px; gap: 9px; } #note { display: none; } #lang { max-width: 88px; font-size: 14.5px; } .adv { min-width: 0; font-size: 14.5px; line-height: 1.25; text-align: end; }
   .bar > .pic { padding: 9px; } .pic span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #card, #speed { display: none; }
-  #models { flex-direction: row; overflow-x: auto; justify-content: flex-start; margin: 0 -14px; padding: 0 14px 4px; scrollbar-width: none; flex: none; } .slab { flex: 0 0 236px; } .slab .can { display: none; }
+  #models { flex-direction: row; overflow-x: auto; justify-content: flex-start; margin: 0 -14px; padding: 0 14px 4px; scrollbar-width: none; flex: none; } .slab { flex: 0 0 236px; } .slab .can, .also { display: none; }
   #chat { flex: 1; min-height: 60vh; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
