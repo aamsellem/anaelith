@@ -673,6 +673,7 @@ int main(int argc, char** argv) {
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         for (int heads : {24, 40}) expect(test_scan_tc(do_bench, heads), "gdp_scan_tc output and state");
         test_gdp_commit();
+        test_idx_batch();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
