@@ -267,13 +267,13 @@ void ExpertPool::worker(int id) {
                 continue;
             }
             std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].s.store(kSleeping, std::memory_order_relaxed);
+            wstate_[(size_t) id].s.store(kSleeping, std::memory_order_release);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].s.store(kParked, std::memory_order_relaxed);
+            wstate_[(size_t) id].s.store(kParked, std::memory_order_release);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
