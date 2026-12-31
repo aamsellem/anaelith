@@ -146,7 +146,7 @@ bool SessionRequest::splice_live(bool parked_one) {
             p.progress = [](int) { basalt::core::progress_beat(); };
             p.live = [](int) { basalt::core::progress_beat(); };
             if (may_stop) p.stop = [this] { return runtime_.halted(); };
-            p.others = grid > 0;
+            p.others = p.between = grid > 0;
             const bool beside = grid > 0 && e - a >= s.prefill_beside_rows();
             bool failed = false;
             const auto r = beside ? read_beside(p, failed) : s.prefill_chunk(p);
@@ -173,6 +173,11 @@ bool SessionRequest::splice_live(bool parked_one) {
     // the stretches go to their new places first; the changed tokens are then read into the gaps
     std::vector<basalt::model::ModelSession::CellMove> moves;
     for (const SpliceKeep& k : plan) moves.push_back({k.from, k.to, k.len});
+    struct Kept {   // the cells behind the reads below stay
+        basalt::model::ModelSession& s;
+        ~Kept() { (void) s.keep_cells(0); }
+    } kept_cells{s};
+    if (!s.keep_cells(d.end).ok()) return false;
     if (const auto r = s.move_cells(moves); !r.ok()) return r.status == basalt::model::Status::Refused ? false : fail(r.message);
     runtime_.conversations->limit_reuse(d.prefix);
     const auto t1 = Clock::now();

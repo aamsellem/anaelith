@@ -108,6 +108,11 @@ bool SessionRuntime::settle_piece(int b) {
     } adapted{s};
     s.set_adapter(idle_is_live(b) ? adapter_cached : bs[(size_t) b].adapter);
     s.hold_drafter(true);   // its memory is of the same tokens
+    struct Kept {   // what lies behind the piece stays
+        basalt::model::ModelSession& s;
+        ~Kept() { (void) s.keep_cells(0); }
+    } kept_cells{s};
+    if (const auto r = s.keep_cells(L); !r.ok()) return s.hold_drafter(false), say(r.message);
     if (exact) {
         (void) s.set_history(ids.data(), from);
         if (const auto r = restore_running_from(exact->state_a, from); !r.ok()) return put_back(), say(r.message);

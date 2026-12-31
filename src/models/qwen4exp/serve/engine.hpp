@@ -820,6 +820,33 @@ private:
     basalt::model::Result slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                                   basalt::core::ConversationKvRead& kv, int64_t positions);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
+    // ---- a conversation changed in its middle (slot_splice.cpp)
+    bool splices_cells() const;
+    basalt::kernels::QsaShapes splice_shapes() const;
+    bool slot_still(int b, const char* what, std::string& e);
+    basalt::model::Result slot_move_cells(int b, const std::vector<basalt::model::ModelSession::CellMove>& moves);
+    size_t slot_splice_bytes(int64_t n) const;
+    basalt::model::Result slot_host_cells(int b, int64_t pos, int64_t n, uint8_t* host, bool to_host);
+    basalt::model::Result slot_shift_state(int b, int64_t from, int64_t to);
+    /// A slot whose cells below `end` stay while parts before them are read (ModelSession::keep_cells).
+    struct KeptCells {
+        int64_t end = 0;             ///< 0: off
+        int64_t row = -1;            ///< the pooled row put aside: the block's the position stands in (-1: none)
+        void* dev = nullptr;         ///< a layer's two rows put aside, then a layer's cells past the read's end
+        std::vector<uint8_t> rows;   ///< the pooled rows a read that may be given up goes over
+    };
+    std::vector<KeptCells> kept_;
+    KeptCells* kept(int b);
+    basalt::model::Result keep_cells(int b, int64_t end);
+    basalt::model::Result keep_leave(int b);
+    basalt::model::Result keep_arrive(int b, int64_t pos);
+    basalt::model::Result keep_before(int b, int64_t pos, int64_t end, bool may_stop);
+    basalt::model::Result keep_after(int b, int64_t pos, int64_t end, int64_t done);
+    void keep_row(int b, int64_t row, int which, bool back);
+    void keep_band(int b, int64_t pos, bool back);
+    basalt::model::Result keep_done();
+    basalt::model::Result slot_zero_running(int b);
+    bool df_hold_ = false;   ///< the prompt read now is of tokens the block drafter has read (ModelSession::hold_drafter)
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self = nullptr);
     bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);

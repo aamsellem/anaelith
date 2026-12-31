@@ -743,7 +743,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             } else if (!drafter_prefill_at_base(rt_.vis_sel_off_, set_table,
                            [&] { return rt_.mtp.prefill_store(owner, R_rows, nxt.data(), T, p0, ce, first_needed); })) return false;
         }
-        if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
+        if (rt_.df_on && !rt_.df_hold_) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = head.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);

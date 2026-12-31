@@ -135,6 +135,38 @@ public:
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
+    // a conversation joined again after a change in its middle (slot_splice.cpp). <|im_start|>, `user`, a line's end, <tool_response>
+    static constexpr int32_t kStart = 248045, kUser = 846, kLine = 198, kToolResult = 248066;
+    bool splices_cells() const override { return e_.splices_cells(); }
+    // a tool's result opens a message of its own, and its turn is no user's
+    bool opens_message(int32_t t) const override { return t == kStart || t == kToolResult; }
+    template <class T>
+    static bool user_turn(const T* ids, int64_t i, int64_t n) {
+        return ids[i] == kStart && i + 1 < n && ids[i + 1] == kUser && !(i + 3 < n && ids[i + 2] == kLine && ids[i + 3] == kToolResult);
+    }
+    int64_t first_user_turn(const int32_t* ids, int64_t n) const override {
+        for (int64_t i = 0; i < n; ++i)
+            if (user_turn(ids, i, n)) return i;
+        return n;
+    }
+    int64_t last_user_turn(const int64_t* ids, int64_t n, int64_t from) const override {
+        for (int64_t i = n - 1; i > from; --i)
+            if (user_turn(ids, i, n)) return i;
+        return -1;
+    }
+    int splice_run_up() const override { return 256; }
+    int splice_few() const override { return (int) e_.o.short_read; }
+    double splice_read_rate() const override { return 15.0; }
+    size_t splice_bytes(int64_t n) const override { return e_.slot_splice_bytes(n); }
+    basalt::model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override { return e_.slot_host_cells(b_, pos, n, host, true); }
+    basalt::model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override {
+        return e_.slot_host_cells(b_, pos, n, const_cast<uint8_t*>(host), false);
+    }
+    basalt::model::Result move_cells(const std::vector<CellMove>& moves) override;
+    basalt::model::Result shift_state(int64_t from, int64_t to) override;
+    basalt::model::Result keep_cells(int64_t end) override;
+    void hold_drafter(bool on) override { e_.df_hold_ = on; }
+
     // pictures
     bool reads_patches() const override;
     void images_begin(const std::vector<ImageKvHold>& holds) override;
@@ -244,6 +276,8 @@ private:
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
     int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding
+    int32_t last_two_[2] = {-1, -1};   ///< the last tokens set_history named
+    bool note_again_ = false;   ///< the reads so far were a joined conversation's changes: the drafter has not seen the prompt's words
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

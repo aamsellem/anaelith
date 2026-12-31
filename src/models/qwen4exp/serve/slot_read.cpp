@@ -196,7 +196,8 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
             mtp.begin_request(ids, last + 1);
         }
     }
-    if (df_on && claimed) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (df_on && (claimed || (self != nullptr && std::exchange(self->note_again_, false))))
+        dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
     if (dm_on && claimed) dmtp.note_prompt(ids32, last + 1);
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
@@ -396,6 +397,7 @@ bool Engine::loan_release(const std::vector<uint32_t>& hist, bool release_own, s
 
 bool Session::beside_ok(std::string& why) const {
     if (read_pictures_) { why = "the read's pictures"; return false; }
+    if (e_.kept(b_) != nullptr) { why = "cells kept behind the read"; return false; }
     return e_.read_beside_ok(why, b_, read_from_);
 }
 

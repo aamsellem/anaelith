@@ -577,6 +577,9 @@ public:
         int64_t from = 0, to = 0, n = 0;
     };
     virtual Result move_cells(const std::vector<CellMove>& moves) { (void) moves; return {Status::NotImplemented, "this model's cells do not move"}; }
+    /// The cells below `end` stay as they are while parts before them are read again (0: no longer): a model whose reads write past
+    /// their own end puts back what they spoil there. Set before the first cell moves.
+    virtual Result keep_cells(int64_t end) { (void) end; return {}; }
     /// While on, the prompt path stays open between short reads (its buffers and what the expert tier lent it).
     virtual void hold_prompt(bool on) { (void) on; }
     virtual Result cells_in(int64_t pos, int64_t n, const uint8_t* host) { (void) pos; (void) n; (void) host; return {Status::NotImplemented, "this model's cells do not move"}; }

@@ -709,6 +709,7 @@ Result Session::set_logit_bias(const float* bias) {
 
 Result Session::set_history(const int32_t* tokens, int64_t n) {
     clear_drawn();
+    last_two_[0] = n >= 2 ? tokens[n - 2] : -1, last_two_[1] = n >= 1 ? tokens[n - 1] : -1;
     e_.slot_set_history(b_, tokens, n);
     return {};
 }
@@ -774,10 +775,25 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     else if (!e_.gdn_current(b_, "prompt", true, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
-    const int64_t stopped = e_.slot_read(b_, r, err, this);
+    int64_t stopped;
+    if (e_.kept(b_) != nullptr) {   // cells behind this read stay
+        const int64_t end = r.pos + r.n_tokens;
+        int64_t done = r.pos;
+        basalt::model::PrefillRequest own = r;
+        own.progress = [&](int n) {
+            done = r.pos + n;
+            if (r.progress) r.progress(n);
+        };
+        if (const Result k = e_.keep_before(b_, r.pos, end, (bool) r.stop); !k.ok()) return k;
+        stopped = e_.slot_read(b_, own, err, this);
+        if (stopped == 0) done = end;
+        if (const Result k = e_.keep_after(b_, r.pos, end, done); !k.ok()) return k;
+    } else {
+        stopped = e_.slot_read(b_, r, err, this);
+    }
     if (stopped == 0) {
         // windows run before the next chunk on the whole expert cache: the loan goes back
-        if (r.between && r.rows_after > 0 && !e_.read_pause(err)) return {Status::Error, err};
+        if (r.between && r.rows_after != 0 && !e_.read_pause(err)) return {Status::Error, err};
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};

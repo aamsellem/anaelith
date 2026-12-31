@@ -197,6 +197,7 @@ bool Engine::drop_shared_slot(int b, std::string& e) {
 Result Engine::zero_slot(int b, int64_t keep_cells) {
     std::string e;
     kv_short = false;
+    if (kept(b)) return slot_zero_running(b);   // its first tokens are read again, what follows them stays
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return {Status::Error, e};

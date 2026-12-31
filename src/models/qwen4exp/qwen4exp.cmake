@@ -26,6 +26,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ple.cu
   src/models/qwen4exp/kernels/ple_dev.cu
   src/models/qwen4exp/kernels/kv_q8.cu
+  src/models/qwen4exp/kernels/qsa_shift.cu
   src/models/qwen4exp/kernels/kv_k8v5.cu
   src/models/qwen4exp/kernels/kv_stream.cu
   src/models/qwen4exp/kernels/kv_stream_warm_seed.cu

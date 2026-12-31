@@ -70,6 +70,7 @@ Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     clear_drawn();
+    if (const Result k = e_.keep_arrive(b_, pos); !k.ok()) return k;
     if (const Result rr = e_.slot_running_restored(b_, pos, head); !rr.ok()) return rr;
     bind_gen();
     return {};
@@ -77,8 +78,25 @@ Result Session::running_restored(int64_t pos, const uint8_t* head) {
 
 Result Session::running_restore_begin(int64_t) {
     std::string err;
+    if (const Result k = e_.keep_leave(b_); !k.ok()) return k;
     if (!e_.slot_restore_begin(b_, err)) return {Status::Error, err};
     return {};
+}
+
+// ---- a conversation joined again after a change in its middle (slot_splice.cpp)
+Result Session::move_cells(const std::vector<CellMove>& moves) {
+    clear_drawn();
+    return e_.slot_move_cells(b_, moves);
+}
+
+Result Session::shift_state(int64_t from, int64_t to) {
+    e_.slot_set_history(b_, last_two_, 2);   // a state made elsewhere brings the tokens it was made behind
+    return e_.slot_shift_state(b_, from, to);
+}
+
+Result Session::keep_cells(int64_t end) {
+    if (end <= 0 && e_.kept(b_) != nullptr) note_again_ = true;
+    return e_.keep_cells(b_, end);
 }
 
 size_t Session::cells_bytes(int64_t positions) const { return e_.o.node_on() ? 0 : e_.slot_cells_bytes(b_, positions); }
