@@ -23,7 +23,7 @@ from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.session_dates import session_date_kw
-from serve.startup import RETRY_AFTER_S, card_once, choose_download, choose_settings, current_row
+from serve.startup import RETRY_AFTER_S, card_once, choose_download, choose_second, choose_settings, current_row
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
@@ -79,6 +79,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/model-settings": "a model's settings can be changed",
     "/api/model-download": "a model can be downloaded",
+    "/api/second": "the second machine can be paired",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
@@ -749,6 +750,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(404, {"error": {"message": "no model of that name to download"}})
                         return
                     self._json(202, done)
+                    return
+                if path == "/api/second":
+                    done = choose_second(req)
+                    self._json(200 if done else 404, done or {"error": {"message": "this server has no second machine"}})
                     return
                 if path in ("/api/pricing", "/api/totals-reset"):
                     # A model change since the dialog opened must not redirect an edit to another account.

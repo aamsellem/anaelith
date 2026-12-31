@@ -43,7 +43,7 @@ from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
-from serve.startup import READY, REGISTER_WAIT_S, STARTING, coming_reason, current_name
+from serve.startup import READY, REGISTER_WAIT_S, STARTING, coming_reason, current_name, hold_reason
 from serve.util.console import tagged
 
 from serve.router_queue import (FAILED, GRANTED, LEFT, POOL_PREFIX_LIMIT, WAITING,
@@ -214,6 +214,9 @@ class Router(RouterQueue, RouterStatus):
         name = self.real_name(name)
         if (coming := coming_reason(name)) is not None and self.service_for(name) is None:
             raise ModelUnavailable(f"{name} is not ready: {coming}")
+        held = self.service_for(name)
+        if held is not None and (why := hold_reason(base_of(held).model)) is not None and not base_of(held).loaded():
+            raise ModelUnavailable(f"{name} cannot be loaded now: {why}")      # said before the model on the card leaves for nothing
         if self.registry is None or (self.registry.done and self.registry.slot_for(name) is None):
             return
         outcome, slot = self.registry.wait(name, REGISTER_WAIT_S)

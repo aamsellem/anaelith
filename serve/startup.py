@@ -51,6 +51,61 @@ def shelf() -> dict[str, dict]:
         return {}
 
 
+def _object_of(variable: str) -> dict:
+    """The JSON object in the file an environment variable names; {} without the variable, the file or an object in it."""
+    path = os.environ.get(variable)
+    try:
+        with open(path, encoding="utf-8") as f:
+            out = json.load(f)
+        return out if isinstance(out, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def second() -> dict:
+    """The second machine of a model split over two, for the page: {"address", "state", "paired", "ms", "packs", "engine", "gpu", "ram", "disk"}, as the
+    starter of the server hears of it and writes it to the file BASALT_SECOND names."""
+    return _object_of("BASALT_SECOND")
+
+
+def hold_reason(name) -> str | None:
+    """Why the model `name` cannot be loaded now although it is served, from {name: reason} in the file BASALT_HOLD names: its other half is on a machine
+    that does not answer. Asked before the model on the card leaves."""
+    why = _object_of("BASALT_HOLD").get(name) if isinstance(name, str) else None
+    return why if isinstance(why, str) else None
+
+
+def engine_extra(name) -> dict[str, str]:
+    """Environment variables for that model's engine alone, from {name: {variable: value}} in the file BASALT_ENGINE_ENV names."""
+    own = _object_of("BASALT_ENGINE_ENV").get(name) if isinstance(name, str) else None
+    return {k: v for k, v in own.items() if isinstance(v, str)} if isinstance(own, dict) else {}
+
+
+def choose_second(req: dict) -> dict | None:
+    """The page's pairing with the second machine: {"code": "ABCD-EFGH"}, the code the other one's page shows, or {"forget": true}. Kept in the JSON file
+    BASALT_PAIR names, for the starter of the server. None without it."""
+    path = os.environ.get("BASALT_PAIR")
+    if not path:
+        return None
+    if extra := set(req) - {"code", "forget"}:
+        raise ValueError(f"{sorted(extra)[0]}: not known here; code and forget are")
+    code = None
+    if req.get("forget") is not True:
+        code = "".join(c for c in str(req.get("code") or "").upper() if c.isalnum())
+        if len(code) != 8 or not code.isascii():
+            raise ValueError("code: the eight letters and figures the second machine's page shows")
+    with CHOICES_LOCK:
+        kept = _object_of("BASALT_PAIR")
+        kept.pop("code", None)
+        if code:
+            kept["code"] = code
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        os.chmod(path + ".tmp", 0o600)
+        os.replace(path + ".tmp", path)
+    return {"status": "paired" if code else "forgotten"}
+
+
 LIVE_SETTINGS = ("effort", "temperature")      # what a request that names none gets: changed without a restart
 
 
@@ -150,6 +205,8 @@ def current_name() -> str | None:
 def current_row(rows: list[dict]) -> dict | None:
     """That name's row for /v1/models: what every model listed can do, so that it stays true after a switch. None without the name or a model."""
     name = current_name()
+    packs = shelf()
+    rows = [r for r in rows if not packs.get(r["id"], {}).get("duo") and not packs.get(r.get("parent"), {}).get("duo")] or rows      # one that needs a second machine does not lower it
     if not name or not rows:
         return None
     inputs = [r.get("architecture", {}).get("input_modalities") or ["text"] for r in rows]

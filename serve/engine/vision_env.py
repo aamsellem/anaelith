@@ -82,7 +82,8 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     if cfg.get("ram_table_share"):
         env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
-    return env
+    from serve.startup import engine_extra       # here: startup imports this package
+    return {**env, **engine_extra(cfg.get("model_name"))}
 
 
 VISION_MODES = ("off", "dynamic", "cpu")
