@@ -73,15 +73,28 @@ The answers hold. On the 60 changed values, Nano gets 60 of 60 right and Muse 59
 again, and none is answered with the old value. After 60 edits one after the other, 20 of 20 questions on changed values and 20 of 20 on
 untouched ones are right on both models.
 
+Qwen4-35B-A3B does it too. Its keys hold their position, so they are turned to the new one, and the changed passage is read on from a
+state saved every 16K tokens.
+
+| Time to the first word, Qwen4-35B-A3B | kept | read again |
+|---|---:|---:|
+| The clock moved, 210K tokens | **0.1 s** | 13 s |
+| Three old tool results cleared | **1.1 s** | 13 s |
+| 16 files replaced | **7.8 s** | 12 s |
+| A 45-turn agent session, all the waiting together | **25 s** | 189 s |
+
+The agent session gets 45 of 45 answers right both ways. After 60 edits one after the other in 199K tokens, 271 of 281 answers are right,
+against 276 of 283 when everything is read again. Reading a long new prompt is about 1 % slower.
+
 What to know:
 
 - Right after a change the memory is close to a whole read's, not identical. While no request waits, the engine reads the conversation
   again in place, and at the end nothing of the old text is left in it.
 - A changed instruction or tool in the system prompt is always read whole. Only clocks and identifiers may move there.
-- It is on in the Nano and Muse apps, and with `BASALT_SPLICE=2048` from the sources (branch `one-116`).
+- It is on in the Nano, Muse and Qwen4 apps, and with `BASALT_SPLICE=2048` from the sources.
 
 Composing such states has been studied for other models. How it works here, its limits and the papers:
-[changed-prompts.md](https://github.com/aamsellem/anaelith/blob/one-116/docs/architecture/changed-prompts.md).
+[changed-prompts.md](https://github.com/aamsellem/anaelith/blob/one-134/docs/architecture/changed-prompts.md).
 
 ## Mistral 5, from day one
 
