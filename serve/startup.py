@@ -163,7 +163,9 @@ def card_once(rows: list[dict]) -> dict | None:
     """That name's model card for Olares Router, given out once, and once more when it says something else (a longer context, pictures):
     BASALT_CARD_ONCE names the file that keeps the last one. A Router that reads the models from /v1/models takes no capability from there,
     and one that is always given a card lists that model alone; after one card it keeps what the card said."""
-    path, row = os.environ.get("BASALT_CARD_ONCE"), current_row(rows)
+    if any(r.get("status", {}).get("value") == STARTING for r in rows):
+        return None                              # still being checked: its row says nothing of pictures yet, and each card costs the other names
+    path, row = os.environ.get("BASALT_CARD_ONCE"), current_row([r for r in rows if "architecture" in r])      # without: refused at the start
     if not path or row is None or "context_length" not in row:
         return None
     keys = ["function_calling", "parallel_function_calling", "tool_choice", "reasoning", "reasoning_effort"] + (["vision"] if "image" in row["architecture"]["input_modalities"] else [])

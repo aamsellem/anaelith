@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
+from serve import startup  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.router import Router  # noqa: E402
 from serve.service import Service  # noqa: E402
@@ -240,6 +241,15 @@ class CurrentName(Base):
             self.assertEqual(self.get("/api/model-spec")[0], 404)
             self.assertEqual(len(self.get("/v1/models")[1]["data"]), 2)
         self.assertFalse(self.once.exists())
+
+    def test_no_card_before_every_model_is_checked(self):
+        row = lambda name, state, **k: {"id": name, "status": {"value": state}, "context_length": 1000, **k}
+        sees = {"architecture": {"input_modalities": ["text", "image"]}}
+        self.assertIsNone(startup.card_once([row("One", "loaded", **sees), row("Two", startup.STARTING)]))
+        self.assertFalse(self.once.exists())
+        card = startup.card_once([row("One", "loaded", **sees), row("Two", startup.FAILED)])         # one that cannot run says nothing
+        self.assertTrue(card["supports"]["supports_vision"])
+        self.assertIsNone(startup.card_once([row("One", "unloaded", **sees)]))
 
     def test_it_tells_the_router_it_is_ready(self):
         self.assertEqual(self.get("/api/progress"), (200, {"phase": "ready"}))
