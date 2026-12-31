@@ -154,9 +154,15 @@ public:
             if (user_turn(ids, i, n)) return i;
         return -1;
     }
-    int splice_run_up() const override { return 256; }
+    // the recurrent layers shape every key and value: behind another place's state a passage's cells come close to a whole read's after
+    // some thousand tokens (their keys' cosine under 0.9 for one 512-token stretch in 32 with 256 of them, one in 65 with 3,072)
+    int splice_run_up() const override { return 3072; }
     int splice_few() const override { return (int) e_.o.short_read; }
+    int64_t splice_near() const override { return 16384; }
+    int64_t splice_rung() const override { return 16384; }
+    int splice_rungs() const override { return 12; }
     double splice_read_rate() const override { return 15.0; }
+    SpliceCosts splice_costs() const override { return {0.06, 0.02, 0.0006}; }
     size_t splice_bytes(int64_t n) const override { return e_.slot_splice_bytes(n); }
     basalt::model::Result cells_out(int64_t pos, int64_t n, uint8_t* host) override { return e_.slot_host_cells(b_, pos, n, host, true); }
     basalt::model::Result cells_in(int64_t pos, int64_t n, const uint8_t* host) override {

@@ -107,6 +107,8 @@ public:
     bool park_idle_slot(int b);
     bool can_splice() const override;
     bool splice_stops() const override { return can_splice() && !splice_rules_of().dear(); }
+    int rungs() const override { return splice_stops() ? sessions_[0]->splice_rungs() : 0; }
+    int64_t rung_every() const override { return sessions_[0]->splice_rung(); }
     double splice_rate() const override { return splice_rules_of().rate; }
     SpliceRules splice_rules_of() const;
     // session_settle.cpp

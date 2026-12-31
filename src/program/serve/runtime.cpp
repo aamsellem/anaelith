@@ -489,7 +489,7 @@ void Runtime::promote_rungs(std::vector<ConvCheckpoint>& chain) {
     for (size_t k = 0; k + 2 < on.size(); ++k) {   // the two latest are turns still
         ConvCheckpoint& c = chain[on[k]];
         const int64_t p = (int64_t) c.ids.size();
-        if (k > 0 && !c.rung && !c.anchor && !c.settle && !c.seam && c.imgs.empty() && p - last >= basalt::program::conv_cache::kRungEvery / 2) c.rung = true;
+        if (k > 0 && !c.rung && !c.anchor && !c.settle && !c.seam && c.imgs.empty() && p - last >= rung_every() / 2) c.rung = true;
         if (c.rung || c.anchor || k == 0) last = p;
     }
     thin_rungs(chain);

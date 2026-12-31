@@ -17,7 +17,9 @@ bool SessionRuntime::can_splice() const { return sessions_[0]->splices_cells() &
 SpliceRules SessionRuntime::splice_rules_of() const {
     const basalt::model::ModelSession& s = *sessions_[0];
     const basalt::model::ModelSession::SpliceCosts c = s.splice_costs();
-    return splice_rules(s.splice_run_up(), s.splice_window(), 1000.0 * s.splice_read_rate(), s.splice_few(), c.open, c.few_open, c.few_row);
+    SpliceRules r = splice_rules(s.splice_run_up(), s.splice_window(), 1000.0 * s.splice_read_rate(), s.splice_few(), c.open, c.few_open, c.few_row);
+    if (!r.dear()) r.near = s.splice_near();
+    return r;
 }
 
 SpliceDecision SessionRuntime::splice_of(const std::vector<int32_t>& held, const std::vector<ConvCheckpoint>& chain, const std::vector<int32_t>& prompt,

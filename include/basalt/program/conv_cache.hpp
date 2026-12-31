@@ -50,11 +50,6 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, siz
 /// earlier turn ends to resume from.
 constexpr size_t kSlotCheckpoints = 3;
 
-/// The states a chain keeps along its conversation for a model that joins changed prompts (program/splice_plan.hpp), beside the
-/// others, and the tokens between two as a read takes them.
-constexpr size_t kRungs = 8;
-constexpr int64_t kRungEvery = 49152;
-
 /// The rung to drop once there are too many: the one whose neighbours are closest, so the ones left stay spread out (`at`: their
 /// positions, ascending; two or more).
 inline size_t rung_victim(const std::vector<int64_t>& at) {

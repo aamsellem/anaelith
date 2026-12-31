@@ -555,6 +555,11 @@ public:
     virtual size_t splice_bytes(int64_t n) const { return cells_bytes(n); }
     /// The tokens before a change whose reading brings another place's running state to this one.
     virtual int splice_run_up() const { return 512; }
+    /// How far before a change a state of the conversation may stand for the change to be read on from it, and the tokens between the states
+    /// a long read leaves along its way for that, of which a conversation keeps `splice_rungs`.
+    virtual int64_t splice_near() const { return 4096; }
+    virtual int64_t splice_rung() const { return 49152; }
+    virtual int splice_rungs() const { return 8; }
     /// The tokens a running state holds as they were (a sliding window's ring), beside what it remembers of all before them.
     virtual int splice_window() const { return 0; }
     /// The running state just restored at position `to` was made at `from`: what it holds of positions follows.

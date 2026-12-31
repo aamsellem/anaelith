@@ -286,6 +286,10 @@ public:
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 
+    /// Called at each QSA layer of a chunk with the layer's ordinal, the chunk's raw indexer keys (device, [T][idx_dim], until the layer's
+    /// next product) and the k_norm weights they are pooled with, after the append: what it launches goes on `stream`, before the next use.
+    std::function<void(size_t layer, const float* raw, const float* gamma, int64_t T, int64_t pos0, void* stream)> on_indexer_keys;
+
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
     uint64_t stage_reserve_bytes = 0;  ///< device bytes to leave free when adding temporary disk KV stages

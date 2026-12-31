@@ -153,6 +153,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_reading_claims_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_reading_claims_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_reading_claims_test COMMAND qwen4exp_reading_claims_test)
+
+  # the indexer keys of cells that move with a changed prompt
+  add_executable(qwen4exp_indexer_keys_test tests/models/qwen4exp/serve/indexer_keys_test.cpp)
+  target_include_directories(qwen4exp_indexer_keys_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_indexer_keys_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_indexer_keys_test COMMAND qwen4exp_indexer_keys_test)
   # an image the expert cache cannot lend for is named by what it needs (#2886), and tensor mode's limit (host only)
   add_executable(qwen4exp_image_refusal_test tests/models/qwen4exp/serve/image_refusal_test.cpp)
   target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -12,6 +12,7 @@
 #include "node_stage.hpp"
 #include "loan_moves.hpp"
 #include "pipe_gate.hpp"
+#include "indexer_keys.hpp"
 #include "reading_claims.hpp"
 #include "beside_mail.hpp"
 #include "tier_rank.hpp"
@@ -834,7 +835,22 @@ private:
         int64_t row = -1;            ///< the pooled row put aside: the block's the position stands in (-1: none)
         void* dev = nullptr;         ///< a layer's two rows put aside, then a layer's cells past the read's end
         std::vector<uint8_t> rows;   ///< the pooled rows a read that may be given up goes over
+        std::vector<uint8_t> diag;
+        std::vector<KeyRun> out;     ///< the keys of the cells last copied out
     };
+    /// The cells' indexer keys (indexer_keys.hpp): kept while changed prompts are joined (BASALT_SPLICE), by slot.
+    KeyPool key_pool_;
+    std::vector<KeyRuns> key_runs_;
+    std::vector<const float*> idx_gamma_;   ///< by QSA layer, once a prompt was read
+    struct KeysRead { int64_t pos = 0, n = 0, layers = 0; std::vector<KeyRun> runs; };
+    std::vector<KeysRead> keys_reading_;    ///< the chunks of the open read, layer after layer
+    void keys_open();
+    KeyRuns* key_runs(int b);
+    void keys_cut(int b, int64_t pos);
+    void keys_read(size_t layer, const float* raw, const float* gamma, int64_t T, int64_t p0, void* stream);
+    void keys_landed(int b, int64_t T, int64_t p0);
+    bool keys_make(int b, int64_t from, int64_t to, std::vector<KeyRun>& runs);
+    static uint8_t* key_at(const KeyRun& r, int64_t layer);
     std::vector<KeptCells> kept_;
     KeptCells* kept(int b);
     basalt::model::Result keep_cells(int b, int64_t end);

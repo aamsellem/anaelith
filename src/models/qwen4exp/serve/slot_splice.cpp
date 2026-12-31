@@ -8,8 +8,10 @@
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_shift.hpp"
 #include "engine.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <utility>
 
@@ -17,7 +19,6 @@ namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
-using basalt::kernels::QsaRowMix;
 using basalt::kernels::QsaTurn;
 
 namespace {
@@ -43,6 +44,12 @@ basalt::kernels::QsaShapes Engine::splice_shapes() const {
     return s;
 }
 
+KeyRuns* Engine::key_runs(int b) { return b >= 0 && (size_t) b < key_runs_.size() ? &key_runs_[(size_t) b] : nullptr; }
+
+void Engine::keys_cut(int b, int64_t pos) {
+    if (KeyRuns* const r = key_runs(b)) r->cut(pos);
+}
+
 // Every stream idle: the slot's cells may be read and written.
 bool Engine::slot_still(int b, const char* what, std::string& e) {
     solo_leave(e);
@@ -61,6 +68,69 @@ struct Scratch {   // device memory for one hop
 };
 }  // namespace
 
+// ---- the indexer keys of the cells, in RAM (indexer_keys.hpp)
+void Engine::keys_open() {
+    const char* on = std::getenv("BASALT_SPLICE");
+    if (!on || std::atoll(on) <= 0 || !splices_cells()) return;
+    const char* mib = std::getenv("BASALT_SPLICE_KEYS_MIB");
+    key_runs_.resize((size_t) std::max(o.batch, 1));
+    idx_gamma_.assign((size_t) ss.qsa_alloc, nullptr);
+    key_pool_.open((size_t) (ss.qsa_alloc * kKeyCells * basalt::kernels::kIdxKeyBytes), (size_t) (mib && *mib ? std::atoll(mib) : 1024) << 20,
+        [](size_t n) -> uint8_t* {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, n, cudaHostAllocPortable) == cudaSuccess) return static_cast<uint8_t*>(p);
+            (void) cudaGetLastError();
+            return nullptr;
+        },
+        [](uint8_t* p) { cudaFreeHost(p); });
+    sp.on_indexer_keys = [this](size_t layer, const float* raw, const float* gamma, int64_t T, int64_t p0, void* stream) { keys_read(layer, raw, gamma, T, p0, stream); };
+}
+
+// A chunk's keys at one layer, on the prompt path's stream (and thread).
+void Engine::keys_read(size_t layer, const float* raw, const float* gamma, int64_t T, int64_t p0, void* stream) {
+    if (layer >= idx_gamma_.size()) return;
+    idx_gamma_[layer] = gamma;
+    auto at = std::find_if(keys_reading_.begin(), keys_reading_.end(), [&](const KeysRead& k) { return k.pos == p0 && k.n == T; });
+    if (at == keys_reading_.end()) at = keys_reading_.insert(keys_reading_.end(), KeysRead{p0, T, 0, key_pool_.room(p0, T)});
+    ++at->layers;
+    for (const KeyRun& r : at->runs)
+        basalt::kernels::idx_keys_save(raw + (r.a - p0) * g.idx_key_dim, r.b - r.a, key_at(r, (int64_t) layer), stream);
+}
+
+// The chunk is read at every layer, its stream synchronized: its cells have keys.
+void Engine::keys_landed(int b, int64_t T, int64_t p0) {
+    for (size_t i = 0; i < keys_reading_.size(); ++i) {
+        const KeysRead& k = keys_reading_[i];
+        if (k.pos != p0 || k.n != T) continue;
+        if (KeyRuns* runs = key_runs(b); runs && k.layers == (int64_t) idx_gamma_.size()) runs->set(p0, p0 + T, k.runs);
+        keys_reading_.erase(keys_reading_.begin() + (std::ptrdiff_t) i);
+        return;
+    }
+}
+
+uint8_t* Engine::key_at(const KeyRun& r, int64_t layer) { return r.block->data + (layer * kKeyCells + r.at) * basalt::kernels::kIdxKeyBytes; }
+
+// Keys for cells [a, b), which have none: their blocks' rows'.
+bool Engine::keys_make(int b, int64_t from, int64_t to, std::vector<KeyRun>& runs) {
+    std::vector<KeyRun> room = key_pool_.room(from, to - from);
+    for (size_t i = 0; room.empty() && i < key_runs_.size(); ++i) {   // the bound is reached: another conversation gives its keys up
+        if ((int) i == b || key_runs_[i].empty()) continue;
+        key_runs_[i].clear();
+        room = key_pool_.room(from, to - from);
+    }
+    if (room.empty()) return false;
+    const double base = basalt::kernels::rope_scaling().freq_base;
+    basalt::core::SessionState& u = slot_state(b);
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        for (const KeyRun& r : room)
+            basalt::kernels::idx_keys_of_rows(st.idx_pooled, st.idx_pooled_stride, idx_gamma_[(size_t) j], base, r.a, r.b - r.a, key_at(r, j), main_cs);
+    }
+    runs.insert(runs.end(), room.begin(), room.end());
+    std::sort(runs.begin(), runs.end(), [](const KeyRun& x, const KeyRun& y) { return x.a < y.a; });
+    return true;
+}
+
 Result Engine::slot_move_cells(int b, const std::vector<basalt::model::ModelSession::CellMove>& moves) {
     if (moves.empty()) return {};
     std::string e;
@@ -69,37 +139,48 @@ Result Engine::slot_move_cells(int b, const std::vector<basalt::model::ModelSess
     // no page of the changed part stays shared with another slot: the reads that follow write there, and a restore gives shared pages up
     if (const Result r = privatize_slot(b, std::min(moves.front().from, moves.front().to)); !r.ok()) return r;
     const basalt::kernels::QsaShapes s = splice_shapes();
-    const int64_t R = s.idx_block, cell = basalt::kernels::qsa_shift_cell_bytes(s), row = s.idx_dim * 4;
-    const Scratch hop((size_t) std::max(kHopCells * cell, kHopCells * row));
+    const int64_t R = s.idx_block, D = s.idx_dim, key = basalt::kernels::kIdxKeyBytes;
+    const Scratch hop((size_t) (kHopCells * std::max({basalt::kernels::qsa_shift_cell_bytes(s), D * 4, 2 * key})));
     if (!hop.p) return {Status::Refused, "qwen4exp: no room to move the cells"};
+    KeyRuns* const runs = key_runs(b);
+    if (!runs) return {Status::Refused, "qwen4exp: no indexer keys are kept"};
     basalt::core::SessionState& u = slot_state(b);
     const double base = basalt::kernels::rope_scaling().freq_base;
-    static const int blend = [] {   // for measurements: 1 the two old rows weigh the same, 2 the nearer one alone
-        const char* v = std::getenv("BASALT_SPLICE_ROWS");
-        return v && *v ? std::atoi(v) : 0;
-    }();
-    const auto one = [&](const basalt::model::ModelSession::CellMove& m) {
+    // the keys go along; cells that move by a part of a block need theirs, and one that has none gets its old row's before it moves
+    std::vector<KeyRun> now = runs->of(0, std::min(moves.front().from, moves.front().to));   // a read there cuts its own
+    std::vector<std::vector<KeyRun>> keys(moves.size());
+    for (size_t i = 0; i < moves.size(); ++i) {
+        const auto& m = moves[i];
         const int64_t delta = m.to - m.from;
+        keys[i] = runs->of(m.from, m.from + m.n);
+        if (delta % R != 0) {
+            for (const auto& [x, y] : without_keys(m.from, m.from + m.n, keys[i]))
+                if (std::find(idx_gamma_.begin(), idx_gamma_.end(), nullptr) != idx_gamma_.end() || !keys_make(b, x, y, keys[i])) {
+                    (void) cudaStreamSynchronize(main_stream);
+                    return {Status::Refused, "qwen4exp: no room for the cells' indexer keys"};
+                }
+        }
+        for (KeyRun& r : keys[i]) r.a += delta, r.b += delta;
+        now.insert(now.end(), keys[i].begin(), keys[i].end());
+    }
+    const auto one = [&](const basalt::model::ModelSession::CellMove& m) {
+        const int64_t delta = m.to - m.from, r0 = m.to / R, r1 = (m.to + m.n) / R;   // the last block is the next read's to finish
         const QsaTurn turn = basalt::kernels::qsa_turn(delta, base);
-        QsaRowMix mix = basalt::kernels::qsa_row_mix(delta, R, base);
-        if (blend == 1 && mix.wb > 0) mix.wa = mix.wb = 0.5f;
-        if (blend == 2 && mix.wb > 0) (mix.wa >= mix.wb ? mix.wb : mix.wa) = 0.0f;
-        if (mix.wa == 0.0f) ++mix.first, mix.a = mix.b, mix.wa = 1.0f, mix.wb = 0.0f;
-        const auto each = [&](int64_t n, const auto& piece) {   // the pieces in the order that overwrites none still to move
+        const auto each = [&](int64_t n, const auto& piece) {   // in the order that overwrites none still to move
             for (int64_t at = 0; at < n; at += kHopCells) {
                 const int64_t k = std::min(kHopCells, n - at);
                 piece(delta < 0 ? at : n - at - k, k);
             }
         };
-        const int64_t r0 = m.to / R, r1 = (m.to + m.n) / R;   // the last block is the next read's to finish
         for (int64_t j = 0; j < u.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
             each(m.n, [&](int64_t at, int64_t k) {
                 basalt::kernels::qsa_cells_lift(pools_of(st), m.from + at, k, &turn, s, hop.p, main_cs);
                 basalt::kernels::qsa_cells_drop(pools_of(st), m.to + at, k, s, hop.p, main_cs);
             });
+            if (delta % R != 0) continue;
             each(r1 - r0, [&](int64_t at, int64_t k) {
-                basalt::kernels::qsa_rows_lift(st.idx_pooled, st.idx_pooled_stride, r0 + at, k, &mix, (float*) hop.p, main_cs);
+                basalt::kernels::qsa_rows_lift(st.idx_pooled, st.idx_pooled_stride, r0 - delta / R + at, k, &turn, (float*) hop.p, main_cs);
                 basalt::kernels::qsa_rows_drop(st.idx_pooled, st.idx_pooled_stride, r0 + at, k, (const float*) hop.p, main_cs);
             });
         }
@@ -109,8 +190,31 @@ Result Engine::slot_move_cells(int b, const std::vector<basalt::model::ModelSess
         if (moves[i].to > moves[i].from) one(moves[i]);
     for (const auto& m : moves)
         if (m.to < m.from) one(m);
-    if (cudaStreamSynchronize(main_stream) != cudaSuccess)
-        return {Status::Error, std::string("qwen4exp: moving the cells: ") + cudaGetErrorString(cudaGetLastError())};
+    // then the rows pooled again from the keys, which read nothing on the card
+    bool ok = true;
+    for (size_t i = 0; i < moves.size(); ++i) {
+        const auto& m = moves[i];
+        if ((m.to - m.from) % R == 0) continue;
+        const int64_t r1 = (m.to + m.n) / R, step = 2 * kHopCells / R;
+        for (int64_t r = m.to / R; r < r1; r += step) {
+            const int64_t k = std::min(step, r1 - r), lo = std::max(m.to, r * R), hi = (r + k) * R;
+            for (int64_t j = 0; ok && j < u.qsa_alloc; ++j) {
+                const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+                for (const KeyRun& x : keys[i]) {
+                    const int64_t a = std::max(x.a, lo), z = std::min(x.b, hi);
+                    if (a < z)
+                        ok = ok && cudaMemcpyAsync(static_cast<uint8_t*>(hop.p) + (a - lo) * key, key_at(x, j) + (a - x.a) * key, (size_t) ((z - a) * key),
+                                                   cudaMemcpyHostToDevice, main_stream) == cudaSuccess;
+                }
+                basalt::kernels::idx_rows_pool(static_cast<const uint8_t*>(hop.p), lo, hi, idx_gamma_[(size_t) j], basalt::kernels::qsa_rms_eps(), base, r, k,
+                                               st.idx_pooled, st.idx_pooled_stride, main_cs);
+            }
+        }
+    }
+    ok = cudaStreamSynchronize(main_stream) == cudaSuccess && ok;
+    runs->clear();
+    if (!ok) return {Status::Error, std::string("qwen4exp: moving the cells: ") + cudaGetErrorString(cudaGetLastError())};
+    runs->set(0, INT64_MAX, now);
     return {};
 }
 
@@ -130,6 +234,10 @@ Result Engine::slot_host_cells(int b, int64_t pos, int64_t n, uint8_t* host, boo
     const size_t stride = slot_splice_bytes(n) / (size_t) ss.qsa_alloc;
     basalt::core::SessionState& u = slot_state(b);
     bool ok = true;
+    // the row the position stands in is put aside (keep_arrive): out with the others it goes as itself, the spare in its place again after
+    const KeptCells* const k0 = kept(b);
+    const bool aside = to_host && k0 && k0->row >= r0 && k0->row < r0 + rows;
+    if (aside) keep_row(b, k0->row, 0, true);
     const auto copy = [&](uint8_t* at, int64_t bytes) {
         ok = ok && cudaMemcpyAsync(to_host ? at : hop.p, to_host ? hop.p : at, (size_t) bytes, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,
                                    main_stream) == cudaSuccess;
@@ -150,8 +258,16 @@ Result Engine::slot_host_cells(int b, int64_t pos, int64_t n, uint8_t* host, boo
             if (!to_host) basalt::kernels::qsa_rows_drop(st.idx_pooled, st.idx_pooled_stride, r0 + i, k, (const float*) hop.p, main_cs);
         }
     }
+    for (int64_t j = 0; ok && aside && j < u.qsa_alloc; ++j) {
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        ok = cudaMemcpyAsync(st.idx_pooled + (size_t) k0->row * st.idx_pooled_stride, st.idx_dead, (size_t) row, cudaMemcpyDeviceToDevice, main_stream) == cudaSuccess;
+    }
     ok = cudaStreamSynchronize(main_stream) == cudaSuccess && ok;
     if (!ok) return {Status::Error, std::string("qwen4exp: copying the cells: ") + cudaGetErrorString(cudaGetLastError())};
+    if (KeptCells* const k = kept(b); k && key_runs(b)) {   // their keys go with them
+        if (to_host) k->out = key_runs(b)->of(pos, pos + n);
+        else key_runs(b)->set(pos, pos + n, std::exchange(k->out, {}));
+    }
     return {};
 }
 
@@ -265,6 +381,7 @@ Result Engine::keep_arrive(int b, int64_t pos) {
 // Before a read of [pos, end), and after it (`done`: where it stopped, `end` unless it was given up).
 Result Engine::keep_before(int b, int64_t pos, int64_t end, bool may_stop) {
     KeptCells* const k = kept(b);
+    if (k && key_runs(b)) key_runs(b)->cut(pos, end);   // the read leaves its own
     if (!k || end >= k->end) return {};
     std::string e;
     if (!slot_still(b, "keeping cells", e)) return {Status::Error, e};
@@ -272,6 +389,13 @@ Result Engine::keep_before(int b, int64_t pos, int64_t end, bool may_stop) {
     if (end / R != k->row) keep_row(b, end / R, 1, false);
     keep_band(b, end, false);
     k->rows.clear();
+    k->diag.clear();
+    if (std::getenv("BASALT_SPLICE_DIFF") && may_stop) {   // DIAG
+        const auto was = std::exchange(k->row, -1);
+        k->diag.resize(slot_splice_bytes(end - pos));
+        (void) slot_host_cells(b, pos, end - pos, k->diag.data(), true);
+        k->row = was;
+    }
     if (may_stop && end / R > pos / R) {   // a read given up leaves the spare row where it stopped
         const basalt::core::SessionState& u = slot_state(b);
         const int64_t n = end / R - pos / R, row = g.idx_key_dim * 4;
@@ -290,6 +414,37 @@ Result Engine::keep_after(int b, int64_t pos, int64_t end, int64_t done) {
     KeptCells* const k = kept(b);
     if (!k) return {};
     const int64_t R = basalt::kernels::qsa_real_shapes().idx_block;
+    if (std::getenv("BASALT_SPLICE_DIFF") && done == end && !k->diag.empty()) {   // DIAG
+        const std::vector<uint8_t> old = std::move(k->diag);
+        const int64_t n = end - pos, D = g.idx_key_dim, L = ss.qsa_alloc;
+        std::vector<uint8_t> now(slot_splice_bytes(n));
+        KeptCells hold = std::move(*k); k->end = 0;
+        (void) slot_host_cells(b, pos, n, now.data(), true);
+        *k = std::move(hold);
+        const size_t stride = now.size() / (size_t) L; const int64_t cell = basalt::kernels::qsa_shift_cell_bytes(splice_shapes());
+        const auto cosf8 = [&](const uint8_t* x, const uint8_t* y, int64_t off) {   // 256 int8 with 4 scales at 512 + (off ? 8 : 0)
+            double ab = 0, aa = 0, bb = 0;
+            const uint16_t *sx = (const uint16_t*) (x + 512) + (off ? 4 : 0), *sy = (const uint16_t*) (y + 512) + (off ? 4 : 0);
+            for (int q = 0; q < 256; ++q) { const double u = (int8_t) x[off + q] * (double) basalt::kernels::f32_from_f16(sx[q / 64]), v = (int8_t) y[off + q] * (double) basalt::kernels::f32_from_f16(sy[q / 64]); ab += u * v, aa += u * u, bb += v * v; }
+            return ab / std::sqrt(aa * bb + 1e-30);
+        };
+        std::string line;
+        for (int64_t c0 = 0; c0 < n; c0 += 512) {
+            double ck = 0, cv = 0, cr = 0; int64_t nk = 0, nr = 0;
+            for (int64_t j = 0; j < L; ++j) {
+                const uint8_t *x = old.data() + (size_t) j * stride, *y = now.data() + (size_t) j * stride;
+                for (int64_t c = c0; c < std::min(n, c0 + 512); c += 8) ck += cosf8(x + c * cell, y + c * cell, 0), cv += cosf8(x + c * cell, y + c * cell, 256), ++nk;
+                const int64_t rows = (pos + n) / R - pos / R;
+                for (int64_t r = std::max<int64_t>(1, c0 / R); r < std::min(rows, (c0 + 512) / R); ++r) {
+                    const float *u = (const float*) (x + n * cell) + r * D, *v = (const float*) (y + n * cell) + r * D; double ab = 0, aa = 0, bb = 0;
+                    for (int64_t d = 0; d < D; ++d) ab += u[d] * v[d], aa += u[d] * u[d], bb += v[d] * v[d];
+                    cr += ab / std::sqrt(aa * bb + 1e-30), ++nr;
+                }
+            }
+            char buf[64]; std::snprintf(buf, sizeof buf, " %lldK:%d/%d/%d", (long long) ((pos + c0) / 1024), (int) (100 * ck / (double) nk), (int) (100 * cv / (double) nk), nr ? (int) (100 * cr / (double) nr) : 0); line += buf;
+        }
+        basalt::log::info("basalt serve", "DIFF [%lld, %lld) K/V/rows:%s", (long long) pos, (long long) end, line.c_str());
+    }   // DIAG
     if (end >= k->end) {
         if (done / R > k->row) k->row = -1;   // the read finished the block it began in
         return {};

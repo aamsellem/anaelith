@@ -242,7 +242,9 @@ public:
     virtual bool can_splice() const { return false; }
     /// Whether a long read stops along its way for the states a later change starts from: not where every stop costs seconds.
     virtual bool splice_stops() const { return false; }
-    int rungs() const { return splice_stops() ? (int) basalt::program::conv_cache::kRungs : 0; }
+    /// The states a chain keeps along its conversation for that, beside the others, and the tokens between two as a read takes them.
+    virtual int rungs() const { return 0; }
+    virtual int64_t rung_every() const { return 49152; }
     /// The read at rest of a spliced conversation (session_settle.cpp): milliseconds until it may go on, -1 when none is due; one piece
     /// of it, false when it cannot.
     virtual int settle_due_ms() { return -1; }

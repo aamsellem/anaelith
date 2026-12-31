@@ -138,7 +138,7 @@ Flow Request::read_prompt() {
     user_at = runtime_.o.prompt_cache > 0 && runtime_.req_imgs.empty() ? user_turn_at() : -1;
     // anaelith: a model that joins a changed conversation keeps a few states along it (one inside a kept stretch is where the
     // join ends), and one whose every stop costs seconds (two nodes) has few, by its own stride.
-    const int64_t every = runtime_.o.prompt_cache_stride < 0 && runtime_.splice_stops() ? basalt::program::conv_cache::kRungEvery
+    const int64_t every = runtime_.o.prompt_cache_stride < 0 && runtime_.splice_stops() ? runtime_.rung_every()
                                                                                          : runtime_.o.prompt_cache_stride;
     if (every > 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr && runtime_.req_imgs.empty()) {
         constexpr int64_t kStrideChunk = 4096, kStrideTail = 512, kStrideLeast = 32768;

@@ -674,6 +674,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
 
 bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    rt_.keys_reading_.clear();   // chunks of a read given up
     basalt::prefill::Prefill& head = rt_.multi_gpu && !rt_.stages.empty() ? rt_.stages.back()->sp : rt_.sp;   // (a two-node master: no later stage here)
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this, &head](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
@@ -756,6 +757,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
             if (!rt_.dmtp.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
         }
+        if (rt_.key_pool_.on()) rt_.keys_landed(rt_.df_read_sess, T, p0);
         if (progress_) progress_(p0 + T);
         basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
         basalt::core::progress_beat();

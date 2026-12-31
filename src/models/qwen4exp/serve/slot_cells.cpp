@@ -206,6 +206,7 @@ Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
                 return {Status::Error, e};
     }
     if (!cards_idle("copying cells", e)) return {Status::Error, e};
+    if (key_runs(to) && key_runs(from)) key_runs(to)->set(0, INT64_MAX, key_runs(from)->of(0, positions));
     if (df_on) dflash2.forget_before(to, positions);
     return {};
 }

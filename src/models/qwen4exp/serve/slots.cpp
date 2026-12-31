@@ -124,6 +124,7 @@ Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
 Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
     std::string e;
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
+    if (!kept(b)) keys_cut(b, pos);   // what follows is another text's from here on
     bool needed = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
@@ -176,6 +177,7 @@ Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
 // avoids allocating duplicate private pages for discarded prefix history).
 bool Engine::drop_shared_slot(int b, std::string& e) {
     if (!slot_kv_usable_all(b, e)) return false;
+    keys_cut(b, 0);
     bool any = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { any = true; break; }
@@ -198,6 +200,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
     std::string e;
     kv_short = false;
     if (kept(b)) return slot_zero_running(b);   // its first tokens are read again, what follows them stays
+    keys_cut(b, 0);
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return {Status::Error, e};
@@ -361,6 +364,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
 
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
+    keys_cut(b, positions);
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
     // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
