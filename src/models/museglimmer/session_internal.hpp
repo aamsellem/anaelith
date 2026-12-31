@@ -144,13 +144,18 @@ public:
                           cudaStream_t st);
 
     int batch_rows() const override { return sh_->R; }
-    static constexpr int kOneRowSlots = 16;
-    static constexpr int one_row_slots(bool piped) { return piped ? 2 * kOneRowSlots : kOneRowSlots; }
+    static constexpr int kOneRowSlots = 17, kOneRowSlotsPiped = 32;
+    static constexpr int one_row_slots(bool piped) { return piped ? kOneRowSlotsPiped : kOneRowSlots; }
     static constexpr bool stage0_capable(int adapter, bool adapted, int cards, int dev0, int dev1, int sessions,
                                          bool pipe_on, bool pipe_broken) {
         return adapter < 0 && !adapted && cards == 2 && dev0 != dev1 && sessions > 1 && pipe_on && !pipe_broken;
     }
     int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
+    /// Sixteen slots, the most one window holds, take the draft rows that pay for themselves: measured on an RTX 5090 Laptop
+    /// (chats that never stop, 350 tokens an answer), 681 tokens a second against 652 with at least two drafts a slot and 600 with
+    /// none. At 8 and 12 slots the fixed rule is as fast.
+    bool priced_draft_rows(int slots) const override { return slots == kPricedSlots && !batch_stage0_capable(); }
+    static constexpr int kPricedSlots = 16;
     /// From one_row_slots() running slots a round takes one row a slot, no drafts.
     int round_rows(int slots) const override {
         if (slots >= one_row_slots()) return slots;

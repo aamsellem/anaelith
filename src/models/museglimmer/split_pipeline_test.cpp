@@ -129,8 +129,8 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
 
     // One-row-slot threshold doubles when 2-card split pipelining is active (keeping round_rows and no_context aligned).
     check(Session::one_row_slots(false) == Session::kOneRowSlots &&
-              Session::one_row_slots(true) == 2 * Session::kOneRowSlots,
-          "one_row_slots doubles for 2-card split pipeline (16 -> 32)");
+              Session::one_row_slots(true) == Session::kOneRowSlotsPiped,
+          "one_row_slots is 17 on one card, 32 with the 2-card split pipeline");
 
     // Split pipeline stage-0 capability guard: rejects active LoRA adapters, stale adapted_ state, and non-2-card/broken states.
     check(Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 1, 4, true, false),

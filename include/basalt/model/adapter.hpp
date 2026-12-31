@@ -333,6 +333,9 @@ public:
     /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
     /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
+    /// True: with `slots` running the rounds of this model, which routes no experts, take the draft rows their measured cost pays
+    /// for (DraftCost, t(R) = a + b R) instead of a fixed least number a slot.
+    virtual bool priced_draft_rows(int) const { return false; }
     /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
     /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows(int slots) const;

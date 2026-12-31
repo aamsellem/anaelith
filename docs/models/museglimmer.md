@@ -147,9 +147,12 @@ the full global KV, even when all global layers end up in host memory.
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
 its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
-have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
-which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
-its context from its first drafted round on.
+have the rows its longest ask needs, an even number up to 16. With 16 running slots, the most one window holds, a round
+takes only the drafts that pay for themselves: the likeliest first, while the expected tokens a millisecond grow, by the
+window times measured so far. On an RTX 5090 Laptop, with 16 chats that never stop, that gives 681 tokens a second, against
+652 with at least two drafts a slot and 600 with none. From 17 slots a round takes one row a slot without drafts, and those
+rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads its context from its first drafted
+round on.
 
 ## Drafter
 

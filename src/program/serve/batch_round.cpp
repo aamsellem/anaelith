@@ -239,6 +239,7 @@ bool Runtime::batch_round() {
         const int b = s.batch_rows();
         if (slots > (int) basalt::kernels::kWindowSegsMax || (b > 0 && s.round_rows(slots) > b)) return false;
         if (s.full_draft_windows(slots)) return draft_cost_on();
+        if (s.priced_draft_rows(slots)) return true;
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
