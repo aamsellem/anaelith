@@ -2,14 +2,16 @@
 
 A client often sends a long conversation again with something changed far from its end: the clock in the system prompt, an old tool
 result dropped, a file sent again in its new version. A prefix cache keeps what comes before the change and reads everything after it.
-For Mistral 5 Nano and Muse Glimmer 1.5, `BASALT_SPLICE=N` keeps the stretches of `N` tokens or more that did not change (2048 is a good
+For Mistral 5 Nano, Muse Glimmer 1.5 and Qwen4-35B-A3B, `BASALT_SPLICE=N` keeps the stretches of `N` tokens or more that did not change (2048 is a good
 value; unset, nothing below applies).
 
-## Why these two models
+## Why these models
 
-Their long memory holds no position: Nano's sparse attention rows, and the 13 global layers of Muse. A token's cells mean the same
+The long memory of Nano and Muse holds no position: Nano's sparse attention rows, and the 13 global layers of Muse. A token's cells mean the same
 wherever the token now stands, so they can move. What does hold a place is small: Nano's recurrent state (30 MiB) and Muse's window rings
 (41 MiB, whose keys turn by the distance they move).
+
+Qwen4-35B-A3B's does, in its 10 sparse-attention layers, but a turn undoes it: see [Qwen4-35B-A3B](#qwen4-35b-a3b).
 
 ## What happens
 
@@ -21,6 +23,38 @@ wherever the token now stands, so they can move. What does hold a place is small
 4. The state at the end is one the conversation had inside the last kept stretch, never one that has read a question or a reply the
    prompt does not hold.
 5. While no request waits, the conversation is read again in place, a second's worth at a time. At the end its memory is a whole read's.
+
+## Qwen4-35B-A3B
+
+Three things move when the changed passage is not as long as it was (one card, `--kv int8`, DFlash 2 or no drafter):
+
+- **The cells.** A value moves as it is. A key is rotated by its position in its first 64 of 256 values: these turn by the distance and
+  are rounded to INT8 again.
+- **The pooled indexer rows**, one a block of four cells, by which the attention chooses the 512 blocks it reads. A distance of whole
+  blocks turns them. Any other puts a block's border elsewhere, and no row on the card holds the new block's four cells. So every prompt
+  read leaves each cell's own indexer key in RAM (INT8, 1.3 KB a token over the 10 layers, page-locked, `BASALT_SPLICE_KEYS_MIB` in all,
+  1024), and the rows are pooled again from those: the rows a read at the new place would write (cosine above 0.9998). The cells of a
+  reply, and of a conversation back from RAM, have no key of their own and take their old row's.
+- **The running state** (63 MiB): 30 Gated DeltaNet layers, the n-gram convolution, the indexer's open block. It holds no position, but
+  it shapes every key and value more, and for longer, than Nano's does: a passage read behind another place's state differs from a whole
+  read's for some thousand tokens. A long read therefore leaves a state every 16,384 tokens (12 at most) and a changed passage is read on
+  from the last one before it; where there is none, behind a run-up of 3,072 tokens.
+
+A read in the middle would spoil one thing past its own end: the pooled row of the block it stops in, which is a spare while the position
+stands there. That row, and the 64 cells after the read, are put aside and back (`ModelSession::keep_cells`).
+
+On an RTX 5090 Laptop, NVFP4 pack, the first token after a change, joined against read whole:
+
+| changed | joined | whole | right, joined | right, whole |
+|---|---:|---:|---:|---:|
+| the clock in the system prompt, 210,000 tokens | 0.09 s | 13.4 s | 16/16 | 16/16 |
+| three old files cleared | 1.1 s | 12.5 s | 16/16 | 16/16 |
+| 16 files replaced at once | 7.8 s | 12.4 s | 32/33 | 33/33 |
+| an agent's session, 45 turns (median; all) | 0.40 s; 25 s | 5.2 s; 189 s | 45/45 | 45/45 |
+| 60 edits in a row of 1 to 3 values, 199,000 tokens, asked after 1, 10, 30 and 60 (two series) | 0.9 to 1.5 s | 12.7 s | 252/261 | 257/263 |
+
+The last line is the hardest case: near-identical names, no pause in which the conversation could be read again at rest. Reading a long
+prompt costs 1.2 % more with the option on (the states along the way and the keys).
 
 ## On two machines
 

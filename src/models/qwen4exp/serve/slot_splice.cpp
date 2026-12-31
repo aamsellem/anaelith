@@ -82,18 +82,27 @@ void Engine::keys_open() {
             return nullptr;
         },
         [](uint8_t* p) { cudaFreeHost(p); });
-    sp.on_indexer_keys = [this](size_t layer, const float* raw, const float* gamma, int64_t T, int64_t p0, void* stream) { keys_read(layer, raw, gamma, T, p0, stream); };
+    sp.on_indexer_keys = [this](const basalt::prefill::Prefill::IndexerKeys& k) { keys_read(k); };
 }
 
 // A chunk's keys at one layer, on the prompt path's stream (and thread).
-void Engine::keys_read(size_t layer, const float* raw, const float* gamma, int64_t T, int64_t p0, void* stream) {
-    if (layer >= idx_gamma_.size()) return;
-    idx_gamma_[layer] = gamma;
-    auto at = std::find_if(keys_reading_.begin(), keys_reading_.end(), [&](const KeysRead& k) { return k.pos == p0 && k.n == T; });
-    if (at == keys_reading_.end()) at = keys_reading_.insert(keys_reading_.end(), KeysRead{p0, T, 0, key_pool_.room(p0, T)});
+void Engine::keys_read(const basalt::prefill::Prefill::IndexerKeys& k) {
+    if (k.layer >= idx_gamma_.size()) return;
+    idx_gamma_[k.layer] = k.gamma;
+    auto at = std::find_if(keys_reading_.begin(), keys_reading_.end(), [&](const KeysRead& r) { return r.pos == k.pos0 && r.n == k.T; });
+    if (at == keys_reading_.end()) at = keys_reading_.insert(keys_reading_.end(), KeysRead{k.pos0, k.T, 0, key_pool_.room(k.pos0, k.T)});
     ++at->layers;
-    for (const KeyRun& r : at->runs)
-        basalt::kernels::idx_keys_save(raw + (r.a - p0) * g.idx_key_dim, r.b - r.a, key_at(r, (int64_t) layer), stream);
+    // packed on the card and copied: a kernel's own writes across the bus cost the read 1.5 %
+    constexpr int64_t key = basalt::kernels::kIdxKeyBytes;
+    const bool packed = k.scratch != nullptr && k.scratch_bytes >= (uint64_t) (k.T * key);
+    if (packed && !at->runs.empty()) basalt::kernels::idx_keys_save(k.raw, k.T, static_cast<uint8_t*>(k.scratch), k.stream);
+    for (const KeyRun& r : at->runs) {
+        const int64_t first = r.a - k.pos0, n = r.b - r.a;
+        uint8_t* const to = key_at(r, (int64_t) k.layer);
+        if (!packed) basalt::kernels::idx_keys_save(k.raw + first * g.idx_key_dim, n, to, k.stream);
+        else if (cudaMemcpyAsync(to, static_cast<uint8_t*>(k.scratch) + first * key, (size_t) (n * key), cudaMemcpyDeviceToHost, (cudaStream_t) k.stream) != cudaSuccess)
+            at->layers = INT64_MIN / 2, (void) cudaGetLastError();   // no keys of this chunk
+    }
 }
 
 // The chunk is read at every layer, its stream synchronized: its cells have keys.

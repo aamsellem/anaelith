@@ -846,7 +846,7 @@ private:
     void keys_open();
     KeyRuns* key_runs(int b);
     void keys_cut(int b, int64_t pos);
-    void keys_read(size_t layer, const float* raw, const float* gamma, int64_t T, int64_t p0, void* stream);
+    void keys_read(const basalt::prefill::Prefill::IndexerKeys& k);
     void keys_landed(int b, int64_t T, int64_t p0);
     bool keys_make(int b, int64_t from, int64_t to, std::vector<KeyRun>& runs);
     static uint8_t* key_at(const KeyRun& r, int64_t layer);

@@ -424,7 +424,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
               std::to_string(st.max_cells) + "): " + e.what();
         return false;
     }
-    if (owner.on_indexer_keys) owner.on_indexer_keys(qsa_index, m.idx_raw, (const float*) wikn->data, T, p0, m.cs);
+    if (owner.on_indexer_keys) owner.on_indexer_keys({(size_t) qsa_index, m.idx_raw, (const float*) wikn->data, T, p0, m.attn, m.attn_bytes, m.cs});
     if (st.kv_disk != nullptr && st.kv_disk_layer >= 0) {
         const int64_t b0 = p0 / s.idx_block;
         const int64_t b1 = (p0 + T) / s.idx_block;
