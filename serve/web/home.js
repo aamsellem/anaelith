@@ -30,6 +30,7 @@ const pretty = id => id.replace(/-Uncensored$/, "").replace(/^NemoChonk-/, "Nemo
 const loading = m => m.status.value === "loading" || !!(want && want.id === m.id && (want.again || !onCard(m)));
 
 function choose(m) {
+  if (isTwo(m.id) && !onCard(m) && !usable()) { openPair(true); return; }      // its other half does not answer: what to do about it
   pick = m.id;
   if (!onCard(m) && !(want && want.id === m.id)) { want = { id: m.id, at: performance.now() }; delete broke[m.id]; src.load(m.id); }
   paint();
@@ -76,6 +77,7 @@ const live = {
   load(id) { fetch("v1/load", { method: "POST", headers: head(), body: JSON.stringify({ model: id }) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }).catch(e => { want = null; broke[id] = e.message; note(e.message); paint(); }); },
   set(body) { return fetch("api/model-settings", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
   get(body) { return fetch("api/model-download", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
+  pair(body) { return fetch("api/second", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
   async say(body, on, signal) {
     const r = await fetch(`${API}v1/chat/completions`, { method: "POST", signal, headers: head(), body: JSON.stringify({ ...body, stream: true }) });
     if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || `HTTP ${r.status}`);
@@ -229,7 +231,7 @@ function instruments(now, dt, lit) {
     const c = cv1.getContext("2d"); c.setTransform(d, 0, 0, d, 0, 0); c.clearRect(0, 0, w, h); c.globalCompositeOperation = "lighter"; c.lineCap = c.lineJoin = "round"; gauge[e.dataset.tool](c, w, h, v, still ? 3 : now / 1000, lit);
   }
 }
-function openTune(id) { const s = shelf(id).set; draft = draft && draft.id === id || !s ? null : { id, ...s.now }; paint(); if (draft) { const e = $("#tune").querySelector("input[type=range]"); if (e && e.focus) e.focus({ preventScroll: true }); measure(); } }
+function openTune(id) { joining = false; const s = shelf(id).set; draft = draft && draft.id === id || !s ? null : { id, ...s.now }; paint(); if (draft) { const e = $("#tune").querySelector("input[type=range]"); if (e && e.focus) e.focus({ preventScroll: true }); measure(); } }
 function turnTo(k, v) {
   const s = shelf(draft.id).set, o = offers(draft.id);
   if (k === "kit") Object.assign(draft, kits(draft.id)[v]);
@@ -260,10 +262,10 @@ function toTake() {
     return { id, o, asked: taking[id] ? taking[id].on : !!o.asked, p: p ? +p[1] : null, soon: /^it joins/.test(why), bad: /^waiting, next try/.test(why) ? why : "" };
   }).sort((a, b) => a.o.gib - b.o.gib), one = l.find(x => x.asked && x.p != null); coming1 = one || null;
   return l.map(x => {
-    const { id, o } = x, is = !x.asked ? t(`o_${o.is}`) : x.soon ? t("soon") : x.p != null ? t("getP", { p: x.p }) : one ? t("turn") : t("get"), part = o.left && o.left < o.gib;
+    const { id, o } = x, alone = isTwo(id) && !usable(), is = !x.asked ? t(`o_${o.is}`) : x.soon ? t("soon") : x.p != null ? t("getP", { p: x.p }) : one ? t("turn") : t("get"), part = o.left && o.left < o.gib;
     return `<article class="slab offer${x.asked ? " coming" : ""}"><div class="go"><h2>${esc(pretty(id))}</h2><p class="is">${esc(is)}</p><p class="can">${esc([t(o.video ? "vid" : "img"), t("ctx", { n: size(o.context) })].join(lang === "ar" ? "، " : lang === "zh" ? "，" : ", "))}</p>`
       + (x.asked && x.bad ? `<p class="why">${esc(x.bad)}</p>` : broke[id] ? `<p class="why">${esc(broke[id])}</p>` : "") + `</div>`
-      + (x.asked ? x.soon ? "" : `<button type="button" class="take halt" data-halt="${esc(id)}">${esc(t("halt"))}</button>` : o.short ? `<p class="short">${esc(t("short", { n: num(o.short) }))}</p>` : `<button type="button" class="take" data-get="${esc(id)}">${esc(t(part ? "goOn" : "take", { n: num(part ? o.left : o.gib) }))}</button>`)
+      + (alone ? `<button type="button" class="take" data-join="1">${esc(two().paired ? twoSays() : t("join"))}</button>` : x.asked ? x.soon ? "" : `<button type="button" class="take halt" data-halt="${esc(id)}">${esc(t("halt"))}</button>` : o.short ? `<p class="short">${esc(t("short", { n: num(o.short) }))}</p>` : `<button type="button" class="take" data-get="${esc(id)}">${esc(t(part ? "goOn" : "take", { n: num(part ? o.left : o.gib) }))}</button>`)
       + (x.asked && x.p != null ? `<div class="fill"><i style="width:${x.p}%"></i></div>` : "") + `</article>`;
   }).join("");
 }
@@ -276,12 +278,12 @@ function paint() {
   const gone = Object.entries(M && M.shelf || {}).filter(([, s]) => s.no).map(([id, s]) => `<article class="slab soon"><div class="go"><h2>${esc(pretty(id))}</h2><p class="is">${esc(t(`no_${s.no[0]}`, { n: s.no[1] }))}</p></div></article>`).join("");
   let named = false; const also = found => found && !named ? (named = true, `<p class="also">${esc(t("found"))}</p>`) : "";
   const html = mains().map(m => {
-    const box = shelf(m.id), why = !onCard(m) && !loading(m) && (broke[m.id] || m.status.value === "failed" && m.status.error || box.undone) || "";
+    const box = shelf(m.id), why = !onCard(m) && !loading(m) && (broke[m.id] || m.status.value === "failed" && m.status.error || box.undone) || "", far = box.duo && !onCard(m) && !usable();
     const w = twinOf(m), ld = loading(m), on = onCard(m), ins = (m.architecture || {}).input_modalities || [], k = m.context_length ? (m.context_length >= 1e6 ? `${Math.round(m.context_length / 1048576)}M` : `${Math.round(m.context_length / 1024)}K`) : "";
     const secs = mem.get(`anaelith.load.${m.id}`), is = ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : on ? t("on") : m.parked_mib != null || m.asleep ? t("parked") : secs ? t("awayT", { s: secs }) : t("away");
-    return also(box.found) + `<article class="slab${box.set ? " can-set" : ""}${on ? " on" : ""}${ld ? " ld" : ""}" data-m="${esc(m.id)}"><button type="button" class="go" data-go="${esc(m.id)}"${on ? ' aria-current="true"' : ""}><h2>${esc(pretty(m.id))}</h2><p class="is">${esc(why ? t("broke") : is)}</p>`
+    return also(box.found) + `<article class="slab${box.set ? " can-set" : ""}${on ? " on" : ""}${ld ? " ld" : ""}" data-m="${esc(m.id)}"><button type="button" class="go" data-go="${esc(m.id)}"${on ? ' aria-current="true"' : ""}><h2>${esc(pretty(m.id))}</h2><p class="is">${esc(why ? t("broke") : is)}</p>${box.duo ? `<p class="can">${esc(t("two"))}</p>` : ""}`
       + `<p class="can">${esc([ins.includes("video") ? t("vid") : ins.includes("image") ? t("img") : "", k ? t("ctx", { n: k }) : "", box.gib ? t("size", { n: num(box.gib) }) : ""].filter(Boolean).join(lang === "ar" ? "، " : lang === "zh" ? "，" : ", "))}</p>`
-      + (why ? `<p class="why">${esc(why)}</p>` : box.ssd_gib ? `<p class="why">${esc(t("ssd", { n: box.ssd_gib }))}</p>` : "") + `</button>`
+      + (why ? `<p class="why">${esc(why)}</p>` : far ? `<p class="why">${esc(t("far"))}</p>` : box.ssd_gib ? `<p class="why">${esc(t("ssd", { n: box.ssd_gib }))}</p>` : "") + `</button>`
       + (box.set ? `<button type="button" class="gear" data-set="${esc(m.id)}" aria-pressed="${!!draft && draft.id === m.id}" aria-label="${esc(t("set"))}" title="${esc(t("set"))}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5h7M14.5 6.5H17M3 13.5h2.5M10 13.5h7"/><circle cx="12.2" cy="6.5" r="2.2"/><circle cx="7.7" cy="13.5" r="2.2"/></svg></button>` : "")
       + (w && c && c.id === m.id ? `<div class="sides" role="radiogroup" aria-label="${esc(pretty(m.id))}"><button type="button" role="radio" data-side="0" aria-checked="${!hot}">${esc(t("cen"))}</button><button type="button" role="radio" data-side="1" aria-checked="${hot}">${esc(t("unc"))}</button></div>` : "")
       + (ld ? `<div class="fill"><i style="width:${pct == null ? 12 : pct}%"></i></div>` : "") + `</article>`;
@@ -293,18 +295,19 @@ function paint() {
     if (c && c.id !== centred && box.scrollWidth > box.clientWidth) { centred = c.id; const e = box.querySelector(`[data-m="${CSS.escape(c.id)}"]`); box.scrollTo({ left: e.offsetLeft - box.offsetLeft - (box.clientWidth - e.offsetWidth) / 2, behavior: still ? "auto" : "smooth" }); }
     if (sel) { const e = $("#models " + sel); if (e) e.focus(); }
   }
-  tune();
+  tune(); mate();
   const g = M && M.hardware && (M.hardware.gpus || [])[0], ld = mains().find(loading);
   const put = (s, v) => { const e = $(s); if (e.textContent !== v) e.textContent = v; };
   put("#now", draft ? pretty(draft.id) : ld ? pretty(ld.id) : now ? pretty(now.id) : bare && coming1 ? pretty(coming1.id) : M ? t("none") : "");
-  put("#fact", draft && takes(draft.id, draft) != null ? `${t("takes", { n: num(takes(draft.id, draft), takes(draft.id, draft) < 10 ? 1 : 0) })}\n${t("legend")}` : ld ? (pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : bare ? coming1 ? t("getP", { p: coming1.p }) : t("firstPick") : M ? t("pick") : "");
+  put("#fact", draft && takes(draft.id, draft) != null ? `${t("takes", { n: num(takes(draft.id, draft), takes(draft.id, draft) < 10 ? 1 : 0) })}\n${t("legend")}` : ld ? (isTwo(ld.id) && usable() ? t("both", { a: pct == null ? 0 : pct, b: Math.round(100 * (["ready", "linked"].includes((two().engine || {}).phase) ? 1 : (two().engine || {}).phase === "loading" ? twoShare() : 0)) }) : pct != null ? t("loadP", { p: pct }) : t("load")) : now && g ? t("fact", { a: num(g.mem_used / 2 ** 30, 1), b: num(g.mem_total / 2 ** 30), t: Math.round(g.temp) }) : bare ? coming1 ? t("getP", { p: coming1.p }) : t("firstPick") : M ? t("pick") : "");
   put("#speednote", L.queued ? t("queue", { n: L.queued }) : L.slots && L.slots.active > 1 ? t("many", { n: L.slots.active }) : L.state === "reading" ? t("reading") : "");
   document.querySelector(".pic").classList.toggle("no", !!c && !((c.architecture || {}).input_modalities || []).includes("image"));
 }
 function edges() { const b = $("#models"), room = b.scrollHeight - b.clientHeight; b.classList.toggle("above", room > 1 && b.scrollTop > 4); b.classList.toggle("below", room > 1 && b.scrollTop < room - 4); }      // the list goes on up or down: it fades there
 $("#models").onscroll = edges;
 $("#models").onclick = e => { const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.get || b.dataset.halt) take(b.dataset.get || b.dataset.halt, !!b.dataset.get);
+  if (b.dataset.join) openPair(true);
+  else if (b.dataset.get || b.dataset.halt) take(b.dataset.get || b.dataset.halt, !!b.dataset.get);
   else if (b.dataset.set) openTune(b.dataset.set);
   else if (b.dataset.side) side(b.dataset.side === "1"); else choose(mains().find(m => m.id === b.dataset.go)); };
 
@@ -315,6 +318,54 @@ $("#tune").onpointerdown = e => { if (!draft || lesson || !core || !R.core.width
 $("#tune").onpointermove = e => { if (!draft || !core || !R.core.width) return; if (held) { const p = grab(e); if (offers(draft.id).sizes[p.i] !== draft.context) turnTo("context", p.i); } else $("#tune").classList.toggle("near", !lesson && !e.target.closest("button, .tool") && grab(e).d < 70); };
 $("#tune").onpointerup = $("#tune").onpointercancel = () => { held = false; };
 $("#lesson").onkeydown = $("#tune").onkeydown = e => { if (e.key === "Escape") { if (lesson) teach(null); else { draft = null; paint(); } } else if (lesson && /^Arrow(Left|Right)$/.test(e.key) && e.target.type !== "range") { const l = tour(), i = l.indexOf(lesson) + (e.key === "ArrowRight" ? 1 : -1); if (l[i]) teach(l[i]); } };
+
+/* ---- the second One, for a model that runs on two: a small arena behind the first, filled as its half loads, and its page in the conversation's place ---- */
+let joining = false, typed = "", refused2 = "", joined = "", askedFrom = null;
+const two = () => M && M.second || {}, isTwo = id => !!shelf(id).duo, usable = () => two().state === "ok", half = () => Object.entries(two().packs || {}).find(([k]) => k === two().model) || Object.entries(two().packs || {})[0];
+function twoShare() { const s = two(), e = s.engine || {}, p = (half() || [])[1] || {}; if (!usable()) return 0; if (["ready", "linked"].includes(e.phase)) return 1; if (e.phase === "loading") return (e.percent || 0) / 100; return p.state === "coming" && p.total ? p.done / p.total : 0; }
+function twoSays() {                                 // one line: how it is
+  const s = two(), e = s.engine || {}, p = (half() || [])[1] || {}, n = s.address || "";
+  if (s.state !== "ok") return t(`s_${["found", "away", "code", "old", "clock", "refused"].includes(s.state) ? s.state : "absent"}`, { n, e: s.error || "" });
+  if (e.phase === "failed") return t("s_failed"); if (e.phase === "held") return t("s_held"); if (e.phase === "loading") return t("s_load", { p: e.percent || 0 }); if (e.phase === "linked") return t("s_linked"); if (e.phase === "ready") return t("s_ready");
+  if (p.state === "coming") return t("s_down", { p: Math.floor(100 * p.done / p.total) }); if (p.state === "error") return t("s_bad"); if (p.state === "wait") return t("s_wait"); return t(p.state === "ready" ? "s_rest" : "s_need");
+}
+function openPair(on) { joining = on; if (on) { draft = null; lesson = null; askedFrom = document.activeElement; } else { joined = ""; if (askedFrom && askedFrom.focus) askedFrom.focus(); } refused2 = ""; paint(); if (on) { const e = $("#pair").querySelector("input") || $("#pair").querySelector("h2"); if (e && e.focus) e.focus({ preventScroll: true }); } }
+function mate() {
+  const s = two(), box = $("#other"), show = !!s.paired || s.state === "found" || joining, bad = ["away", "code", "old", "clock", "refused"].includes(s.state) || (s.engine || {}).phase === "failed" || ((half() || [])[1] || {}).state === "error";
+  if (box.hidden !== !show) { box.hidden = !show; document.body.classList.toggle("two", show); measure(); } box.classList.toggle("bad", bad); box.setAttribute("aria-expanded", String(joining));
+  if (show) { const b = box.querySelector("b"), i = box.querySelector("i"), say = twoSays(); if (b && b.textContent !== t("second")) b.textContent = t("second"); if (i && i.textContent !== say) i.textContent = say; }
+  document.body.classList.toggle("pairing", joining); const p = $("#pair"); p.hidden = !joining; if (!joining) return;
+  const g = s.gpu || {}, r = s.ram || {}, d = s.disk || {}, h = (half() || [])[1] || {}, e = s.engine || {}, row = (k, v) => v ? `<div><dt>${esc(t(k))}</dt><dd>${esc(v)}</dd></div>` : "", why = e.phase === "failed" && e.error || h.state === "error" && h.error || "", on = usable();
+  const left = h.state === "coming" && h.rate ? t("s_left", { n: num(h.rate / 1e6), m: num(Math.max(1, Math.ceil((h.total - h.done) / h.rate / 60))) }) : "";
+  const html = `<h2 tabindex="-1">${esc(t("second"))}</h2><p class="say${bad ? " bad" : ""}">${esc(twoSays())}</p>${left ? `<p class="left">${esc(left)}</p>` : ""}${why ? `<p class="why">${esc(why)}</p>` : ""}`
+    + (on ? `<dl>${row("f_card", g.total ? t("fact", { a: num(g.used / 1024, 1), b: num(g.total / 1024), t: Math.round(g.temp || 0) }) : "")}${row("f_mem", r.total ? t("s_free", { a: num(r.free), b: num(r.total) }) : "")}${row("f_disk", d.total ? t("s_free", { a: num(d.free), b: num(d.total) }) : "")}${row("f_ms", s.ms ? t("s_ms", { n: num(s.ms, s.ms < 10 ? 1 : 0) }) : "")}</dl>` : "")
+    + (!s.paired || s.state === "code" ? `${s.paired ? "" : `<p class="intro">${esc(t("p_intro"))}</p>`}<ol><li>${esc(t("p_1"))}</li><li>${esc(t("p_2"))} <a href="https://github.com/aamsellem/anaelith/blob/one/docs/thunderbolt.md" target="_blank" rel="noopener">${esc(t("p_guide"))}</a></li><li>${esc(t("p_3"))}</li></ol><form><input name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" aria-label="${esc(t("p_code"))}" placeholder="ABCD-EFGH"><button class="ok">${esc(t("p_go"))}</button></form>${refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : ""}` : "")
+    + `<div class="do">${s.paired ? `<button type="button" data-k="forget">${esc(t("p_off"))}</button>` : ""}<button type="button" data-k="shut">${esc(t("close"))}</button></div>`;
+  if (html === joined) return; joined = html; const f = document.activeElement, was = f && f.closest && f.closest("#pair") ? f.dataset.k ? `[data-k="${f.dataset.k}"]` : f.name ? "input" : "" : "";
+  p.innerHTML = html; const i = p.querySelector("input"); if (i) i.value = typed; if (was) { const x = p.querySelector(was); if (x) x.focus(); }
+}
+$("#other").onclick = () => openPair(!joining);
+$("#pair").oninput = e => { if (e.target.name === "code") typed = e.target.value; };
+$("#pair").onsubmit = e => { e.preventDefault(); refused2 = ""; Promise.resolve(src.pair({ code: typed })).then(() => { typed = ""; joined = ""; }).catch(x => { refused2 = /^code/.test(x.message) ? t("p_bad") : x.message; }).then(paint); };
+$("#pair").onclick = e => { const b = e.target.closest("button"), k = b && b.dataset.k; if (k === "shut") openPair(false); else if (k === "forget") Promise.resolve(src.pair({ forget: true })).catch(x => { refused2 = x.message; paint(); }); };
+$("#pair").onkeydown = e => { if (e.key === "Escape") openPair(false); };
+let filled2 = 0;
+function drawOther(now, dt, lit) {                   // its arena, seen from further: rings of blocks that stand up as it fills, and the beam that joins the two
+  const box = $("#other"), c1 = box.hidden ? null : box.querySelector("canvas"); if (!c1 || lesson) return; const w = c1.clientWidth, h = c1.clientHeight, d = Math.min(2, devicePixelRatio || 1); if (!w || !h) return;
+  if (c1.width !== Math.round(w * d) || c1.height !== Math.round(h * d)) { c1.width = Math.round(w * d); c1.height = Math.round(h * d); } const c = c1.getContext("2d"); c.setTransform(d, 0, 0, d, 0, 0); c.clearRect(0, 0, w, h);
+  const s = two(), e = s.engine || {}, on = usable(), to = twoShare(), load = on && !["ready", "linked"].includes(e.phase), x = w / 2, y = h * .6, R1 = w * .46, tilt = .36, rings = 5; filled2 += (to - filled2) * (still ? 1 : 1 - Math.exp(-dt / .35));
+  for (let half1 = 0; half1 < 2; half1++) for (let q = 0; q < rings; q++) {                             // the back first: the front stands before it
+    const k = half1 ? q : rings - 1 - q, r = R1 * (.36 + .64 * (k + .5) / rings), n = 14 + k * 7, up1 = Math.min(1, Math.max(0, filled2 * rings - k));
+    for (let i = 0; i < n; i++) { const f = i / n, a = f * Math.PI * 2 + now / 9000, sy = Math.sin(a); if (half1 ? sy < 0 : sy >= 0) continue; const stands = up1 > f || up1 >= 1, beat = e.phase === "linked" && !still ? .75 + .25 * Math.sin(now / 260 - k * 1.1) : 1, tall = stands ? (3 + 9 * seed(i * 7 + k * 31)) * beat : 1, px = x + Math.cos(a) * r, py = y + sy * r * tilt;
+      c.beginPath(); c.moveTo(px, py); c.lineTo(px, py - tall); c.lineCap = "round"; c.lineWidth = 2.6; c.strokeStyle = stands ? rgba(mix(lit, [255, 255, 255], .15 + .25 * (sy + 1) / 2), load ? .72 : .92) : rgba(GREY, on ? .3 : .16); c.stroke(); }
+  }
+  const b = c1.getBoundingClientRect(), x0 = b.left + x, y0 = b.top + y + R1 * tilt, hold = on && ["ready", "linked"].includes(e.phase), cx = R.core.left + R.core.width / 2, cy = R.core.top + R.core.height / 2;
+  if (R.core.width) for (let i = 0; i < 9; i++) {      // the cable: a sheaf of threads from its edge to the far edge of the first
+    const f = i / 8 - .5, q = rimAt(cx, cy, -Math.PI / 2 + f * .5), p = [x0 + f * R1 * 1.1, y0, x0 + f * R1 * .5, y0 + (q[1] - y0) * .5, q[0] - f * 14, q[1] - (q[1] - y0) * .5, q[0], q[1]];
+    if (!on) { if (i === 4) { g.setLineDash([2, 7]); strand(p, GREY, .3, 1, 1); g.setLineDash([]); } continue; } strand(p, hold ? lit : GREY, hold ? .16 + .22 * seed(i + 2) : .12, i === 4 ? 1.6 : .9, 1);
+    if (e.phase === "linked" && comets.length < 200 && Math.random() < dt * ((M.live || {}).state === "generating" || ((M.live || {}).slots || {}).active ? 2.2 : .12)) comets.push({ p: Math.random() < .5 ? () => p : () => [p[6], p[7], p[4], p[5], p[2], p[3], p[0], p[1]], k: 0, v: 1.5 + Math.random(), s: 1.7 });
+  }
+}
 
 /* ---- the conversation ---- */
 let talk = [], ctl = null, pics = [], pulse = 0;
@@ -381,7 +432,7 @@ function measure() {
   edges();
   const d = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
   R = { core: $(".core").getBoundingClientRect(), speed: $("#speed").getBoundingClientRect(), chat: $("#chat").getBoundingClientRect(), slabs: [] };
-  const c = $("#card").getBoundingClientRect(), k = R.core; const wide = document.body.classList.contains("tuning") ? 1.33 : 1; R.rim = core ? Math.min((c.width / 2 - 8) / wide, (k.top + k.height / 2 - c.top + 22) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714 / wide, 340) : 86;
+  const c = $("#card").getBoundingClientRect(), k = R.core; const wide = document.body.classList.contains("tuning") ? 1.33 : 1; R.rim = core ? Math.min((c.width / 2 - 8) / wide, (k.top + k.height / 2 - c.top + (document.body.classList.contains("two") ? -58 : 22)) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714 / wide, 340) : 86;
   if (core) $(".core").style.setProperty("--mark", `${Math.round(Math.min(124, Math.max(48, R.rim * .365)))}px`);
   if (core) { $("#tune").style.setProperty("--cx", `${k.left + k.width / 2}px`); $("#tune").style.setProperty("--cy", `${k.top + k.height / 2}px`); $("#tune").style.setProperty("--rim", `${Math.round(R.rim)}px`); }
   if (core) core.place(k.left + k.width / 2, k.top + k.height / 2, k.width ? R.rim : 0);
@@ -414,6 +465,7 @@ function frame(now) {
   heat += ((document.body.classList.contains("hot") ? 1 : 0) - heat) * Math.min(1, dt * 3.2);
   g.clearRect(0, 0, W, H); const grow = still ? 1 : ease((now - born) / 1900), lit = mix(COOL, EMBER, heat), low = mix(DEEP, ROSE, heat), L = M && M.live || {};
   const cx = R.core.left + R.core.width / 2, cy = R.core.top + R.core.height / 2, now1 = mains().find(onCard), busy = L.state === "generating" || L.slots && L.slots.active > 0;
+  g.globalCompositeOperation = "lighter"; drawOther(now, dt, lit); g.globalCompositeOperation = "source-over";
   if (R.core.width) {
     const reads = mains().some(loading), share = L.load && Number.isFinite(L.load.percent) ? Math.min(.99, L.load.percent / 100) : 0;   // before the first figure, the model that leaves empties the arena
     if (core) core.frame(now, dt, { fill: draft && planned() ? planned().fill : reads ? share : now1 ? 1 : 0, part: draft && planned() ? planned().part : null, on: !!now1, busy, loading: reads, hot: document.body.classList.contains("hot"), speed: speedNow(), still, grow });

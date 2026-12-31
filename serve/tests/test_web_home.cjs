@@ -18,7 +18,7 @@ for (const [l, w] of Object.entries(words)) {
   assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
   for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
 }
-const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("o_light", "o_fast", "o_large", "turn", "vid", "img", "take", "goOn", "send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd", "next", "learnt", ...["context", "effort", "temperature", "kv", "slots", "cache_mib", "pictures"].flatMap(k => ["", "_is", "_less", "_more"].map(x => `l_${k}${x}`))));
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("o_light", "o_fast", "o_large", "o_duo", ...["absent", "found", "away", "code", "old", "clock", "refused", "rest", "need"].map(k => `s_${k}`), "f_card", "f_mem", "f_disk", "f_ms", "turn", "vid", "img", "take", "goOn", "send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd", "next", "learnt", ...["context", "effort", "temperature", "kv", "slots", "cache_mib", "pictures"].flatMap(k => ["", "_is", "_less", "_more"].map(x => `l_${k}${x}`))));
 assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
 
 // the page
@@ -53,6 +53,26 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
   assert.equal((b.html().match(/<article/g) || []).length, 3, "two models and one on its way: the pair is one slab, one that is off is none");
   assert.match(b.html(), /Downloading, 43 %/); assert.doesNotMatch(b.html(), /Off-Model|stale/);
   assert.match(b.html(), /data-side="1" aria-checked="false">Uncensored/);
+
+  // a model of two machines: offered with the way to join the second one, then its two halves, its place once it is served, and what is said when the other is away
+  { const f = boot(), $ = f.$, nano = model("NemoChonk-Nano", { status: { value: "loaded" } }), flash = x => model("NemoChonk-Flash", x), live = { state: "idle", slots: { active: 0 } }, offer = (asked, left) => ({ "NemoChonk-Flash": { duo: true, offer: { gib: 172, context: 262144, video: false, is: "duo", asked, left } } });
+    const on = { address: "10.0.0.2", paired: true, state: "ok", ms: .8, model: "flash", gpu: { used: 1024, total: 24576, temp: 40 } }, posts = () => f.calls.filter(c => c.url === "api/second").map(c => JSON.parse(c.body));
+    await f.state({ models: [nano], live, shelf: offer(false, 172), second: { address: "10.0.0.2", state: "absent", paired: false } });
+    assert.match(f.html(), /on two Olares Ones/); assert.match(f.html(), /data-join="1">Connect the second Olares</); assert.doesNotMatch(f.html(), /data-get/); assert.ok($("#other").hidden && $("#pair").hidden);
+    $("#models").onclick(click({ join: "1" })); assert.ok(!$("#pair").hidden); assert.match($("#pair").innerHTML, /Nothing answers at 10\.0\.0\.2 yet/); assert.match($("#pair").innerHTML, /docs\/thunderbolt\.md/);
+    $("#pair").oninput({ target: { name: "code", value: "abcd-ef23" } }); $("#pair").onsubmit({ preventDefault() {} }); await tick(); assert.deepEqual(posts(), [{ code: "abcd-ef23" }]);
+    await f.state({ models: [nano], live, shelf: offer(false, 172), second: { ...on, packs: { flash: { state: "off" } }, engine: { phase: "off" } } });
+    assert.match(f.html(), /data-get="NemoChonk-Flash">Download, 172 GB/); assert.doesNotMatch($("#pair").innerHTML, /<form/); assert.match($("#pair").innerHTML, /1\.0 of 24 GB in use, 40 °C/);
+    await f.state({ models: [nano], live, coming: { "NemoChonk-Flash": "downloading, 38 % of 172 GiB" }, shelf: offer(true, 107), second: { ...on, packs: { flash: { state: "coming", done: 40e9, total: 100e9, rate: 50e6 } }, engine: { phase: "off" } } });
+    assert.match(f.html(), /Downloading, 38 %/); assert.match($("#pair").innerHTML, /Downloading its half, 40 %/); assert.match($("#pair").innerHTML, /50 MB\/s, about 20 min left/);
+    const shelf = { "NemoChonk-Flash": { duo: true, gib: 78 } }, packs = { flash: { state: "ready" } };
+    await f.state({ models: [nano, flash()], live, shelf, second: { address: "10.0.0.2", paired: true, state: "away" } });
+    assert.match(f.html(), /The second Olares is not connected/); const before = f.calls.length; $("#pair").onclick(click({ k: "shut" })); assert.ok($("#pair").hidden);
+    $("#models").onclick(click({ go: "NemoChonk-Flash" })); assert.ok(!$("#pair").hidden, "what to do, not a load that cannot be"); assert.equal(f.calls.slice(before).filter(c => c.url === "v1/load").length, 0);
+    await f.state({ models: [nano, flash()], live, shelf, second: { ...on, packs, engine: { phase: "failed", error: "no <room>" } } }); assert.match($("#pair").innerHTML, /no &lt;room&gt;/);
+    await f.state({ models: [nano, flash()], live, shelf, second: { ...on, packs, engine: { phase: "off" } } }); $("#models").onclick(click({ go: "NemoChonk-Flash" })); assert.equal(f.calls.filter(c => c.url === "v1/load").length, 1);
+    await f.state({ models: [nano, flash({ status: { value: "loading" } })], live: { ...live, load: { percent: 62 } }, shelf, second: { ...on, packs, engine: { phase: "loading", percent: 47 } } }); assert.equal($("#fact").textContent, "This one 62 %, the second 47 %");
+    $("#pair").onclick(click({ k: "forget" })); await tick(); assert.deepEqual(posts().at(-1), { forget: true }); }
 
   // the packs that were found: after the app's own, with their size, what memory cannot take, and why one cannot run; a load that fails says so until the next try
   { const f = boot(), found = [model("Hy4.1-flash-NVFP4"), model("Muse-Glimmer-1.5"), model("A-Broken", { status: { value: "failed", error: "no such <tensor>" } })];
