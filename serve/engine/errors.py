@@ -38,6 +38,10 @@ class EngineStartError(EngineDied):
         self.log, self.shown = log, False
 
 
+class EngineHeld(EngineStartError):
+    """What the engine needs besides this machine is away: the other half of a split model. Another try would not help."""
+
+
 class EngineStarting(RuntimeError):
     """The engine has not said READY yet, so there is no context size to plan with (a 503)."""
 

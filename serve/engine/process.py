@@ -87,7 +87,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
 from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
-from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineHeld, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import ADAPTER_KEY, CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
@@ -178,6 +178,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     conversation_totals = _run_field("conversation_totals")
     load_status = _run_field("load_status")
 
+    held = None      # () -> why the model cannot be loaded now, or None: asked before a start and while the engine is not READY
+
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
@@ -234,6 +236,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         self.progress = None             # (read, total) prompt tokens, from PP lines
         if lazy:
             return
+        self._refuse_held()
         if log:
             Path(log).parent.mkdir(parents=True, exist_ok=True)   # open() creates the file, not its folder: a deleted cache dir must not wedge the start
             self._rotate_log(log)
@@ -308,6 +311,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         self.pump = self._run.start_reader(self._ready_pump, proc, ready_q, self.log)
         return ready_q
 
+    def _refuse_held(self):
+        if self.held is not None and (why := self.held()) is not None:
+            raise EngineHeld(why)
+
     def _wait_ready(self, ready_q, kv_rooms, kv_floors):
         """None on success, an empty string on EOF (use the log), otherwise the reason to kill the child."""
         ready_deadline = time.monotonic() + ENGINE_READY_S
@@ -316,8 +323,9 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             if left <= 0:
                 return f"the engine did not report READY within {ENGINE_READY_S:.0f} s"
             try:
-                line = ready_q.get(timeout=left)
+                line = ready_q.get(timeout=left if self.held is None else min(left, 1.0))
             except queue.Empty:
+                self._refuse_held()      # an engine that waits for its other half says nothing, and holds up every other model
                 continue
             if line is None:
                 return ""
@@ -580,6 +588,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                     for key, value in info.items():
                         self.info.setdefault(key, value)
                     break
+                except EngineHeld:
+                    raise
                 except EngineStartError as e:
                     if self.proc is None:               # the program could not be started: a retry cannot help
                         raise

@@ -55,7 +55,7 @@ from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
-from serve.startup import Registry, Shared  # noqa: E402
+from serve.startup import Registry, Shared, hold_reason  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
@@ -301,6 +301,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        if os.environ.get("BASALT_HOLD"):
+            engine.held = lambda name=cfg.get("model_name"): hold_reason(name)
         if cfg.get("log"):                              # follow the engine's log file
             log_key = _log_key(cfg["log"])
             with _LOG_LOCK:

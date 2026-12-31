@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.engine.errors import EngineDied, EngineHeld, EngineStartError, EngineStuck, GpuBusy
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
@@ -44,6 +44,8 @@ class Turn:
 def load_failure(name: str, e: Exception) -> Exception:
     """The error a waiting request gets for a failed load: the kind the API maps to its status, naming the model."""
     text = f"{name} did not load: {e}"
+    if isinstance(e, EngineHeld):
+        return EngineHeld(f"{name} cannot be loaded now: {e}")
     if isinstance(e, EngineStartError):
         return EngineStartError(text, e.log)
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)

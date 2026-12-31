@@ -14,7 +14,7 @@ from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import web_files
 from serve.api.documents import sources as document_sources
-from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
+from serve.engine.errors import (ClientGone, EngineDied, EngineHeld, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
 from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason)
@@ -443,7 +443,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _died(self, e) -> str:
             """An engine error's message; the restart hint applies while the server runs."""
-            return str(e) if router.stopping else f"{e}; the next request restarts it"
+            return str(e) if router.stopping or isinstance(e, EngineHeld) else f"{e}; the next request restarts it"
 
         def _drain_body(self) -> None:
             """Read and drop a body this route will not read, up to the control-body cap: a connection closed

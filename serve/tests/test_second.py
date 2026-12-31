@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -47,6 +49,31 @@ class Second(Base):
         self.assertEqual(self.post(CHAT, {"model": "Two", **PATHS[CHAT]})[0], 200)
         self.at["HOLD"].write_text(json.dumps({"Two": "gone"}))               # one that is loaded goes on: its engine says what is wrong
         self.assertEqual(self.post(CHAT, {"model": "Two", **PATHS[CHAT]})[0], 200)
+
+    def test_an_engine_that_waits_for_the_other_half_is_ended(self):
+        """The second machine leaves: a start is refused before the engine runs, and one that already waits, silent, is ended without another try."""
+        from serve.engine.errors import EngineHeld
+        from serve.engine.process import ProcessEngine
+        silent = Path(self.at["HOLD"]).with_name("engine.sh")
+        silent.write_text("#!/bin/sh\necho run >> \"$0.runs\"\nexec sleep 30\n")
+        silent.chmod(0o755)
+        runs = lambda: len(Path(f"{silent}.runs").read_text().split()) if Path(f"{silent}.runs").exists() else 0
+        engine = ProcessEngine(str(silent), [], lazy=True)
+        self.addCleanup(engine.close)
+        engine.held = lambda: startup.hold_reason("Two")
+        self.at["HOLD"].write_text(json.dumps({"Two": "gone"}))
+        with self.assertRaisesRegex(EngineHeld, "^gone$"):
+            engine.restart()
+        self.assertEqual(runs(), 0)
+        self.at["HOLD"].write_text("{}")
+        threading.Timer(1.5, lambda: self.at["HOLD"].write_text(json.dumps({"Two": "gone"}))).start()
+        at = time.monotonic()
+        with self.assertRaisesRegex(EngineHeld, "^gone$"):
+            engine.restart()
+        self.assertLess(time.monotonic() - at, 8)
+        self.assertEqual(runs(), 1)
+        self.assertIsNotNone(engine.proc.poll())
+        self.assertFalse(engine.starting)
 
     def test_the_code_is_kept_beside_what_the_starter_notes(self):
         self.at["PAIR"].write_text(json.dumps({"ready": {"flash": True}}))
