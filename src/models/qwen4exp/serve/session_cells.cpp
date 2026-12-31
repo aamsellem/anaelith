@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
+#include "split_words.hpp"
 #include "../load/window_rows.hpp"
 #include <utility>
 #include <vector>
@@ -49,6 +50,16 @@ std::string Session::take_vram_line() { return std::exchange(e_.vram_line_, std:
 // (a two-node run's checkpoint holds both halves' running state; it keeps no cells yet: a parked conversation's would
 // be one process's half)
 size_t Session::running_bytes() const { return e_.running_bytes(b_); }
+
+// A checkpoint is each card's GDN rows, then its layers' indexer tails, and the PLE's history between them on the main card:
+// over another cut the same number of bytes is another order. One card has words too: a file without any may be a split's
+// from before there were any.
+bool Session::disk_identity_extra(std::string& out) const {
+    std::vector<int64_t> first;
+    for (const auto& stage : e_.stages) first.push_back(stage->lb);
+    out = split_words(first);
+    return true;
+}
 
 Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {
     if (!save) clear_drawn();
