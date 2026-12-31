@@ -51,7 +51,7 @@ On an RTX 5090 Laptop, NVFP4 pack, the first token after a change, joined agains
 | three old files cleared | 1.1 s | 12.5 s | 16/16 | 16/16 |
 | 16 files replaced at once | 7.8 s | 12.4 s | 32/33 | 33/33 |
 | an agent's session, 45 turns (median; all) | 0.40 s; 25 s | 5.2 s; 189 s | 45/45 | 45/45 |
-| 60 edits in a row of 1 to 3 values, 199,000 tokens, asked after 1, 10, 30 and 60 (two series) | 0.9 to 1.5 s | 12.7 s | 252/261 | 257/263 |
+| 60 edits in a row of 1 to 3 values, 199,000 tokens, asked after 1, 10, 30 and 60 (two series) | 0.9 to 1.5 s, 3.0 at most | 12.7 s | 271/281 | 276/283 |
 
 The last line is the hardest case: near-identical names, no pause in which the conversation could be read again at rest. Reading a long
 prompt costs 1.2 % more with the option on (the states along the way and the keys).
