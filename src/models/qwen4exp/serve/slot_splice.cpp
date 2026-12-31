@@ -7,11 +7,10 @@
 // later cell's: it is put aside before and back once the position has left it (keep_*).
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_shift.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "engine.hpp"
-#include "basalt/kernels/f16_bits.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <utility>
 
@@ -30,9 +29,9 @@ basalt::kernels::QsaShiftPools pools_of(const basalt::core::QsaState& st) {
 }
 }  // namespace
 
-// One card, INT8 cells in its memory, no MTP draft layer (its cells are its own), no rope scaling.
+// Qwen4-35B-A3B on one card, INT8 cells in its memory, no MTP draft layer (its cells are its own), no rope scaling.
 bool Engine::splices_cells() const {
-    if (!stages.empty() || tp.active || multi_gpu || o.node_on() || draft_cells() || dm_on || g.n_qsa_layers() == 0 || ss.qsa_alloc == 0) return false;
+    if (shape_index() != kA3bShape || !stages.empty() || tp.active || multi_gpu || o.node_on() || draft_cells() || dm_on || g.n_qsa_layers() == 0 || ss.qsa_alloc == 0) return false;
     const basalt::core::QsaState& st = ss.qsa_states[ss.qsa_ord0];
     return st.kv_int8 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 && !st.kv_k8v5 && st.kv_mode == 0 && st.kv_disk == nullptr &&
            g.idx_key_dim == 128 && basalt::kernels::rope_scaling().type == basalt::kernels::RopeScalingType::None;
@@ -389,13 +388,6 @@ Result Engine::keep_before(int b, int64_t pos, int64_t end, bool may_stop) {
     if (end / R != k->row) keep_row(b, end / R, 1, false);
     keep_band(b, end, false);
     k->rows.clear();
-    k->diag.clear();
-    if (std::getenv("BASALT_SPLICE_DIFF") && may_stop) {   // DIAG
-        const auto was = std::exchange(k->row, -1);
-        k->diag.resize(slot_splice_bytes(end - pos));
-        (void) slot_host_cells(b, pos, end - pos, k->diag.data(), true);
-        k->row = was;
-    }
     if (may_stop && end / R > pos / R) {   // a read given up leaves the spare row where it stopped
         const basalt::core::SessionState& u = slot_state(b);
         const int64_t n = end / R - pos / R, row = g.idx_key_dim * 4;
@@ -414,37 +406,6 @@ Result Engine::keep_after(int b, int64_t pos, int64_t end, int64_t done) {
     KeptCells* const k = kept(b);
     if (!k) return {};
     const int64_t R = basalt::kernels::qsa_real_shapes().idx_block;
-    if (std::getenv("BASALT_SPLICE_DIFF") && done == end && !k->diag.empty()) {   // DIAG
-        const std::vector<uint8_t> old = std::move(k->diag);
-        const int64_t n = end - pos, D = g.idx_key_dim, L = ss.qsa_alloc;
-        std::vector<uint8_t> now(slot_splice_bytes(n));
-        KeptCells hold = std::move(*k); k->end = 0;
-        (void) slot_host_cells(b, pos, n, now.data(), true);
-        *k = std::move(hold);
-        const size_t stride = now.size() / (size_t) L; const int64_t cell = basalt::kernels::qsa_shift_cell_bytes(splice_shapes());
-        const auto cosf8 = [&](const uint8_t* x, const uint8_t* y, int64_t off) {   // 256 int8 with 4 scales at 512 + (off ? 8 : 0)
-            double ab = 0, aa = 0, bb = 0;
-            const uint16_t *sx = (const uint16_t*) (x + 512) + (off ? 4 : 0), *sy = (const uint16_t*) (y + 512) + (off ? 4 : 0);
-            for (int q = 0; q < 256; ++q) { const double u = (int8_t) x[off + q] * (double) basalt::kernels::f32_from_f16(sx[q / 64]), v = (int8_t) y[off + q] * (double) basalt::kernels::f32_from_f16(sy[q / 64]); ab += u * v, aa += u * u, bb += v * v; }
-            return ab / std::sqrt(aa * bb + 1e-30);
-        };
-        std::string line;
-        for (int64_t c0 = 0; c0 < n; c0 += 512) {
-            double ck = 0, cv = 0, cr = 0; int64_t nk = 0, nr = 0;
-            for (int64_t j = 0; j < L; ++j) {
-                const uint8_t *x = old.data() + (size_t) j * stride, *y = now.data() + (size_t) j * stride;
-                for (int64_t c = c0; c < std::min(n, c0 + 512); c += 8) ck += cosf8(x + c * cell, y + c * cell, 0), cv += cosf8(x + c * cell, y + c * cell, 256), ++nk;
-                const int64_t rows = (pos + n) / R - pos / R;
-                for (int64_t r = std::max<int64_t>(1, c0 / R); r < std::min(rows, (c0 + 512) / R); ++r) {
-                    const float *u = (const float*) (x + n * cell) + r * D, *v = (const float*) (y + n * cell) + r * D; double ab = 0, aa = 0, bb = 0;
-                    for (int64_t d = 0; d < D; ++d) ab += u[d] * v[d], aa += u[d] * u[d], bb += v[d] * v[d];
-                    cr += ab / std::sqrt(aa * bb + 1e-30), ++nr;
-                }
-            }
-            char buf[64]; std::snprintf(buf, sizeof buf, " %lldK:%d/%d/%d", (long long) ((pos + c0) / 1024), (int) (100 * ck / (double) nk), (int) (100 * cv / (double) nk), nr ? (int) (100 * cr / (double) nr) : 0); line += buf;
-        }
-        basalt::log::info("basalt serve", "DIFF [%lld, %lld) K/V/rows:%s", (long long) pos, (long long) end, line.c_str());
-    }   // DIAG
     if (end >= k->end) {
         if (done / R > k->row) k->row = -1;   // the read finished the block it began in
         return {};

@@ -835,7 +835,6 @@ private:
         int64_t row = -1;            ///< the pooled row put aside: the block's the position stands in (-1: none)
         void* dev = nullptr;         ///< a layer's two rows put aside, then a layer's cells past the read's end
         std::vector<uint8_t> rows;   ///< the pooled rows a read that may be given up goes over
-        std::vector<uint8_t> diag;
         std::vector<KeyRun> out;     ///< the keys of the cells last copied out
     };
     /// The cells' indexer keys (indexer_keys.hpp): kept while changed prompts are joined (BASALT_SPLICE), by slot.
