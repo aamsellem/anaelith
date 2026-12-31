@@ -578,6 +578,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._status()
             elif path == "/api/extra/version":
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
+            elif path == "/api/progress":
+                # Olares Router asks here whether an app's model is up; an app that does not say stays on "Model service starting".
+                # A model that is not loaded yet loads for the request that names it, so the server that answers is ready.
+                self._json(200, {"phase": "ready"})
             elif path == "/api/model-spec":
                 if self._authorized():
                     card = card_once(router.models())

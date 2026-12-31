@@ -232,11 +232,17 @@ class CurrentName(Base):
         self.assertTrue(card["supports"]["supports_function_calling"])
         self.assertNotIn("supports_vision", card["supports"])               # these models read text only
         self.assertEqual(self.get("/api/model-spec")[0], 404)
+        self.once.write_text("Anaelith\n")                                  # an older server's file, or a card that said something else
+        self.assertEqual(self.get("/api/model-spec"), (200, card))
+        self.assertEqual(self.get("/api/model-spec")[0], 404)
         self.once.unlink()
         with mock.patch.dict(os.environ, {"BASALT_CURRENT_NAME": ""}):
             self.assertEqual(self.get("/api/model-spec")[0], 404)
             self.assertEqual(len(self.get("/v1/models")[1]["data"]), 2)
         self.assertFalse(self.once.exists())
+
+    def test_it_tells_the_router_it_is_ready(self):
+        self.assertEqual(self.get("/api/progress"), (200, {"phase": "ready"}))
 
 
 if __name__ == "__main__":

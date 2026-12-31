@@ -160,18 +160,31 @@ def current_row(rows: list[dict]) -> dict | None:
 
 
 def card_once(rows: list[dict]) -> dict | None:
-    """That name's model card for Olares Router, given out one time: BASALT_CARD_ONCE names the file that remembers it. A Router that reads the models from
-    /v1/models takes no capability from there, and one that is always given a card lists that model alone; after one card it keeps what the card said."""
+    """That name's model card for Olares Router, given out once, and once more when it says something else (a longer context, pictures):
+    BASALT_CARD_ONCE names the file that keeps the last one. A Router that reads the models from /v1/models takes no capability from there,
+    and one that is always given a card lists that model alone; after one card it keeps what the card said."""
     path, row = os.environ.get("BASALT_CARD_ONCE"), current_row(rows)
     if not path or row is None or "context_length" not in row:
         return None
-    try:
-        with open(path, "x", encoding="utf-8") as f:
-            f.write(row["id"] + "\n")
-    except OSError:                              # given out already, or nowhere to remember it
-        return None
     keys = ["function_calling", "parallel_function_calling", "tool_choice", "reasoning", "reasoning_effort"] + (["vision"] if "image" in row["architecture"]["input_modalities"] else [])
-    return {"name": row["id"], "mode": "chat", "supports": {f"supports_{k}": True for k in keys}, "context_size": row["context_length"]}
+    card = {"name": row["id"], "mode": "chat", "supports": {f"supports_{k}": True for k in keys}, "context_size": row["context_length"]}
+    said = json.dumps(card, sort_keys=True) + "\n"
+    with CHOICES_LOCK:
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read() == said:
+                    return None
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            return None
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.write(said)
+            os.replace(path + ".tmp", path)
+        except OSError:                          # nowhere to remember it: it would be given at every request
+            return None
+    return card
 
 
 class Shared:

@@ -81,8 +81,10 @@ its path in the environment variable `BASALT_COMING`. The file is read at each r
 
 `BASALT_CURRENT_NAME=NAME` in the environment adds one name for the model on the card, whichever it is: a request under it is answered by
 the model shown on the page and never causes a swap. `/v1/models` lists it last, with the inputs every model takes and the smallest of
-their contexts. With `BASALT_CARD_ONCE=FILE` as well, the first `GET /api/model-spec` gets that name's model card and the file is made;
-every later one is a 404. That is for Olares Router, which takes abilities from a card only and lists nothing else while it gets one.
+their contexts. With `BASALT_CARD_ONCE=FILE` as well, the first `GET /api/model-spec` gets that name's model card and the file keeps it;
+later ones are a 404 until the card says something else. That is for Olares Router, which takes abilities from a card only and lists
+nothing else while it gets one. `GET /api/progress` answers `{"phase": "ready"}`: Router shows "Model service starting" for an app that does
+not say.
 
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
