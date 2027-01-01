@@ -83,8 +83,17 @@ int main() {
         basalt::platform::bring_in({});
 #if !defined(_WIN32)
         const int there = basalt::platform::open_fd_utf8(path);
-        if (in) check(basalt::platform::cached_share(there) > 0.9, "cached_share: a file just read is held");
-        check(basalt::platform::cached_share(-1) == 0, "cached_share: no file");
+        std::vector<uint8_t> held((size_t) total);
+#if defined(__linux__)
+        if (in) {
+            check(basalt::platform::pread_cached(there, held.data(), total, 0), "pread_cached: a file just read is held");
+            bool right = true;
+            for (uint64_t i = 0; right && i < total; ++i) right = held[(size_t) i] == byte_at(i);
+            check(right, "pread_cached: bytes intact");
+        }
+#endif
+        check(!basalt::platform::pread_cached(there, held.data(), 1, total), "pread_cached: nothing past the end");
+        check(!basalt::platform::pread_cached(-1, held.data(), 1, 0), "pread_cached: no file");
         if (there >= 0) basalt::platform::close_fd(there);
 #endif
     }

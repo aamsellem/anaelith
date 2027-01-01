@@ -43,6 +43,7 @@ from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
+from serve import read_ahead
 from serve.startup import READY, REGISTER_WAIT_S, STARTING, coming_reason, current_name, hold_reason
 from serve.util.console import tagged
 
@@ -734,6 +735,7 @@ class Router(RouterQueue, RouterStatus):
             if hasattr(replica.engine, "load_status"):
                 replica.engine.load_status = {}
         loaded = []
+        ahead = read_ahead.start([r for r in replicas if r not in parked])      # the disk works while the last model leaves
         need = sum(r.load_need_mib() for r in replicas if r not in parked) if self.cache is not None else 0
         try:
             old = ", ".join(v.model for v in victims)
@@ -777,6 +779,8 @@ class Router(RouterQueue, RouterStatus):
                         self.active[new] = None
             return e
         finally:
+            if ahead is not None:
+                ahead.stop()
             for replica in replicas:
                 replica.loading = False
         for replica in replicas:

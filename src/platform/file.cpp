@@ -5,6 +5,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/clock.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +27,9 @@
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
+#if defined(__linux__)
+#include <sys/uio.h>   // ::preadv2, RWF_NOWAIT
+#endif
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
 
@@ -672,6 +676,24 @@ uint64_t disk_free_bytes(const std::string& path) {
     std::error_code ec;
     const auto s = std::filesystem::space(fs_path(path), ec);
     return ec ? 0 : (uint64_t) s.available;
+}
+
+bool pread_cached(int fd, void* dst, uint64_t n, uint64_t off) {
+#if defined(__linux__) && defined(RWF_NOWAIT)
+    uint8_t* p = (uint8_t*) dst;
+    if (fd < 0) return false;
+    while (n > 0) {
+        const struct iovec v{p, (size_t) std::min<uint64_t>(n, 1ull << 30)};
+        const ssize_t got = ::preadv2(fd, &v, 1, (off_t) off, RWF_NOWAIT);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        p += got, off += (uint64_t) got, n -= (uint64_t) got;
+    }
+    return true;
+#else
+    (void) fd, (void) dst, (void) n, (void) off;
+    return false;
+#endif
 }
 
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {

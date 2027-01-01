@@ -357,6 +357,7 @@ struct Loader::Impl {
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
+    std::atomic<uint64_t> cached_bytes{0};     // bytes that the system's cache held
     std::vector<std::map<int, DevState>> streams;   // per worker, its copy stream on each device it wrote to
 
     explicit Impl(int t) : threads(std::max(1, t)), streams((size_t) std::max(1, t)) {}
@@ -571,9 +572,12 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
 
 namespace {
 
-// `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`
-const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
+// `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`. What the
+// system's cache already holds (a model loaded before, one read ahead while the last model left: serve/read_ahead.py) is taken from
+// there, piece by piece: that is a copy, needs no room, and leaves the disk to the rest.
+const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered, std::atomic<uint64_t>& cached) {
     if (f.direct >= 0) {
+        if (platform::pread_cached(f.buffered, buf, n, pos)) return cached.fetch_add(n), buf;
         const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
         uint64_t got = 0;
         while (got < need) {
@@ -592,9 +596,10 @@ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint
 }
 
 // `n` bytes at `pos` straight into `dst`: all three aligned
-bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
+bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered, std::atomic<uint64_t>& cached) {
     uint64_t done = 0;
     if (f.direct >= 0) {
+        if (platform::pread_cached(f.buffered, dst, n, pos)) return cached.fetch_add(n), true;
         while (done < n) {
             const int64_t r = platform::pread(f.direct, dst + done, (size_t) (n - done), pos + done);
             if (r < 0 && errno == EINTR) continue;
@@ -654,16 +659,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                           (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
                           (double) plan_host_bytes / 1073741824.0);
     }
-    for (size_t i = 0; i < handles.size(); ++i) {
+    for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
-        // a file the system still holds from the last time it was loaded (a model switched back to) is copied from there, whatever room is
-        // left: that takes no new page. From an SSD it takes two to three times as long.
-        constexpr double kCached = 0.98;
-        if (const double held = allow_direct && plan_file_bytes >= kPageCacheMinBytes ? platform::cached_share(handles[i]->buffered) : 0; held >= kCached) {
-            if (!m.open(plan.files()[i], false, handles[i], err)) return false;
-            basalt::log::info("basalt loader", "the system's cache holds %.0f %% of the file: read from there", 100.0 * held);
-        }
-    }
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
@@ -865,10 +862,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (it.span && (dst = it.span->at(dst)) == nullptr) { fail("cannot allocate the host memory of a read"); break; }
                 const FileHandle& f = *handles[(size_t) it.file];
                 if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
-                    if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
+                    if (!read_direct(f, dst, pos, t.len, m.buffered_bytes, m.cached_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();
-                    const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes);
+                    const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes, m.cached_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                     convert(it.conv, src, t.len, dst);
                 }
@@ -879,7 +876,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 const int s = take_slot();
                 const uint8_t* src = it.from != nullptr ? it.from + t.off : nullptr;
                 if (src == nullptr) {
-                    src = read_staged(*handles[(size_t) it.file], w.slot[s].raw, pos, t.len, m.buffered_bytes);
+                    src = read_staged(*handles[(size_t) it.file], w.slot[s].raw, pos, t.len, m.buffered_bytes, m.cached_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                 }
                 if (it.conv != Conv::Copy) {

@@ -8,10 +8,6 @@
 #include <sstream>
 #if defined(_WIN32)
 #include <psapi.h>   // K32QueryWorkingSetEx
-#else
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 namespace basalt::platform {
@@ -83,8 +79,6 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) 
         (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) entries.size(), entries.data(), 0);
 }
 
-double cached_share(int) { return 0; }
-
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     // No descriptor-range hint on Windows: the cache manager takes no "will need" for an open handle.  Reads through
     // a descriptor are cached reads unless the caller opted out of the cache, and the cache manager already reads
@@ -105,19 +99,6 @@ bool in_memory(const void* p, uint64_t bytes) {
     if (pages.empty()) return true;
     if (mincore((void*) at, end - at, pages.data()) != 0) return false;
     return std::all_of(pages.begin(), pages.end(), [](unsigned char page) { return (page & 1) != 0; });
-}
-
-double cached_share(int fd) {
-    struct stat st {};
-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_uid != geteuid()) return 0;
-    const size_t bytes = (size_t) st.st_size, pg = (size_t) system_page_size();
-    void* const p = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);   // no page is touched: mincore reads the cache's own table
-    if (p == MAP_FAILED) return 0;
-    std::vector<unsigned char> pages((bytes + pg - 1) / pg);
-    const bool told = mincore(p, bytes, pages.data()) == 0;
-    munmap(p, bytes);
-    if (!told) return 0;
-    return (double) std::count_if(pages.begin(), pages.end(), [](unsigned char page) { return (page & 1) != 0; }) / (double) pages.size();
 }
 
 bool read_ahead_enabled() { return true; }

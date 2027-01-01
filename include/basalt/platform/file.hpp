@@ -113,6 +113,10 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off);
 /// transferred anything being restarted. False when the file ends first or a read fails.
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off);
 
+/// Reads exactly `n` bytes at `off` when the system's file cache holds them all, and never starts a disk read for them. False
+/// otherwise, `dst` then holding anything; always false where the system has no such read (not Linux), or for `fd` < 0.
+bool pread_cached(int fd, void* dst, uint64_t n, uint64_t off);
+
 /// The size of the regular file at `path`, in bytes. False for anything else - a missing file, a directory.
 bool file_size(const std::string& path, uint64_t& out);
 
