@@ -80,10 +80,14 @@ class Second(Base):
         self.assertEqual(self.post("/api/second", {"code": "abcd-ef23"})[0], 200)
         self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "code": "ABCDEF23"})
         self.assertEqual(self.at["PAIR"].stat().st_mode & 0o777, 0o600)
-        for bad in ({"code": "abc"}, {}, {"code": 12345678, "host": "x"}):
+        self.assertEqual(json.loads(self.post("/api/second", {"on": True})[1]), {"status": "on"})
+        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "code": "ABCDEF23", "on": True})
+        self.assertEqual(json.loads(self.post("/api/second", {"on": False})[1]), {"status": "off"})
+        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "code": "ABCDEF23", "on": False})
+        for bad in ({"code": "abc"}, {}, {"code": 12345678, "host": "x"}, {"on": 1}, {"on": True, "code": "abcd-ef23"}):
             self.assertEqual(self.post("/api/second", bad)[0], 400, bad)
         self.assertEqual(self.post("/api/second", {"forget": True})[0], 200)
-        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}})
+        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "on": False})
         with mock.patch.dict(os.environ, {"BASALT_PAIR": ""}):
             self.assertEqual(self.post("/api/second", {"code": "abcd-ef23"})[0], 404)
 

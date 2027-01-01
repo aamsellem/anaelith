@@ -30,7 +30,7 @@ const pretty = id => id.replace(/-Uncensored$/, "").replace(/^NemoChonk-/, "Nemo
 const loading = m => m.status.value === "loading" || !!(want && want.id === m.id && (want.again || !onCard(m)));
 
 function choose(m) {
-  if (isTwo(m.id) && !onCard(m) && !usable()) { openPair(true); return; }      // its other half does not answer: what to do about it
+  if (isTwo(m.id) && !onCard(m) && !usable()) { openPair("pair"); return; }      // its other half does not answer: what to do about it
   pick = m.id;
   if (!onCard(m) && !(want && want.id === m.id)) { want = { id: m.id, at: performance.now() }; delete broke[m.id]; src.load(m.id); }
   paint();
@@ -306,7 +306,7 @@ function paint() {
 function edges() { const b = $("#models"), room = b.scrollHeight - b.clientHeight; b.classList.toggle("above", room > 1 && b.scrollTop > 4); b.classList.toggle("below", room > 1 && b.scrollTop < room - 4); }      // the list goes on up or down: it fades there
 $("#models").onscroll = edges;
 $("#models").onclick = e => { const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.join) openPair(true);
+  if (b.dataset.join) openPair("pair");
   else if (b.dataset.get || b.dataset.halt) take(b.dataset.get || b.dataset.halt, !!b.dataset.get);
   else if (b.dataset.set) openTune(b.dataset.set);
   else if (b.dataset.side) side(b.dataset.side === "1"); else choose(mains().find(m => m.id === b.dataset.go)); };
@@ -320,7 +320,10 @@ $("#tune").onpointerup = $("#tune").onpointercancel = () => { held = false; };
 $("#lesson").onkeydown = $("#tune").onkeydown = e => { if (e.key === "Escape") { if (lesson) teach(null); else { draft = null; paint(); } } else if (lesson && /^Arrow(Left|Right)$/.test(e.key) && e.target.type !== "range") { const l = tour(), i = l.indexOf(lesson) + (e.key === "ArrowRight" ? 1 : -1); if (l[i]) teach(l[i]); } };
 
 /* ---- the second One, for a model that runs on two: a small arena behind the first, filled as its half loads, and its page in the conversation's place ---- */
-let joining = false, typed = "", refused2 = "", joined = "", askedFrom = null;
+let joining = false, flip = null, typed = "", refused2 = "", joined = "", askedFrom = null;
+/* joining: what the conversation's place shows, "more" the advanced settings, "pair" the second One. Few have two: all of it waits for the switch there */
+const duoOn = () => flip ? flip.on : !!two().on;
+function flipDuo(on) { const f = flip = { on, at: performance.now() }; refused2 = ""; Promise.resolve(src.pair({ on })).catch(x => { if (flip === f) flip = null; refused2 = x.message; joined = ""; }).then(paint); if (on) openPair("pair"); else paint(); }
 const two = () => M && M.second || {}, isTwo = id => !!shelf(id).duo, usable = () => two().state === "ok", half = () => Object.entries(two().packs || {}).find(([k]) => k === two().model) || Object.entries(two().packs || {})[0];
 function twoShare() { const s = two(), e = s.engine || {}, p = (half() || [])[1] || {}; if (!usable()) return 0; if (["ready", "linked"].includes(e.phase)) return 1; if (e.phase === "loading") return (e.percent || 0) / 100; return p.state === "coming" && p.total ? p.done / p.total : 0; }
 function twoSays() {                                 // one line: how it is
@@ -331,23 +334,31 @@ function twoSays() {                                 // one line: how it is
 }
 function openPair(on) { joining = on; if (on) { draft = null; lesson = null; askedFrom = document.activeElement; } else { joined = ""; if (askedFrom && askedFrom.focus) askedFrom.focus(); } refused2 = ""; paint(); if (on) { const e = $("#pair").querySelector("input") || $("#pair").querySelector("h2"); if (e && e.focus) e.focus({ preventScroll: true }); } }
 function mate() {
-  const s = two(), box = $("#other"), show = !!s.paired || s.state === "found" || joining, bad = ["away", "code", "old", "clock", "refused"].includes(s.state) || (s.engine || {}).phase === "failed" || ((half() || [])[1] || {}).state === "error";
-  if (box.hidden !== !show) { box.hidden = !show; document.body.classList.toggle("two", show); measure(); } box.classList.toggle("bad", bad); box.setAttribute("aria-expanded", String(joining));
+  const s = two(), box = $("#other"); if (flip && (!!s.on === flip.on || performance.now() - flip.at > 20000)) flip = null; const show = duoOn(), bad = ["away", "code", "old", "clock", "refused"].includes(s.state) || (s.engine || {}).phase === "failed" || ((half() || [])[1] || {}).state === "error";
+  if (box.hidden !== !show) { box.hidden = !show; document.body.classList.toggle("two", show); measure(); } box.classList.toggle("bad", bad); box.setAttribute("aria-expanded", String(joining === "pair"));
   if (show) { const b = box.querySelector("b"), i = box.querySelector("i"), say = twoSays(); if (b && b.textContent !== t("second")) b.textContent = t("second"); if (i && i.textContent !== say) i.textContent = say; }
-  document.body.classList.toggle("pairing", joining); const p = $("#pair"); p.hidden = !joining; if (!joining) return;
+  const more = $("#more"); more.hidden = !M || !M.second; more.setAttribute("aria-expanded", String(joining === "more")); if (joining === "pair" && !show) joining = "more";
+  document.body.classList.toggle("pairing", !!joining); const p = $("#pair"); p.hidden = !joining; if (!joining) return;
+  const put = html => {
+    if (html === joined) return; joined = html; const f = document.activeElement, was = f && f.closest && f.closest("#pair") ? f.dataset.k ? `[data-k="${f.dataset.k}"]` : f.name ? "input" : "" : "";
+    p.innerHTML = html; const i = p.querySelector('[name="code"]'); if (i) i.value = typed; if (was) { const x = p.querySelector(was); if (x) x.focus(); }
+  };
+  if (joining === "more") return put(`<h2 tabindex="-1">${esc(t("adv"))}</h2><label class="sw"><span><b>${esc(t("duo_t"))}</b><i>${esc(t("duo_is"))}</i></span><input type="checkbox" role="switch" data-k="duo"${show ? " checked" : ""}></label>`
+    + (show ? `<button type="button" class="ok more" data-k="pair">${esc(t(s.paired ? "second" : "join"))}</button><p class="keep">${esc(t("duo_keep"))}</p>` : "") + (refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : "")
+    + `<div class="do"><button type="button" data-k="shut">${esc(t("close"))}</button></div>`);
   const g = s.gpu || {}, r = s.ram || {}, d = s.disk || {}, h = (half() || [])[1] || {}, e = s.engine || {}, row = (k, v) => v ? `<div><dt>${esc(t(k))}</dt><dd>${esc(v)}</dd></div>` : "", why = e.phase === "failed" && e.error || h.state === "error" && h.error || "", on = usable();
   const left = h.state === "coming" && h.rate ? t("s_left", { n: num(h.rate / 1e6), m: num(Math.max(1, Math.ceil((h.total - h.done) / h.rate / 60))) }) : "";
-  const html = `<h2 tabindex="-1">${esc(t("second"))}</h2><p class="say${bad ? " bad" : ""}">${esc(twoSays())}</p>${left ? `<p class="left">${esc(left)}</p>` : ""}${why ? `<p class="why">${esc(why)}</p>` : ""}`
+  put(`<h2 tabindex="-1">${esc(t("second"))}</h2><p class="say${bad ? " bad" : ""}">${esc(twoSays())}</p>${left ? `<p class="left">${esc(left)}</p>` : ""}${why ? `<p class="why">${esc(why)}</p>` : ""}`
     + (on ? `<dl>${row("f_card", g.total ? t("fact", { a: num(g.used / 1024, 1), b: num(g.total / 1024), t: Math.round(g.temp || 0) }) : "")}${row("f_mem", r.total ? t("s_free", { a: num(r.free), b: num(r.total) }) : "")}${row("f_disk", d.total ? t("s_free", { a: num(d.free), b: num(d.total) }) : "")}${row("f_ms", s.ms ? t("s_ms", { n: num(s.ms, s.ms < 10 ? 1 : 0) }) : "")}</dl>` : "")
     + (!s.paired || s.state === "code" ? `${s.paired ? "" : `<p class="intro">${esc(t("p_intro"))}</p>`}<ol><li>${esc(t("p_1"))}</li><li>${esc(t("p_2"))} <a href="https://github.com/aamsellem/anaelith/blob/one/docs/thunderbolt.md" target="_blank" rel="noopener">${esc(t("p_guide"))}</a></li><li>${esc(t("p_3"))}</li></ol><form><input name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" aria-label="${esc(t("p_code"))}" placeholder="ABCD-EFGH"><button class="ok">${esc(t("p_go"))}</button></form>${refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : ""}` : "")
-    + `<div class="do">${s.paired ? `<button type="button" data-k="forget">${esc(t("p_off"))}</button>` : ""}<button type="button" data-k="shut">${esc(t("close"))}</button></div>`;
-  if (html === joined) return; joined = html; const f = document.activeElement, was = f && f.closest && f.closest("#pair") ? f.dataset.k ? `[data-k="${f.dataset.k}"]` : f.name ? "input" : "" : "";
-  p.innerHTML = html; const i = p.querySelector("input"); if (i) i.value = typed; if (was) { const x = p.querySelector(was); if (x) x.focus(); }
+    + `<div class="do">${s.paired ? `<button type="button" data-k="forget">${esc(t("p_off"))}</button>` : ""}<button type="button" data-k="shut">${esc(t("close"))}</button></div>`);
 }
-$("#other").onclick = () => openPair(!joining);
+$("#other").onclick = () => openPair(joining === "pair" ? false : "pair");
+$("#more").onclick = () => openPair(joining === "more" ? false : "more");
+$("#pair").onchange = e => { if (e.target.dataset.k === "duo") flipDuo(e.target.checked); };
 $("#pair").oninput = e => { if (e.target.name === "code") typed = e.target.value; };
 $("#pair").onsubmit = e => { e.preventDefault(); refused2 = ""; Promise.resolve(src.pair({ code: typed })).then(() => { typed = ""; joined = ""; }).catch(x => { refused2 = /^code/.test(x.message) ? t("p_bad") : x.message; }).then(paint); };
-$("#pair").onclick = e => { const b = e.target.closest("button"), k = b && b.dataset.k; if (k === "shut") openPair(false); else if (k === "forget") Promise.resolve(src.pair({ forget: true })).catch(x => { refused2 = x.message; paint(); }); };
+$("#pair").onclick = e => { const b = e.target.closest("button"), k = b && b.dataset.k; if (k === "shut") openPair(false); else if (k === "pair") openPair("pair"); else if (k === "forget") Promise.resolve(src.pair({ forget: true })).catch(x => { refused2 = x.message; paint(); }); };
 $("#pair").onkeydown = e => { if (e.key === "Escape") openPair(false); };
 let filled2 = 0;
 function drawOther(now, dt, lit) {                   // its arena, seen from further: rings of blocks that stand up as it fills, and the beam that joins the two
@@ -431,7 +442,7 @@ const mix = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k), rgba = (c, a) => `
 function measure() {
   edges();
   const d = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
-  R = { core: $(".core").getBoundingClientRect(), speed: $("#speed").getBoundingClientRect(), chat: $("#chat").getBoundingClientRect(), slabs: [] };
+  R = { core: $(".core").getBoundingClientRect(), speed: $("#speed").getBoundingClientRect(), chat: $(document.body.classList.contains("pairing") && !$("#pair").hidden ? "#pair" : "#chat").getBoundingClientRect(), slabs: [] };
   const c = $("#card").getBoundingClientRect(), k = R.core; const wide = document.body.classList.contains("tuning") ? 1.33 : 1; R.rim = core ? Math.min((c.width / 2 - 8) / wide, (k.top + k.height / 2 - c.top + (document.body.classList.contains("two") ? -58 : 22)) / .82, ($("#now").getBoundingClientRect().top - k.top - k.height / 2 - 14) / .714 / wide, 340) : 86;
   if (core) $(".core").style.setProperty("--mark", `${Math.round(Math.min(124, Math.max(48, R.rim * .365)))}px`);
   if (core) { $("#tune").style.setProperty("--cx", `${k.left + k.width / 2}px`); $("#tune").style.setProperty("--cy", `${k.top + k.height / 2}px`); $("#tune").style.setProperty("--rim", `${Math.round(R.rim)}px`); }
