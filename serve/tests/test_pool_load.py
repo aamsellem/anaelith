@@ -14,6 +14,7 @@ from serve.router import Router
 class PoolLoad(unittest.TestCase):
     def test_parallel_pool_load_overlaps_and_rolls_back(self):
         class FakeReplica:
+            first_read = mock.Mock()
             def __init__(self, name, barrier, fail=False):
                 self.model_name, self.barrier, self.fail = name, barrier, fail
                 self.engine = self.model = name
