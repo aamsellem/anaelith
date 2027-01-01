@@ -101,7 +101,7 @@ evening, and Flash, 422 billion parameters, on two Ones two days later.
 
 On two Ones (preview): 178 to 197 tokens/s, file edits at 551 to 631, the 239,000-token prompt in 34 s.
 
-**Mistral 5 Flash** (422B, 24B active) on two Ones: 3-bit experts split over the two machines, answers at 49 tokens/s, file
+**Mistral 5 Flash** (422B, 24B active) on two Ones: 3-bit experts split over the two machines, answers at 57 to 61 tokens/s, file
 edits at 226 to 284, a 60,000-token prompt read in 41 s, images included.
 
 Mistral 5 Nano Uncensored is one click away on the [Olares One market](#one-click-on-an-olares-one).
@@ -134,8 +134,9 @@ after another conversation took the slot.
 **Mistral 5 Nano** on two Ones (preview): 178 to 197 tokens/s on the same long code answer, file edits at 551 to 631, a
 239,000-token prompt read in 34 s, with the same text as on one machine.
 
-**Mistral 5 Flash**, 422 billion parameters, on two Ones: answers at 49 tokens/s and file edits at 226 to 284, with 3-bit
-experts.
+**Mistral 5 Flash**, 422 billion parameters, on two Ones: answers at 57 to 61 tokens/s and file edits at 226 to 284, with 3-bit
+experts. In the Anaelith app it is one more model of the list: pair the second One once with a code, and it loads on both machines in
+about 25 seconds.
 
 What makes it fast:
 
