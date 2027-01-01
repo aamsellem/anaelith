@@ -30,6 +30,7 @@ EDGE = 1200            # characters kept at both ends of one: a question often s
 WINDOW = 420           # characters of a passage, in whole lines where they are short
 REST = 1.0             # seconds without a request before the rest is read
 PIECE_S = 4.0          # seconds a piece of that read takes, about: what a request that comes in makes it lose
+LAST = 768             # tokens of the last piece
 CHARS = 3.7            # characters a token, before any was counted
 
 
@@ -329,9 +330,10 @@ class FirstRead:
             ids, _, _ = plan.again()
             plan.whole, plan.at, plan.gen = (ids.ids() if hasattr(ids, "ids") else list(ids)), 0, engine.gen
         t0, last = time.monotonic(), None
-        end = min(len(plan.whole), plan.at + plan.piece)
-        if len(plan.whole) - end < 2048:
-            end = len(plan.whole)
+        n = len(plan.whole)
+        end = min(n, plan.at + plan.piece)
+        if n - LAST - 2048 < end < n or (plan.at < n - LAST < end):
+            end = n - LAST                         # a stop close before the question: the next one is read on from there
         with closing(self.svc.run(plan.whole[:end], False, None, 1, {"temperature": 0}, stop, at_rest=True)) as events:
             for kind, x in events:
                 if kind == "done":
@@ -342,4 +344,4 @@ class FirstRead:
             return False
         rate = (end - plan.at) / max(took, .01)
         plan.at, plan.piece = end, max(4096, min(65536, int(rate * PIECE_S) // 2048 * 2048))
-        return end == len(plan.whole)
+        return end == n
