@@ -675,8 +675,6 @@ bool in_memory(const void* p, uint64_t bytes);
 /// The share, 0 to 1, of an open file's pages the system's cache holds now; 0 where that cannot be told (Windows; on Linux a file of
 /// another owner, of which the kernel says every page is there).
 double cached_share(int fd);
-/// The share, 0 to 1, of an open file's pages that the system's cache holds now; 0 where that cannot be told.
-double cached_share(int fd);
 struct ViewRange { const void* p; uint64_t bytes; };
 /// Returns with the pages of these ranges of mapped file views in memory: those that were not are faulted in side by
 /// side, with read-ahead, on threads that end with the call.  A range already in memory costs one query.
