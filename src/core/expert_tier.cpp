@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "expert_tier_early.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/clock.hpp"
@@ -42,6 +43,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
     const core::OnDevice on(device_);
+    if (early_) early_->halt();   // its readers write into the RAM tier freed below
     if (ram_backing_.joinable()) {   // a start that failed before land_ram()
         ram_backing_stop_ = true;
         ram_backing_.join();

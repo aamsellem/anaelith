@@ -284,6 +284,13 @@ public:
     const uint8_t* pinned_blob(int layer, int e) const;
     /// The expert's bytes in the RAM tier, page-locked or not; null when it is not there (the mapped file's are not).
     const uint8_t* ram_blob(int layer, int e) const;
+    /// (those three say where an expert is; a tier still being read (`early`) has its bytes there only after need() of it)
+    /// Whether every expert of the RAM tier is in place.
+    bool landed() const;
+    /// The bytes of these experts of the layer are in place on return, read now where they are not yet. Any thread.
+    void need(int layer, const int32_t* experts, int n) const;
+    /// Waits for the whole tier: what goes over every expert (a long prompt) calls it first.
+    void await_landed() const;
     /// Where (layer, e) lies in the pack when only the pack holds it off the card (no RAM place), else -1; `file_fd` reads it.
     int64_t file_offset(int layer, int e) const;
     int file_fd() const { return s_.fd; }
@@ -574,7 +581,8 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     /// Every read of the last batch has landed. A failed one leaves its RAM place vacant.
     bool finish_reads(std::string& err);
-    const uint8_t* blob_of(int layer, int e) const;
+    const uint8_t* blob_of(int layer, int e) const;      ///< where its bytes are, and they are there (need)
+    const uint8_t* blob_at(int layer, int e) const;      ///< where they are or will be
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
     /// Claim a slot or return -1. Replacing a home needs a RAM place. Copy whole or in pieces, queued if later.
@@ -838,6 +846,12 @@ private:
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err, bool permute = true);
     bool sparse_down_fits() const;
+    struct Early;
+    std::shared_ptr<Early> early_;          ///< a start that answers before the tier is whole
+    void read_early(int layer, int e, uint8_t* buf) const;
+    void early_landed(int layer, int e) const;
+    void read_rest();
+    std::vector<uint8_t> early_first_;      ///< [layer * n_expert + e] the experts of the start's pass, until it has run
     bool permuted_at_land_ = false;         ///< load_ram's reads turn each expert's W_down as it lands
     uint64_t backing_epoch_ = 0;
     bool init_mxfp4_sectors(int layers, std::string& err);

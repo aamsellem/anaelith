@@ -292,6 +292,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     def _launch(self, engine_bin, args, cwd, log, env):
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
+        if getattr(self, "waited", False):              # a request waits for this start (router._swap): src/models/qwen4exp/serve/serve.cpp
+            env = {**(os.environ if env is None else env), "BASALT_START_WAITED": "1"}
         try:
             proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,

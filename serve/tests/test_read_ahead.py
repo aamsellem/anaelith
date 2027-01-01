@@ -56,6 +56,13 @@ class TestReadAhead(unittest.TestCase):
             self.assertLess(ahead.stop(), 64 << 20)
             self.assertFalse(any(t.is_alive() for t in ahead.threads))
 
+    def test_only_a_model_for_the_card_alone(self):
+        with mock.patch.object(R, "WHOLE", 100_000):
+            self.assertIsNone(R.start([self.service(self.file("a", 100_001))]))
+            ahead = R.start([self.service(self.file("b", 100_000))])
+            ahead.watch.join(10)
+            self.assertEqual(ahead.stop(), 100_000)
+
     def test_nothing_to_read(self):
         self.assertIsNone(R.start([]))
         self.assertIsNone(R.start([self.service("/nowhere/x.basalt")]))

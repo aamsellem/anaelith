@@ -421,6 +421,12 @@ bool PromptPath::ping_direct_peers(std::string& err) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks, int64_t kv_end, bool routed_only) {
+    // a tier still being read (ExpertTierSpec::early): a short text goes through the decode windows, which ask for the experts they choose;
+    // a long one copies every expert in and waits for them
+    if (core::ExpertTier* const t = m_.tier(); t != nullptr && !t->landed()) {
+        if (routed_only && !began_) return windows = true;
+        t->await_landed();
+    }
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);

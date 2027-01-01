@@ -19,6 +19,12 @@
 namespace basalt::core {
 
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
+    const int32_t id = e;
+    need(layer, &id, 1);
+    return blob_at(layer, e);
+}
+
+const uint8_t* ExpertTier::blob_at(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
     return file_.data() + blob_off_at(layer, e);
@@ -325,7 +331,7 @@ void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, cons
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     Source r;
     if (tier_failed_) {
-        if (pinned(layer, e)) r.pinned = blob_of(layer, e);
+        if (pinned(layer, e)) r.pinned = blob_at(layer, e);
         return r;
     }
     const int32_t s = res_[(size_t) layer * n_expert_ + e];
@@ -339,7 +345,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         return r;
     }
     if (!peers_.empty()) r.peer = peer_blob(layer, e);
-    if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
+    if (!r.peer && pinned(layer, e)) r.pinned = blob_at(layer, e);
     return r;
 }
 

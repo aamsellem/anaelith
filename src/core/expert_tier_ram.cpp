@@ -1,6 +1,7 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "expert_tier_early.hpp"
 #include "basalt/core/ram_classes.hpp"
 #include "basalt/core/profile_learning.hpp"
 #include "basalt/platform/clock.hpp"
@@ -305,6 +306,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
     permuted_at_land_ = homes_.main == 0 && cover_ == n_expert_ && !shared_held_ && sparse_down_fits();   // (sectors need homes on the card)
+    if (s_.early && pipeline && homes_.main == 0 && homes_.file == 0 && homes_.peer == 0 && peers_.empty() && cover_ == n_expert_ && !shared_held_ &&
+        !split_stage() && !rank_.empty() && !visit_reads_ && (permuted_at_land_ || !sparse_down_fits())) {
+        early_ = std::make_shared<Early>();
+        early_->state = std::make_unique<std::atomic<uint8_t>[]>((size_t) n_layers_ * n_expert_);
+        std::vector<uint8_t> first((size_t) n_layers_ * n_expert_, 0);   // the copies' experts (seed_copies)
+        for (int l = 0; l < n_layers_; ++l)
+            for (int64_t r = 0; r < std::min<int64_t>(base_n(l), n_expert_); ++r) first[(size_t) l * n_expert_ + ranked(l, (int) r)] = 1;
+        for (int l = 0; l < n_layers_; ++l)
+            for (int e = 0; e < n_expert_; ++e)
+                if (!first[(size_t) l * n_expert_ + e]) early_->rest.emplace_back(l, e);
+        if (early_->rest.size() == first.size()) early_.reset();   // no copies: nothing would be there to answer with
+        else early_first_ = std::move(first);
+    }
     for (int l = 0; l < n_layers_; ++l) {
         core::LoadItem::Completion ready;
         if (pipeline) {
@@ -318,22 +332,25 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             });
         }
         // each expert is turned by the thread that read it, and the layer's last one pins the layer
-        const auto left = permuted_at_land_ ? std::make_shared<std::atomic<int>>(0) : nullptr;
+        const auto here = [&](int e) { return ram_idx_[(size_t) l * n_expert_ + (size_t) e] >= 0 && (!early_ || early_first_[(size_t) l * n_expert_ + (size_t) e]); };
+        const auto left = permuted_at_land_ || early_ ? std::make_shared<std::atomic<int>>(0) : nullptr;
         if (left)
-            for (int e = 0; e < n_expert_; ++e) *left += ram_idx_[(size_t) l * n_expert_ + (size_t) e] >= 0;
+            for (int e = 0; e < n_expert_; ++e) *left += here(e);
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
             it.file = experts_file;
             it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
-            if (ram_idx_[idx] >= 0) {
+            if (here(e)) {
                 it.host = ram_ptr(l, e);
                 it.span = layers[(size_t) l].span;
                 it.ready = ready;
                 if (left)
                     it.ready = std::make_shared<std::function<void()>>([this, l, e, left, pinned = ready] {
-                        kernels::cpu::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
+                        if (permuted_at_land_)
+                            kernels::cpu::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
+                        if (early_) early_landed(l, e);
                         if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && pinned) (*pinned)();
                     });
                 plan.add(it);
@@ -682,6 +699,13 @@ bool ExpertTier::land_ram(std::string& err) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l) loaded_bytes += held_bytes(l);
+    if (early_) {
+        basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB: the card's %zu experts read in %.1f s, the other %zu follow behind the start",
+                          (double) loaded_bytes / 1073741824.0, early_first_.size() - early_->rest.size(), s, early_->rest.size());
+        early_first_ = {};
+        read_rest();
+        return true;
+    }
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;

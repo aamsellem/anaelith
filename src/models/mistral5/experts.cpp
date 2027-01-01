@@ -220,6 +220,7 @@ struct TierExperts::Impl {
             fail(err);
             return;
         }
+        if (nm > 0) tier->need(layer, missed, std::min(nm, (int) core::ExpertTier::kMaxK));
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);

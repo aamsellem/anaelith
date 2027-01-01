@@ -860,6 +860,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         reads.planned_ram_bytes += kv_host;
     }
     s.sparse_down = true;
+    {   // a server's start answers before the experts it seldom needs are read; BASALT_EARLY=0 reads them all first
+        const char* early = std::getenv("BASALT_EARLY");
+        s.early = req.gpus.cards.size() <= 1 && !req.diag_tier_frozen && !(early != nullptr && *early == '0');
+    }
     // The final layer is the drafter. Its weights keep the pack layout.
     if (batch_rows_ == 0 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))

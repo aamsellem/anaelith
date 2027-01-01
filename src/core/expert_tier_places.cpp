@@ -25,7 +25,7 @@ uint64_t ExpertTier::place_cap(int layer, int place) const {
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
-    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
+    if (pinned(layer, e) || homes_.file > 0) return blob_at(layer, e);
     return nullptr;
 }
 
@@ -35,11 +35,11 @@ int64_t ExpertTier::file_offset(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
-    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
+    return pinned(layer, e) && cuda_pinned(layer) ? blob_at(layer, e) : nullptr;
 }
 
 const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
-    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+    return pinned(layer, e) ? blob_at(layer, e) : nullptr;
 }
 
 uint64_t ExpertTier::held_bytes(int layer) const {

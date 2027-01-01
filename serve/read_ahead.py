@@ -3,7 +3,9 @@
 A switch ends or parks one model, then starts the next one's engine, which plans for a second to five before it reads its first
 byte: the disk stands still all that time. So it reads at once. The engine's loader takes what the cache holds from there
 (pread_cached) and the rest from the disk; this stops as soon as the engine reads, so the two do not ask for the same bytes.
-The cache gives way to whatever needs the RAM. BASALT_READ_AHEAD=0 turns it off."""
+The cache gives way to whatever needs the RAM. Only for a model that goes to the card whole: one that also fills the RAM keeps the
+disk and the memory busy itself from its first second on, and starts later with this beside it (measured). BASALT_READ_AHEAD=0 turns
+it off."""
 from __future__ import annotations
 
 import mmap
@@ -16,6 +18,7 @@ from serve.service_sleep import available_ram_mib
 BLOCK = 4 << 20
 THREADS = 12                # what fills an NVMe disk with buffered reads
 LEAVE_MIB = 8192            # available RAM below which nothing more is read
+WHOLE = 24 << 30            # a file of at most this many bytes is a model for the card alone
 
 
 class ReadAhead:
@@ -83,7 +86,7 @@ def start(services) -> ReadAhead | None:
     paths = []
     for svc in services:
         path = getattr(svc.engine, "model_path", None)
-        if isinstance(path, str) and path not in paths and os.path.isfile(path):
+        if isinstance(path, str) and path not in paths and os.path.isfile(path) and os.path.getsize(path) <= WHOLE:
             paths.append(path)
     if not paths:
         return None

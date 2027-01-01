@@ -734,6 +734,7 @@ class Router(RouterQueue, RouterStatus):
             replica.load_kind, replica.loading = "wake" if replica in parked else "weights", True
             if hasattr(replica.engine, "load_status"):
                 replica.engine.load_status = {}
+            replica.engine.waited = waiting > 0      # the engine leaves to later what a waiting request does not need
         loaded = []
         ahead = read_ahead.start([r for r in replicas if r not in parked])      # the disk works while the last model leaves
         need = sum(r.load_need_mib() for r in replicas if r not in parked) if self.cache is not None else 0
