@@ -61,12 +61,12 @@ Both should answer with no loss. Between our two Ones a small ping takes 0.1 to 
 With the [olares-one-market](https://github.com/aamsellem/olares-one-market) apps:
 
 1. On the **second One**, install **Anaelith Worker**. There is nothing to set in it.
-2. On the **first One**, install **Anaelith** (1.1.2 or later) and open it. Under **Advanced settings**, turn on **Two Olares Ones**.
+2. On the **first One**, install **Anaelith** (1.1.3 or later) and open it. Under **Advanced settings**, turn on **Two Olares Ones**.
    It is off by default, as few people have two.
 
 Anaelith finds the worker over the cable and pairs with it, without a code. The worker then answers to that One alone; its page can have it forget
 it. The page of the first One names the link, for instance Thunderbolt 5. If the worker answers on the local network only, the page says so and offers
-to use it that way, which is slower.
+to use it that way, which is slower: over our Wi-Fi, 31 to 34 tokens/s instead of 54 to 66, and a 26,000-token prompt read in 33 s instead of 12.
 
 That is all. Mistral 5 Flash then joins the list of models on the first One. Each machine downloads its own half the first time, 80 GiB on the first
 and 92 GiB on the second. From then on, asking for the model loads it on both machines, about 25 seconds on ours, and asking for another model
