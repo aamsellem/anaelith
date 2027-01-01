@@ -54,6 +54,14 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
   assert.match(b.html(), /Downloading, 43 %/); assert.doesNotMatch(b.html(), /Off-Model|stale/);
   assert.match(b.html(), /data-side="1" aria-checked="false">Uncensored/);
 
+  // the switch for the first read of a long text, on a server that has it
+  { const f = boot(), $ = f.$, nano = model("NemoChonk-Nano", { status: { value: "loaded" } }), live = { state: "idle", slots: { active: 0 } };
+    await f.state({ models: [nano], live, first_read: { on: false } }); assert.ok(!$("#more").hidden); $("#more").onclick();
+    assert.match($("#pair").innerHTML, /Quick answers on long texts[\s\S]*data-k="fast">/); assert.doesNotMatch($("#pair").innerHTML, /data-k="duo"/);
+    $("#pair").onchange({ target: { dataset: { k: "fast" }, checked: true } }); assert.match($("#pair").innerHTML, /data-k="fast" checked>/, "at once"); await tick();
+    assert.deepEqual(f.calls.filter(c => c.url === "api/first-read").map(c => JSON.parse(c.body)), [{ on: true }]);
+    await f.state({ models: [nano], live, first_read: { on: true } }); assert.match($("#pair").innerHTML, /data-k="fast" checked>/); }
+
   // a model of two machines: offered with the way to join the second one, then its two halves, its place once it is served, and what is said when the other is away
   { const f = boot(), $ = f.$, nano = model("NemoChonk-Nano", { status: { value: "loaded" } }), flash = x => model("NemoChonk-Flash", x), live = { state: "idle", slots: { active: 0 } }, offer = (asked, left) => ({ "NemoChonk-Flash": { duo: true, offer: { gib: 172, context: 262144, video: false, is: "duo", asked, left } } });
     await f.state({ models: [nano], live }); assert.ok($("#more").hidden, "a server without the choice does not show it");

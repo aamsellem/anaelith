@@ -16,6 +16,9 @@ client sends the same request and gets the same kind of reply.
 Read as they always were: requests with tools, a forced call, a grammar or a picture, an agent's turns, and a text the engine has already
 read. `"first_read": false` in a request turns it off for that one.
 
+With `BASALT_FIRST_READ_SWITCH=FILE` it is off until it is turned on: in the page's advanced settings, or with
+`POST /api/first-read {"on": true}`. It counts from the next request, without a start.
+
 ## Measured
 
 Olares One (RTX 5090 Laptop, 24 GB), 61 documents shuffled together, 199,000 tokens, 100 questions with one exact answer, temperature 0.

@@ -78,6 +78,7 @@ const live = {
   set(body) { return fetch("api/model-settings", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
   get(body) { return fetch("api/model-download", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
   pair(body) { return fetch("api/second", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
+  quick(body) { return fetch("api/first-read", { method: "POST", headers: head(), body: JSON.stringify(body) }).then(async r => { if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || r.status); }); },
   async say(body, on, signal) {
     const r = await fetch(`${API}v1/chat/completions`, { method: "POST", signal, headers: head(), body: JSON.stringify({ ...body, stream: true }) });
     if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error || {}).message || `HTTP ${r.status}`);
@@ -323,6 +324,9 @@ $("#lesson").onkeydown = $("#tune").onkeydown = e => { if (e.key === "Escape") {
 let joining = false, flip = null, refused2 = "", joined = "", askedFrom = null;
 /* joining: what the conversation's place shows, "more" the advanced settings, "pair" the second One. Few have two: all of it waits for the switch there */
 const duoOn = () => flip ? flip.on : !!two().on;
+let fast = null;      // the answer to a long text's first read, as just asked for, until the server says it
+function quick() { const on = !!(M && M.first_read && M.first_read.on); if (fast && (fast.on === on || performance.now() - fast.at > 4000)) fast = null; return fast ? fast.on : on; }
+function flipFast(on) { const f = fast = { on, at: performance.now() }; refused2 = ""; Promise.resolve(src.quick({ on })).catch(x => { if (fast === f) fast = null; refused2 = x.message; joined = ""; }).then(paint); paint(); }
 function flipDuo(on) { const f = flip = { on, at: performance.now() }; refused2 = ""; Promise.resolve(src.pair({ on })).catch(x => { if (flip === f) flip = null; refused2 = x.message; joined = ""; }).then(paint); if (on) openPair("pair"); else paint(); }
 const two = () => M && M.second || {}, isTwo = id => !!shelf(id).duo, usable = () => two().state === "ok", half = () => Object.entries(two().packs || {}).find(([k]) => k === two().model) || Object.entries(two().packs || {})[0];
 function twoShare() { const s = two(), e = s.engine || {}, p = (half() || [])[1] || {}; if (!usable()) return 0; if (["ready", "linked"].includes(e.phase)) return 1; if (e.phase === "loading") return (e.percent || 0) / 100; return p.state === "coming" && p.total ? p.done / p.total : 0; }
@@ -339,13 +343,14 @@ function mate() {
   if (box.hidden !== !show) { box.hidden = !show; document.body.classList.toggle("two", show); measure(); } box.classList.toggle("bad", bad); box.setAttribute("aria-expanded", String(joining === "pair"));
   if (show) { const b = box.querySelector("b"), i = box.querySelector("i"), say = twoSays(); if (b && b.textContent !== t("second")) b.textContent = t("second"); if (i && i.textContent !== say) i.textContent = say; }
   const bolt = $("#bolt"), gb = usable() ? s.thunderbolt : 0; bolt.hidden = !gb; if (gb) { const e = $("#bolt small"), v = gb >= 80 ? "Thunderbolt 5" : "Thunderbolt"; if (e.textContent !== v) e.textContent = v; bolt.title = `${gb} Gb/s`; }      // what the link is, as the machine tells it
-  const more = $("#more"); more.hidden = !M || !M.second; more.setAttribute("aria-expanded", String(joining === "more")); if (joining === "pair" && !show) joining = "more";
+  const more = $("#more"); more.hidden = !M || !(M.second || M.first_read); more.setAttribute("aria-expanded", String(joining === "more")); if (joining === "pair" && !show) joining = "more";
   document.body.classList.toggle("pairing", !!joining); const p = $("#pair"); p.hidden = !joining; if (!joining) return;
   const put = html => {
     if (html === joined) return; joined = html; const f = document.activeElement, was = f && f.closest && f.closest("#pair") ? f.dataset.k ? `[data-k="${f.dataset.k}"]` : "" : "";
     p.innerHTML = html; if (was) { const x = p.querySelector(was); if (x) x.focus(); }
   };
-  if (joining === "more") return put(`<h2 tabindex="-1">${esc(t("adv"))}</h2><label class="sw"><span><b>${esc(t("duo_t"))}</b><i>${esc(t("duo_is"))}</i></span><input type="checkbox" role="switch" data-k="duo"${show ? " checked" : ""}></label>`
+  if (joining === "more") return put(`<h2 tabindex="-1">${esc(t("adv"))}</h2>${M.first_read ? `<label class="sw"><span><b>${esc(t("fast_t"))}</b><i>${esc(t("fast_is"))}</i></span><input type="checkbox" role="switch" data-k="fast"${quick() ? " checked" : ""}></label>` : ""}`
+    + (M.second ? `<label class="sw"><span><b>${esc(t("duo_t"))}</b><i>${esc(t("duo_is"))}</i></span><input type="checkbox" role="switch" data-k="duo"${show ? " checked" : ""}></label>` : "")
     + (show ? `<button type="button" class="ok more" data-k="pair">${esc(t(s.paired ? "second" : "join"))}</button><p class="keep">${esc(t("duo_keep"))}</p>` : "") + (refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : "")
     + `<div class="do"><button type="button" data-k="shut">${esc(t("close"))}</button></div>`);
   const g = s.gpu || {}, r = s.ram || {}, d = s.disk || {}, h = (half() || [])[1] || {}, e = s.engine || {}, row = (k, v) => v ? `<div><dt>${esc(t(k))}</dt><dd>${esc(v)}</dd></div>` : "", why = e.phase === "failed" && e.error || h.state === "error" && h.error || "", on = usable();
@@ -359,7 +364,7 @@ function mate() {
 }
 $("#other").onclick = () => openPair(joining === "pair" ? false : "pair");
 $("#more").onclick = () => openPair(joining === "more" ? false : "more");
-$("#pair").onchange = e => { if (e.target.dataset.k === "duo") flipDuo(e.target.checked); };
+$("#pair").onchange = e => { const k = e.target.dataset.k; if (k === "duo") flipDuo(e.target.checked); else if (k === "fast") flipFast(e.target.checked); };
 $("#pair").onclick = e => { const b = e.target.closest("button"), k = b && b.dataset.k; if (k === "shut") openPair(false); else if (k === "pair") openPair("pair"); else if (k === "again" || k === "net") Promise.resolve(src.pair(k === "net" ? { network: true } : { forget: true })).catch(x => { refused2 = x.message; paint(); }); };
 $("#pair").onkeydown = e => { if (e.key === "Escape") openPair(false); };
 let filled2 = 0;

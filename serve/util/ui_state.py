@@ -3,6 +3,7 @@ import json
 import threading
 import time
 
+from serve.first_read import switched_on
 from serve.startup import coming_models, second, shelf
 
 
@@ -51,6 +52,8 @@ class UIState:
                         data = {**data, "coming": coming}
                     if packs := shelf():
                         data = {**data, "shelf": packs}
+                    if (quick := switched_on()) is not None:
+                        data = {**data, "first_read": {"on": quick}}
                     if other := second():
                         data = {**data, "second": other}
                     pack = lambda d: b"event: state\ndata: " + json.dumps(d, ensure_ascii=False).encode() + b"\n\n"

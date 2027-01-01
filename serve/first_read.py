@@ -6,10 +6,12 @@ the model must write READ_ALL where those parts do not settle the question. Then
 as without this. When the short read did answer, the whole prompt is read at rest, and gives way to any request: the next question finds it
 in memory. The client sends and receives what it always did.
 
-BASALT_FIRST_READ=TOKENS turns it on for prompts at least that long; BASALT_FIRST_READ_SIZE is what is read first (6000)."""
+BASALT_FIRST_READ=TOKENS turns it on for prompts at least that long; BASALT_FIRST_READ_SIZE is what is read first (6000). With
+BASALT_FIRST_READ_SWITCH=FILE the page has a switch for it, kept in that file ({"on": true}), and it is off until it is turned on."""
 from __future__ import annotations
 
 import collections
+import json
 import math
 import os
 import re
@@ -174,6 +176,32 @@ def shared(a: str, b: str) -> int:
     return lo
 
 
+def switched_on() -> bool | None:
+    """What the page's switch says; None without one."""
+    path = os.environ.get("BASALT_FIRST_READ_SWITCH")
+    if not path or int(os.environ.get("BASALT_FIRST_READ") or 0) <= 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+        return isinstance(kept, dict) and kept.get("on") is True
+    except (OSError, ValueError):
+        return False
+
+
+def switch(req: dict) -> dict | None:
+    """The page's choice, {"on": true or false}, kept for the next starts too; it counts from the next request. None without a switch."""
+    if switched_on() is None:
+        return None
+    if set(req) != {"on"} or type(req["on"]) is not bool:
+        raise ValueError("on: true or false")
+    path = os.environ["BASALT_FIRST_READ_SWITCH"]
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(req, f)
+    os.replace(path + ".tmp", path)
+    return {"status": "on" if req["on"] else "off"}
+
+
 class Whole:
     """Stands for a long prompt that was not rendered: its length, from the short one's tokens a character."""
 
@@ -211,7 +239,7 @@ class FirstRead:
         if self.least <= 0 or req.get("first_read") is False or tools or force or req.get("response_format") or req.get("_grammar"):
             return None
         chars = sum(len(t) for m in messages for _, t in text_parts(m))
-        if chars < self.least * CHARS:
+        if chars < self.least * CHARS or switched_on() is False:
             return None
         t0 = time.monotonic()
         made = shortened(messages, int(self.size * CHARS))

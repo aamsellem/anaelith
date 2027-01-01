@@ -1,5 +1,6 @@
 """The first read (serve/first_read.py): what is read of a long text, who answers, and the read at rest. No engine, no pack."""
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -189,6 +190,25 @@ class TestReply(unittest.TestCase):
         svc.engine.gen = 2
         self.assertIsNotNone(answer(svc, first, "When was Port42 opened?"))
         svc.stopping.set()
+
+    def test_the_pages_switch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "first_read.json")
+            self.assertIsNone(F.switched_on())
+            self.assertIsNone(F.switch({"on": True}))
+            with mock.patch.dict(os.environ, {"BASALT_FIRST_READ_SWITCH": path}):
+                svc = Svc()
+                first = F.FirstRead(svc)
+                self.assertIs(F.switched_on(), False)               # off until it is turned on
+                self.assertIsNone(answer(svc, first, "Port42?"))
+                self.assertEqual(F.switch({"on": True}), {"status": "on"})
+                self.assertIsNotNone(answer(svc, first, "Port42?"))  # from the next request, without a start
+                self.assertEqual(F.switch({"on": False}), {"status": "off"})
+                self.assertIsNone(answer(svc, first, "Port43?"))
+                for bad in ({}, {"on": 1}, {"on": True, "x": 1}):
+                    with self.assertRaises(ValueError):
+                        F.switch(bad)
+                svc.stopping.set()
 
 
 if __name__ == "__main__":
