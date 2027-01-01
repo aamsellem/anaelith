@@ -173,6 +173,28 @@ class TestReply(unittest.TestCase):
         self.assertEqual(svc.runs[3], svc.runs[2])                  # from where it stood, not from the start
         svc.stopping.set()
 
+    def test_nothing_is_read_while_another_model_has_the_card(self):
+        svc = Svc()
+        svc.slow = .6
+        first = F.FirstRead(svc)
+        answer(svc, first, "When was Port42 opened?")
+        self.until(lambda: first.reading is not None)
+        t0 = time.monotonic()
+        first.hold()                                                # what the router does before it parks or ends the model
+        self.assertIsNone(first.reading)
+        self.assertLess(time.monotonic() - t0, .5)
+        runs = len(svc.runs)
+        time.sleep(.3)
+        self.assertEqual(len(svc.runs), runs)
+        svc.slow, svc.engine.asleep = 0, True
+        first.release()
+        time.sleep(.3)
+        self.assertEqual(len(svc.runs), runs)                       # asleep: a read would wake it
+        svc.engine.asleep = False
+        first.release()
+        self.until(lambda: first.whole)
+        svc.stopping.set()
+
     def test_off_tools_and_a_refusal(self):
         svc = Svc()
         first = F.FirstRead(svc)

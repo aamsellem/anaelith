@@ -740,6 +740,8 @@ class Router(RouterQueue, RouterStatus):
             print(f"[server] {f'swap {old} ->' if old else 'loading'} {new.model} ({waiting} waiting)", flush=True)
             if victims:
                 for replica in (r for v in victims for r in self.replicas_for(v)):
+                    replica.first_read.hold()
+                for replica in (r for v in victims for r in self.replicas_for(v)):
                     if self.cache is not None:
                         if replica.loaded():
                             self._park(replica, need, new.model)
@@ -777,6 +779,8 @@ class Router(RouterQueue, RouterStatus):
         finally:
             for replica in replicas:
                 replica.loading = False
+        for replica in replicas:
+            replica.first_read.release()
         print(f"[server] swap: {new.model} {'woke' if len(parked) == len(replicas) else 'ready'} in {time.time() - t:.1f} s", flush=True)
         return None
 

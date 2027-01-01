@@ -238,6 +238,7 @@ class FirstRead:
         self.whole = collections.deque(maxlen=8)   # (the engine's generation, a text it has read whole)
         self.pending = None                        # the plan whose whole prompt is to be read at rest
         self.reading = None                        # the cancel event of the read at rest
+        self.held = False                          # the router took the card for another model: nothing is read until this one is back
         self.thread = None
 
     @property
@@ -324,6 +325,23 @@ class FirstRead:
         with self.lock:
             self.whole.append((getattr(self.svc.engine, "gen", None), text))
 
+    def hold(self) -> None:
+        """Before this model leaves the card: the read at rest is not a request the router waits for, so it ends here, and none begins while
+        another model has the card (it would wake or start this one beside it)."""
+        with self.lock:
+            self.held = True
+            end = time.monotonic() + 30
+            while self.reading is not None and time.monotonic() < end:
+                self.reading.set()
+                self.lock.wait(timeout=.5)
+
+    def release(self) -> None:
+        """This model has the card again."""
+        with self.lock:
+            self.held = False
+            self.ended = time.monotonic()
+            self.lock.notify_all()
+
     # ---- the rest, when nobody waits ------------------------------------------------------------------------------
 
     def later(self, plan: Plan) -> None:
@@ -338,8 +356,8 @@ class FirstRead:
         while not self.svc.stopping.is_set():
             with self.lock:
                 wait = REST - (time.monotonic() - self.ended)
-                if self.pending is None or self.running or wait > 0:
-                    self.lock.wait(timeout=max(.05, wait) if self.pending is not None and not self.running else 5.0)
+                if self.pending is None or self.running or self.held or wait > 0 or getattr(self.svc.engine, "asleep", False) is True:
+                    self.lock.wait(timeout=max(.05, wait) if self.pending is not None and not self.running and wait > 0 else 5.0)
                     continue
                 plan = self.pending
                 stop = self.reading = threading.Event()
@@ -349,9 +367,11 @@ class FirstRead:
                 print(f"[server] first read: the rest was not read ({e})", flush=True)
                 with self.lock:
                     self.pending = self.reading = None
+                    self.lock.notify_all()
                 continue
             with self.lock:
                 self.reading = None
+                self.lock.notify_all()
                 if whole and self.pending is plan:
                     self.pending = None
             if whole:

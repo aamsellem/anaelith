@@ -466,6 +466,15 @@ class QuickToLoad(ParkBase):
         self.assertEqual(self.chat("B")[0], 200)
         self.assertEqual(self.kinds("C"), ["start", "sleep"])
 
+    def test_a_read_at_rest_is_held_while_another_model_has_the_card(self):
+        held = lambda: [self.svcs[n].first_read.held for n in ("A", "B")]
+        self.chat("A")
+        self.assertEqual(held(), [False, False])
+        self.chat("B")
+        self.assertEqual(held(), [True, False])
+        self.chat("A")
+        self.assertEqual(held(), [False, True])
+
     def test_the_room_a_load_needs_is_what_the_model_was_seen_to_hold(self):
         a = self.svcs["A"]
         self.assertEqual(a.load_need_mib(), 17_000)                          # never run: its file
