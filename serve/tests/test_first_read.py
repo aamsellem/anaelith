@@ -179,8 +179,8 @@ class TestReply(unittest.TestCase):
         self.assertIsNone(answer(svc, first, "Port42?", tools=[{"name": "x"}]))
         self.assertIsNone(answer(svc, first, "Port42?", req={"first_read": False}))
         self.assertIsNone(answer(svc, first, "Port42?", req={"response_format": {"type": "json_object"}}))
-        first.least = 0
-        self.assertIsNone(answer(svc, first, "Port42?"))
+        with mock.patch.dict(os.environ, {"BASALT_FIRST_READ": "0"}):
+            self.assertIsNone(answer(svc, first, "Port42?"))
 
     def test_an_engine_that_restarted_has_read_nothing(self):
         svc = Svc()
@@ -190,6 +190,12 @@ class TestReply(unittest.TestCase):
         svc.engine.gen = 2
         self.assertIsNotNone(answer(svc, first, "When was Port42 opened?"))
         svc.stopping.set()
+
+    def test_a_length_of_its_own_for_a_model(self):
+        with mock.patch.dict(os.environ, {"BASALT_FIRST_READ": "32768, Quick-1=80000"}):
+            self.assertEqual([F.least_of(m) for m in (None, "Other", "Quick-1")], [32768, 32768, 80000])
+        with mock.patch.dict(os.environ, {"BASALT_FIRST_READ": ""}):
+            self.assertEqual(F.least_of("Quick-1"), 0)
 
     def test_the_pages_switch(self):
         with tempfile.TemporaryDirectory() as folder:

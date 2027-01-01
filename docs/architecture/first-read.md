@@ -2,7 +2,8 @@
 
 A cold prompt of 200,000 tokens takes 20 to 90 seconds to read on an RTX 5090 Laptop, and most questions about it need a few passages.
 With `BASALT_FIRST_READ=32768`, a question about a text of at least that many tokens is answered before all of the text is read. The
-client sends the same request and gets the same kind of reply.
+client sends the same request and gets the same kind of reply. A model that reads quicker can have a length of its own:
+`BASALT_FIRST_READ=32768,Qwen4-35B-A3B=80000`.
 
 1. **Choose.** The long texts are cut into passages of a few lines. Those that share the rarest words with the question are kept (BM25),
    with the lines around them, the heading above them and both ends of each text: about 6,000 tokens (`BASALT_FIRST_READ_SIZE`), 60 ms.

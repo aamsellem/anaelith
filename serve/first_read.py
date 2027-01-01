@@ -6,7 +6,8 @@ the model must write READ_ALL where those parts do not settle the question. Then
 as without this. When the short read did answer, the whole prompt is read at rest, and gives way to any request: the next question finds it
 in memory. The client sends and receives what it always did.
 
-BASALT_FIRST_READ=TOKENS turns it on for prompts at least that long; BASALT_FIRST_READ_SIZE is what is read first (6000). With
+BASALT_FIRST_READ=TOKENS turns it on for prompts at least that long ("32768,NAME=80000": another length for the model NAME, one that
+reads quicker); BASALT_FIRST_READ_SIZE is what is read first (6000). With
 BASALT_FIRST_READ_SWITCH=FILE the page has a switch for it, kept in that file ({"on": true}), and it is off until it is turned on."""
 from __future__ import annotations
 
@@ -176,10 +177,17 @@ def shared(a: str, b: str) -> int:
     return lo
 
 
+def least_of(model: str | None) -> int:
+    """The tokens from which that model's prompts are read in part first; 0: never."""
+    every, *own = [w.strip() for w in (os.environ.get("BASALT_FIRST_READ") or "0").split(",")]
+    named = dict(w.rsplit("=", 1) for w in own if "=" in w)
+    return int(named.get(model or "", every) or 0)
+
+
 def switched_on() -> bool | None:
     """What the page's switch says; None without one."""
     path = os.environ.get("BASALT_FIRST_READ_SWITCH")
-    if not path or int(os.environ.get("BASALT_FIRST_READ") or 0) <= 0:
+    if not path or least_of(None) <= 0:
         return None
     try:
         with open(path, encoding="utf-8") as f:
@@ -223,7 +231,6 @@ class Plan:
 class FirstRead:
     def __init__(self, svc):
         self.svc = svc
-        self.least = int(os.environ.get("BASALT_FIRST_READ") or 0)
         self.size = int(os.environ.get("BASALT_FIRST_READ_SIZE") or 6000)
         self.lock = threading.Condition()
         self.running = 0                           # requests in Service.run, the reads at rest left out
@@ -232,6 +239,10 @@ class FirstRead:
         self.pending = None                        # the plan whose whole prompt is to be read at rest
         self.reading = None                        # the cancel event of the read at rest
         self.thread = None
+
+    @property
+    def least(self) -> int:
+        return least_of(getattr(self.svc, "model", None))
 
     def offer(self, req, messages, tools, kwargs, max_new, force, image_access):
         """(a stand-in for the prompt's ids, thinking, max_new) with a plan put into `req`, where the prompt is long, asks something and
