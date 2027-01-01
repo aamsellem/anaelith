@@ -61,7 +61,8 @@ Both should answer with no loss. Between our two Ones a small ping takes 0.1 to 
 With the [olares-one-market](https://github.com/aamsellem/olares-one-market) apps:
 
 1. On the **second One**, install **Anaelith Worker** and open it. Its page shows a pairing code of eight characters.
-2. On the **first One**, install **Anaelith** (1.1.0 or later) and open it. Above the arena, the second One shows once it is found: type the code there.
+2. On the **first One**, install **Anaelith** (1.1.1 or later) and open it. Under **Advanced settings**, turn on **Two Olares Ones** and type the code.
+   It is off by default, as few people have two.
 
 That is all. Mistral 5 Flash then joins the list of models on the first One. Each machine downloads its own half the first time, 80 GiB on the first
 and 92 GiB on the second. From then on, asking for the model loads it on both machines, about 25 seconds on ours, and asking for another model
