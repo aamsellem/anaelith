@@ -40,8 +40,9 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-// Both the recurrence and the indexer read the current window's row ranges and cache addresses on device.
-bool Session::batch_captured() const { return !segs_.empty() && !m_.experts()->peer(); }
+// Both the recurrence and the indexer read the current window's row ranges and cache addresses on device. Of a model over two machines
+// each window waits for the other half in its middle: it runs its launches directly.
+bool Session::batch_captured() const { return !segs_.empty() && !m_.experts()->peer() && m_.node_role() == 0; }
 
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
@@ -76,7 +77,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (m_.lora()) {   // which segments run the low-rank additions: all or none in one launch, else each segment's rows by value
         uint64_t on = 0;
         for (size_t i = 0; i < segs_.size(); ++i) on |= (uint64_t) segs_[i].s->lora_on_ << i;
-        const bool mixed = on != 0 && on != ((uint64_t) 1 << segs_.size()) - 1;
+        const bool mixed = lora_segs() < 0;
         key.push_back(mixed ? on : on != 0);
         if (mixed)
             for (const Seg& sg : segs_) key.push_back((uint64_t) sg.row0 << 32 | (uint64_t) sg.rows);
