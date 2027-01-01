@@ -654,8 +654,16 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                           (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
                           (double) plan_host_bytes / 1073741824.0);
     }
-    for (size_t i = 0; i < handles.size(); ++i)
+    for (size_t i = 0; i < handles.size(); ++i) {
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
+        // a file the system still holds from the last time it was loaded (a model switched back to) is copied from there, whatever room is
+        // left: that takes no new page. From an SSD it takes two to three times as long.
+        constexpr double kCached = 0.98;
+        if (const double held = allow_direct && plan_file_bytes >= kPageCacheMinBytes ? platform::cached_share(handles[i]->buffered) : 0; held >= kCached) {
+            if (!m.open(plan.files()[i], false, handles[i], err)) return false;
+            basalt::log::info("basalt loader", "the system's cache holds %.0f %% of the file: read from there", 100.0 * held);
+        }
+    }
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the

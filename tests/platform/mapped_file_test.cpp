@@ -81,6 +81,12 @@ int main() {
         check(in, "bring_in: the ranges are in memory");
         check(same, "bring_in: bytes intact");
         basalt::platform::bring_in({});
+#if !defined(_WIN32)
+        const int there = basalt::platform::open_fd_utf8(path);
+        if (in) check(basalt::platform::cached_share(there) > 0.9, "cached_share: a file just read is held");
+        check(basalt::platform::cached_share(-1) == 0, "cached_share: no file");
+        if (there >= 0) basalt::platform::close_fd(there);
+#endif
     }
     {
         auto m = MappedFile::open_ro(path, &err);
