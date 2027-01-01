@@ -135,7 +135,7 @@ after another conversation took the slot.
 239,000-token prompt read in 34 s, with the same text as on one machine.
 
 **Mistral 5 Flash**, 422 billion parameters, on two Ones: answers at 57 to 61 tokens/s and file edits at 226 to 284, with 3-bit
-experts. In the Anaelith app, turn on two Ones in the advanced settings and pair the second with a code: it then loads on both machines in
+experts. In the Anaelith app, turn on two Ones in the advanced settings: it finds the second one by itself and loads on both machines in
 about 25 seconds.
 
 What makes it fast:
