@@ -362,6 +362,7 @@ class ServiceCore:
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
+        self.own_ram_mib: int | None = None             # what it held in RAM when it last ran (note_own_ram)
         self.first_read = FirstRead(self)               # answers from a first read of a long text (BASALT_FIRST_READ)
         self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request

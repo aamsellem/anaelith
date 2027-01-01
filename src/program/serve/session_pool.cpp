@@ -36,6 +36,26 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
     return session().running_restored(pos, from.data());
 }
 
+void SessionRuntime::fill_pool() {
+    if (pool_fill_left_ == 0 || check_bytes == 0) return;
+    fill_pool_stop();
+    pool_fill_stop_ = false;
+    int device = 0;
+    (void) cudaGetDevice(&device);
+    pool_fill_ = std::thread([this, device, bytes = check_bytes] {
+        (void) cudaSetDevice(device);
+        while (pool_fill_left_ > 0 && !pool_fill_stop_) {
+            if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, 1, &basalt::core::kCheckpointPin)) break;   // a checkpoint then takes ordinary memory
+            --pool_fill_left_;
+        }
+    });
+}
+
+void SessionRuntime::fill_pool_stop() {
+    pool_fill_stop_ = true;
+    if (pool_fill_.joinable()) pool_fill_.join();
+}
+
 /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
 /// fits and the RAM left for the load) and the device buffer a save is snapshotted into, held before the models' RAM
 /// and VRAM tiers are sized so they plan beside them.  False when the device or the asked pool fails the load.
@@ -91,6 +111,9 @@ bool SessionRuntime::reserve_checkpoints() {
     }
     size_t pool_bytes = 0;
     const char* pool_kind = "pageable";
+    // the first requests' blocks now, the rest behind the start (fill_pool)
+    const size_t want = pool + 1 > held ? pool + 1 - held : 0;
+    const size_t first = std::min<size_t>(want, std::max<size_t>((size_t) std::max<int64_t>(o.batch, 1) + 1, 4));
     if (pool < 2) {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
@@ -100,19 +123,20 @@ bool SessionRuntime::reserve_checkpoints() {
                            hm.commit_short() ? basalt::platform::commit_headroom_note().c_str() : "");
         check_pool = 0;
         check_bytes = 0;
-    } else if (pool + 1 > held &&
-               !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
+    } else if (want > 0 && !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, first, &basalt::core::kCheckpointPin)) {
         basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
     } else {
         check_pool = pool;
+        pool_fill_left_ = want - first;
         pool_bytes = bytes * (pool + 1);
         const size_t reserved_b = basalt::core::CheckpointBytes::allocator_type::reserved_bytes();
         const size_t locked_b = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
         pool_kind = locked_b == 0 ? "pageable"
                   : (reserved_b > 0 && locked_b >= reserved_b) ? "page-locked"
                                                                : "partially page-locked";
-        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB %s",
-                          check_pool, (double) bytes / 1048576.0, (double) pool_bytes / 1048576.0, pool_kind);
+        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB %s%s",
+                          check_pool, (double) bytes / 1048576.0, (double) pool_bytes / 1048576.0, pool_kind,
+                          want > first ? ", most of them behind the start" : "");
         if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
             basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
                               "per slot can fill the pool and force later turns to reread context",

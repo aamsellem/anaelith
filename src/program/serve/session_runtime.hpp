@@ -70,7 +70,10 @@ public:
     /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit
     /// from execute() — run_requests' error return, an unwinding exception — destroys the members before
     /// ~Runtime's own stop_split_pipeline would join it: a use-after-free window on the error path.
-    ~SessionRuntime() override { stop_split_pipeline(); }
+    ~SessionRuntime() override {
+        fill_pool_stop();
+        stop_split_pipeline();
+    }
 
     // session_engine.cpp
     int init_before_input() override;
@@ -200,6 +203,13 @@ public:
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
+    /// The checkpoint pool's blocks past the first ones, page-locked behind the start: 4 GiB take about a second, and the first
+    /// requests need a few. Stopped for a sleep and at the end; what was not reached goes on at the wake.
+    void fill_pool();
+    void fill_pool_stop();
+    std::thread pool_fill_;
+    std::atomic<bool> pool_fill_stop_{false};
+    std::atomic<size_t> pool_fill_left_{0};
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
     /// neither RAM nor the disk tier keeps it (pool_park's yield, park_idle_slot): deterministic refusals hold for the whole

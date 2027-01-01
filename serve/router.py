@@ -783,6 +783,11 @@ class Router(RouterQueue, RouterStatus):
     def _park(self, svc, coming_mib: int = 0, coming: str = "") -> None:
         """Leave `svc` asleep in RAM if its state fits the cache and the RAM, `coming_mib` more for the model about to load
         (`coming`) included once those parked before are ended; else end it, saying why."""
+        svc.note_own_ram()
+        if svc.quick_to_load():
+            print(f"[server] not parked: {svc.model}: its file loads as fast, ended", flush=True)
+            svc.swap_out()
+            return
         why = []
 
         def fits():

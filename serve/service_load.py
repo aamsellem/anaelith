@@ -422,11 +422,38 @@ class ServiceLoad:
 
     def load_need_mib(self) -> int:
         """The RAM a load from the file may take, as the router makes room for it: the file's size, which a model whose
-        experts live in RAM comes close to and one held on the card stays under; 0 when it cannot be read."""
+        experts live in RAM comes close to and one held on the card stays under; what it was seen to hold, and a margin, once it
+        has run (its file's pages are a cache that gives way); 0 when it cannot be read."""
+        file = self._file_mib()
+        own = self.own_ram_mib
+        return file if own is None else min(file, own + self.LOAD_MARGIN_MIB)
+
+    LOAD_MARGIN_MIB = 2048
+    KEEP_TOKENS = 4096      # tokens of conversations worth a sleep: read again in about a second
+
+    def _file_mib(self) -> int:
         try:
             return os.path.getsize(self.engine.model_path) >> 20
         except (OSError, AttributeError, TypeError):
             return 0
+
+    def note_own_ram(self) -> None:
+        """Remember what this model holds in RAM while it runs, for the next load's room."""
+        held = getattr(self.engine, "held_mib", None)
+        if held is not None and getattr(self.engine, "asleep", False) is not True:
+            self.own_ram_mib = held() or self.own_ram_mib
+
+    def quick_to_load(self) -> bool:
+        """Whether ending this model is better than putting it to sleep: its weights are all on the card, so its file, which stays in
+        the system's cache, comes back about as fast as the driver's copy would and nothing is copied out first; and it holds no
+        conversation that would take long to read again."""
+        file, own = self._file_mib(), self.own_ram_mib
+        if not file or not own or own * 2 > file:
+            return False
+        held = getattr(self.engine, "slot_held", None)
+        if not isinstance(held, list) or sum(held) > self.KEEP_TOKENS:
+            return False
+        return not (getattr(self.engine, "conversation", None) or {}).get("parked")
 
     def held_mib(self) -> int | None:
         """The RAM a sleeping engine holds: its process's own memory, which by then includes the GPU state the driver

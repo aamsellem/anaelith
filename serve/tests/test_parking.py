@@ -423,11 +423,57 @@ class LoadNeed(unittest.TestCase):
         svc = Service.__new__(Service)
         with tempfile.NamedTemporaryFile(suffix=".basalt") as f:
             f.truncate(5 << 20)
+            svc.own_ram_mib = None
             svc.engine = SimpleNamespace(model_path=f.name)
             self.assertEqual(svc.load_need_mib(), 5)
         self.assertEqual(svc.load_need_mib(), 0)
         svc.engine = SimpleNamespace()
         self.assertEqual(svc.load_need_mib(), 0)
+
+
+class QuickToLoad(ParkBase):
+    """A model whose weights are all on the card is ended, not put to sleep, unless it holds a conversation worth keeping; and a model that
+    has run asks for the RAM it was seen to take, not its file's size."""
+    OWN = {"A": 5_000, "B": 50_000, "C": 5_000}
+    FILE = {"A": 17_000, "B": 52_000, "C": 17_000}
+    HELD = {"A": 9_000, "B": 9_000, "C": 9_000}
+    BUDGET = 20_000
+
+    def setUp(self):
+        super().setUp()
+        for n, svc in self.svcs.items():
+            svc._file_mib = lambda n=n: self.FILE[n]
+            self.engines[n].held_mib = lambda n=n: self.OWN[n]
+            self.engines[n].slot_held = [0, 0]
+
+    def kinds(self, name):
+        return [e[0] for e in self.events if e[1] == name and e[0] not in ("gen", "done")]
+
+    def test_ended_when_it_holds_no_conversation(self):
+        for name in ("A", "B", "A"):
+            self.assertEqual(self.chat(name)[0], 200)
+        self.assertEqual(self.kinds("A"), ["start", "end", "start"])
+        self.assertEqual(self.kinds("B"), ["start", "sleep"])               # its experts are in RAM: a load would read them again
+        self.assertIn("not parked: A: its file loads as fast, ended", self.out.getvalue())
+
+    def test_asleep_when_it_holds_one(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].slot_held = [0, 30_000]
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.kinds("A"), ["start", "sleep"])
+        self.assertEqual(self.chat("C")[0], 200)
+        self.engines["C"].slot_held, self.engines["C"].conversation = [0, 0], {"parked": 2}
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.kinds("C"), ["start", "sleep"])
+
+    def test_the_room_a_load_needs_is_what_the_model_was_seen_to_hold(self):
+        a = self.svcs["A"]
+        self.assertEqual(a.load_need_mib(), 17_000)                          # never run: its file
+        for name in ("A", "B"):
+            self.chat(name)
+        self.assertEqual(a.load_need_mib(), 5_000 + a.LOAD_MARGIN_MIB)
+        self.chat("A")
+        self.assertEqual(self.svcs["B"].load_need_mib(), 52_000)             # no more than the file
 
 
 class FloorRefusal(unittest.TestCase):

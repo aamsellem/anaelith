@@ -161,6 +161,7 @@ int SessionRuntime::init_after_input() {
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
+    fill_pool();
     basalt::core::progress_at("idle");
     return 0;
 }
@@ -227,11 +228,13 @@ bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, 
 
 void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply) {
     int64_t slots = -1;
+    if (down) fill_pool_stop();   // the driver suspends the process with no lock of its pages under way
     if (const basalt::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
         e = r.message;
         return;
     }
     model_reply(-1, slots, &reply);
+    if (!down) fill_pool();
 }
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
