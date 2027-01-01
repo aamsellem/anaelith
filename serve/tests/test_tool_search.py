@@ -265,6 +265,7 @@ class PrefixStability(unittest.TestCase):
             with self.subTest(dialect=dialect.name):
                 tok = ByteTokenizer()
                 svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
+                svc.none_keeps_tools = True      # upstream's choice; here a choice of none takes the tools out (test_none_offers_no_tools)
 
                 def render(items, choice=None):
                     req = {"tools": base_tools, "input": items}
