@@ -35,6 +35,12 @@ def json_bytes(obj) -> bytes:
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
+    def _prepare_chat(self, req, messages, tools, kw, max_new, force):
+        """(ids, thinking, max_new) of the prompt, or of the first read of a long text in it (serve/first_read.py)."""
+        access = self._image_access()
+        return self.svc.first_read.offer(req, messages, tools, kw, max_new, force, access) or self.svc.prepare(
+            messages, tools, kw, max_new, force=force, image_access=access)
+
     def _openai(self, req):
         template_switches(req)                            # uncensored / control_vector, also in chat_template_kwargs
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
@@ -60,8 +66,7 @@ class ChatRoutes:
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         kw, commit_date = self._session_date_kw(kw, req, session)
-        ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
-                                             image_access=self._image_access())
+        ids, thinking, max_new = self._prepare_chat(req, messages, prompt_tools, kw, max_new, force)
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         generation = openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
@@ -271,8 +276,7 @@ class ChatRoutes:
         self.svc.load()
         kw, commit = self._session_date_kw(kw, req, session)
         try:
-            ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, req.get("max_output_tokens") or 0, force=force,
-                                                 image_access=self._image_access())
+            ids, thinking, max_new = self._prepare_chat(req, messages, prompt_tools, kw, req.get("max_output_tokens") or 0, force)
         except ResponsesError:
             raise
         except ValueError as e:                          # too long for the context, or an image without vision
@@ -309,8 +313,7 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         kw, commit_date = self._session_date_kw(kw, req, session)
-        ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
-                                             image_access=self._image_access())
+        ids, thinking, max_new = self._prepare_chat(req, messages, prompt_tools, kw, max_new, force)
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         generation = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,

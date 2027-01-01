@@ -5,6 +5,7 @@ import collections
 import threading
 import time
 
+from serve.first_read import FirstRead
 from serve.engine.mock import Engine
 from serve.frontend import ChatTemplate
 from serve.prompt import ADAPTER_KEY, CTX_SLACK
@@ -361,6 +362,7 @@ class ServiceCore:
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
+        self.first_read = FirstRead(self)               # answers from a first read of a long text (BASALT_FIRST_READ)
         self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request
         self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn

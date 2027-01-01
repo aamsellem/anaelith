@@ -12,6 +12,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
+from serve.first_read import REQUEST_KEY as FIRST_READ_KEY
 from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
@@ -60,7 +61,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         self.request_ctx = primary.request_ctx
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
-            live=None, stream_tools: bool = True, pin_session: bool = False, on_taken=None) -> Iterator[tuple[str, object]]:
+            live=None, stream_tools: bool = True, pin_session: bool = False, on_taken=None,
+            at_rest: bool = False) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
         `force`: the opening of the call the reply must make (see prepare). `live` (serve.live.LiveRequest): the state
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
@@ -69,6 +71,26 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         (serve/api/logprobs.py). `on_taken` (a call, or None): run on the engine's first token, the moment it has
         the prompt and answers it. A progress line or a heartbeat is no evidence of that — the engine's PT line
         comes before it asks the KV pool for room — so a request that ends before a token never runs it."""
+        first = self.first_read
+        if first.least > 0 and not at_rest:
+            plan = (sampling or {}).get(FIRST_READ_KEY)
+            if plan is not None:
+                sampling = {k: v for k, v in sampling.items() if k != FIRST_READ_KEY}
+            first.enter()
+            try:
+                if plan is not None:
+                    yield from first.run(plan, tools, sampling, cancel, force=force, session=session, live=live,
+                                         stream_tools=stream_tools, pin_session=pin_session, on_taken=on_taken)
+                    return
+                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, session, live, stream_tools,
+                                     pin_session, on_taken)
+            finally:
+                first.leave()
+            return
+        yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, session, live, stream_tools, pin_session, on_taken)
+
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, force, session, live, stream_tools, pin_session,
+             on_taken) -> Iterator[tuple[str, object]]:
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
