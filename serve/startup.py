@@ -82,34 +82,27 @@ def engine_extra(name) -> dict[str, str]:
 
 
 def choose_second(req: dict) -> dict | None:
-    """The page's choices for a second machine: {"on": true or false}, whether models split over two are used at all; {"code": "ABCD-EFGH"}, the pairing
-    code the other one's page shows; {"forget": true}. Kept in the JSON file BASALT_PAIR names, for the starter of the server. None without it."""
+    """The page's choices for a second machine: {"on": true or false}, whether models split over two are used at all; {"network": true or
+    false}, whether it may be reached over the local network when the cable does not answer; or {"forget": true}, the pairing with it, which the starter of
+    the server then makes anew. Kept in the JSON file BASALT_PAIR names, for that starter. None without it."""
     path = os.environ.get("BASALT_PAIR")
     if not path:
         return None
-    if extra := set(req) - {"code", "forget", "on"}:
-        raise ValueError(f"{sorted(extra)[0]}: not known here; on, code and forget are")
-    code, on = None, req.get("on")
-    if "on" in req:
-        if type(on) is not bool or len(req) > 1:
-            raise ValueError("on: true or false, alone")
-    elif req.get("forget") is not True:
-        code = "".join(c for c in str(req.get("code") or "").upper() if c.isalnum())
-        if len(code) != 8 or not code.isascii():
-            raise ValueError("code: the eight letters and figures the second machine's page shows")
+    if extra := set(req) - {"forget", "on", "network"}:
+        raise ValueError(f"{sorted(extra)[0]}: not known here; on, network and forget are")
+    if len(req) != 1 or type(value := next(iter(req.values()))) is not bool or req.get("forget", True) is not True:
+        raise ValueError("one of on and network, true or false, or forget: true")
     with CHOICES_LOCK:
         kept = _object_of("BASALT_PAIR")
-        if "on" in req:
-            kept["on"] = on
+        if "forget" not in req:
+            kept.update(req)
         else:
-            kept.pop("code", None)
-            if code:
-                kept["code"] = code
+            kept.pop("key", None)
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(kept, f)
         os.chmod(path + ".tmp", 0o600)
         os.replace(path + ".tmp", path)
-    return {"status": ("on" if on else "off") if "on" in req else "paired" if code else "forgotten"}
+    return {"status": "forgotten" if "forget" in req else ("on" if value else "off")}
 
 
 LIVE_SETTINGS = ("effort", "temperature")      # what a request that names none gets: changed without a restart

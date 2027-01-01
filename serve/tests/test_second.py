@@ -1,4 +1,4 @@
-"""A model split over two machines, as the server knows it: what it says of the second one, the pairing code, the engine's own variables, and a model whose
+"""A model split over two machines, as the server knows it: what it says of the second one, the choice to use it, the engine's own variables, and a model whose
 other half is away is refused while the one on the card stays."""
 from __future__ import annotations
 
@@ -75,21 +75,22 @@ class Second(Base):
         self.assertIsNotNone(engine.proc.poll())
         self.assertFalse(engine.starting)
 
-    def test_the_code_is_kept_beside_what_the_starter_notes(self):
-        self.at["PAIR"].write_text(json.dumps({"ready": {"flash": True}}))
-        self.assertEqual(self.post("/api/second", {"code": "abcd-ef23"})[0], 200)
-        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "code": "ABCDEF23"})
-        self.assertEqual(self.at["PAIR"].stat().st_mode & 0o777, 0o600)
+    def test_the_choice_is_kept_beside_what_the_starter_notes(self):
+        self.at["PAIR"].write_text(json.dumps({"ready": {"flash": True}, "key": "k"}))
         self.assertEqual(json.loads(self.post("/api/second", {"on": True})[1]), {"status": "on"})
-        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "code": "ABCDEF23", "on": True})
+        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "key": "k", "on": True})
         self.assertEqual(json.loads(self.post("/api/second", {"on": False})[1]), {"status": "off"})
-        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "code": "ABCDEF23", "on": False})
-        for bad in ({"code": "abc"}, {}, {"code": 12345678, "host": "x"}, {"on": 1}, {"on": True, "code": "abcd-ef23"}):
+        self.assertEqual(self.at["PAIR"].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "key": "k", "on": False})
+        self.assertEqual(self.post("/api/second", {"network": True})[0], 200)
+        self.assertEqual(json.loads(self.at["PAIR"].read_text())["network"], True)
+        self.assertEqual(self.post("/api/second", {"network": False})[0], 200)
+        for bad in ({}, {"network": "x"}, {"key": "x"}, {"on": 1}, {"on": True, "forget": True}, {"forget": False}):
             self.assertEqual(self.post("/api/second", bad)[0], 400, bad)
         self.assertEqual(self.post("/api/second", {"forget": True})[0], 200)
-        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "on": False})
+        self.assertEqual(json.loads(self.at["PAIR"].read_text()), {"ready": {"flash": True}, "on": False, "network": False})
         with mock.patch.dict(os.environ, {"BASALT_PAIR": ""}):
-            self.assertEqual(self.post("/api/second", {"code": "abcd-ef23"})[0], 404)
+            self.assertEqual(self.post("/api/second", {"on": True})[0], 404)
 
     def test_an_engine_has_its_own_variables(self):
         self.at["ENGINE_ENV"].write_text(json.dumps({"Two": {"BASALT_NODE_PACK_ID": "x", "BAD": 3}}))

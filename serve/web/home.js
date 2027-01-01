@@ -320,7 +320,7 @@ $("#tune").onpointerup = $("#tune").onpointercancel = () => { held = false; };
 $("#lesson").onkeydown = $("#tune").onkeydown = e => { if (e.key === "Escape") { if (lesson) teach(null); else { draft = null; paint(); } } else if (lesson && /^Arrow(Left|Right)$/.test(e.key) && e.target.type !== "range") { const l = tour(), i = l.indexOf(lesson) + (e.key === "ArrowRight" ? 1 : -1); if (l[i]) teach(l[i]); } };
 
 /* ---- the second One, for a model that runs on two: a small arena behind the first, filled as its half loads, and its page in the conversation's place ---- */
-let joining = false, flip = null, typed = "", refused2 = "", joined = "", askedFrom = null;
+let joining = false, flip = null, refused2 = "", joined = "", askedFrom = null;
 /* joining: what the conversation's place shows, "more" the advanced settings, "pair" the second One. Few have two: all of it waits for the switch there */
 const duoOn = () => flip ? flip.on : !!two().on;
 function flipDuo(on) { const f = flip = { on, at: performance.now() }; refused2 = ""; Promise.resolve(src.pair({ on })).catch(x => { if (flip === f) flip = null; refused2 = x.message; joined = ""; }).then(paint); if (on) openPair("pair"); else paint(); }
@@ -328,20 +328,22 @@ const two = () => M && M.second || {}, isTwo = id => !!shelf(id).duo, usable = (
 function twoShare() { const s = two(), e = s.engine || {}, p = (half() || [])[1] || {}; if (!usable()) return 0; if (["ready", "linked"].includes(e.phase)) return 1; if (e.phase === "loading") return (e.percent || 0) / 100; return p.state === "coming" && p.total ? p.done / p.total : 0; }
 function twoSays() {                                 // one line: how it is
   const s = two(), e = s.engine || {}, p = (half() || [])[1] || {}, n = s.address || "";
-  if (s.state !== "ok") return t(`s_${["found", "away", "code", "old", "clock", "refused"].includes(s.state) ? s.state : "absent"}`, { n, e: s.error || "" });
+  if (s.near && ["absent", "away"].includes(s.state)) return t("s_near", { n: s.near });
+  if (s.state !== "ok") return t(`s_${["found", "away", "taken", "forgotten", "old", "clock", "refused"].includes(s.state) ? s.state : "absent"}`, { n, e: s.error || "" });
   if (e.phase === "failed") return t("s_failed"); if (e.phase === "held") return t("s_held"); if (e.phase === "loading") return t("s_load", { p: e.percent || 0 }); if (e.phase === "linked") return t("s_linked"); if (e.phase === "ready") return t("s_ready");
   if (p.state === "coming") return t("s_down", { p: Math.floor(100 * p.done / p.total) }); if (p.state === "error") return t("s_bad"); if (p.state === "wait") return t("s_wait"); return t(p.state === "ready" ? "s_rest" : "s_need");
 }
 function openPair(on) { joining = on; if (on) { draft = null; lesson = null; askedFrom = document.activeElement; } else { joined = ""; if (askedFrom && askedFrom.focus) askedFrom.focus(); } refused2 = ""; paint(); if (on) { const e = $("#pair").querySelector("input") || $("#pair").querySelector("h2"); if (e && e.focus) e.focus({ preventScroll: true }); } }
 function mate() {
-  const s = two(), box = $("#other"); if (flip && (!!s.on === flip.on || performance.now() - flip.at > 20000)) flip = null; const show = duoOn(), bad = ["away", "code", "old", "clock", "refused"].includes(s.state) || (s.engine || {}).phase === "failed" || ((half() || [])[1] || {}).state === "error";
+  const s = two(), box = $("#other"); if (flip && (!!s.on === flip.on || performance.now() - flip.at > 20000)) flip = null; const show = duoOn(), bad = !!s.near || ["away", "taken", "forgotten", "old", "clock", "refused"].includes(s.state) || (s.engine || {}).phase === "failed" || ((half() || [])[1] || {}).state === "error";
   if (box.hidden !== !show) { box.hidden = !show; document.body.classList.toggle("two", show); measure(); } box.classList.toggle("bad", bad); box.setAttribute("aria-expanded", String(joining === "pair"));
   if (show) { const b = box.querySelector("b"), i = box.querySelector("i"), say = twoSays(); if (b && b.textContent !== t("second")) b.textContent = t("second"); if (i && i.textContent !== say) i.textContent = say; }
+  const bolt = $("#bolt"), gb = usable() ? s.thunderbolt : 0; bolt.hidden = !gb; if (gb) { const e = $("#bolt small"), v = gb >= 80 ? "Thunderbolt 5" : "Thunderbolt"; if (e.textContent !== v) e.textContent = v; bolt.title = `${gb} Gb/s`; }      // what the link is, as the machine tells it
   const more = $("#more"); more.hidden = !M || !M.second; more.setAttribute("aria-expanded", String(joining === "more")); if (joining === "pair" && !show) joining = "more";
   document.body.classList.toggle("pairing", !!joining); const p = $("#pair"); p.hidden = !joining; if (!joining) return;
   const put = html => {
-    if (html === joined) return; joined = html; const f = document.activeElement, was = f && f.closest && f.closest("#pair") ? f.dataset.k ? `[data-k="${f.dataset.k}"]` : f.name ? "input" : "" : "";
-    p.innerHTML = html; const i = p.querySelector('[name="code"]'); if (i) i.value = typed; if (was) { const x = p.querySelector(was); if (x) x.focus(); }
+    if (html === joined) return; joined = html; const f = document.activeElement, was = f && f.closest && f.closest("#pair") ? f.dataset.k ? `[data-k="${f.dataset.k}"]` : "" : "";
+    p.innerHTML = html; if (was) { const x = p.querySelector(was); if (x) x.focus(); }
   };
   if (joining === "more") return put(`<h2 tabindex="-1">${esc(t("adv"))}</h2><label class="sw"><span><b>${esc(t("duo_t"))}</b><i>${esc(t("duo_is"))}</i></span><input type="checkbox" role="switch" data-k="duo"${show ? " checked" : ""}></label>`
     + (show ? `<button type="button" class="ok more" data-k="pair">${esc(t(s.paired ? "second" : "join"))}</button><p class="keep">${esc(t("duo_keep"))}</p>` : "") + (refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : "")
@@ -350,15 +352,15 @@ function mate() {
   const left = h.state === "coming" && h.rate ? t("s_left", { n: num(h.rate / 1e6), m: num(Math.max(1, Math.ceil((h.total - h.done) / h.rate / 60))) }) : "";
   put(`<h2 tabindex="-1">${esc(t("second"))}</h2><p class="say${bad ? " bad" : ""}">${esc(twoSays())}</p>${left ? `<p class="left">${esc(left)}</p>` : ""}${why ? `<p class="why">${esc(why)}</p>` : ""}`
     + (on ? `<dl>${row("f_card", g.total ? t("fact", { a: num(g.used / 1024, 1), b: num(g.total / 1024), t: Math.round(g.temp || 0) }) : "")}${row("f_mem", r.total ? t("s_free", { a: num(r.free), b: num(r.total) }) : "")}${row("f_disk", d.total ? t("s_free", { a: num(d.free), b: num(d.total) }) : "")}${row("f_ms", s.ms ? t("s_ms", { n: num(s.ms, s.ms < 10 ? 1 : 0) }) : "")}</dl>` : "")
-    + (!s.paired || s.state === "code" ? `${s.paired ? "" : `<p class="intro">${esc(t("p_intro"))}</p>`}<ol><li>${esc(t("p_1"))}</li><li>${esc(t("p_2"))} <a href="https://github.com/aamsellem/anaelith/blob/one/docs/thunderbolt.md" target="_blank" rel="noopener">${esc(t("p_guide"))}</a></li><li>${esc(t("p_3"))}</li></ol><form><input name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" aria-label="${esc(t("p_code"))}" placeholder="ABCD-EFGH"><button class="ok">${esc(t("p_go"))}</button></form>${refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : ""}` : "")
-    + `<div class="do">${s.paired ? `<button type="button" data-k="forget">${esc(t("p_off"))}</button>` : ""}<button type="button" data-k="shut">${esc(t("close"))}</button></div>`);
+    + (s.near ? `<button type="button" class="ok more" data-k="net">${esc(t("p_net"))}</button><p class="keep">${esc(t("p_net_is"))}</p>` : "")
+    + (s.state === "forgotten" ? `<button type="button" class="ok more" data-k="again">${esc(t("p_again"))}</button>` : "") + (refused2 ? `<p class="why" role="alert">${esc(refused2)}</p>` : "")
+    + (!s.paired || s.near ? `${s.paired ? "" : `<p class="intro">${esc(t("p_intro"))}</p>`}<ol><li>${esc(t("p_1"))}</li><li>${esc(t("p_2"))} <a href="https://github.com/aamsellem/anaelith/blob/one/docs/thunderbolt.md" target="_blank" rel="noopener">${esc(t("p_guide"))}</a></li><li>${esc(t("p_3"))}</li></ol>` : "")
+    + `<div class="do"><button type="button" data-k="shut">${esc(t("close"))}</button></div>`);
 }
 $("#other").onclick = () => openPair(joining === "pair" ? false : "pair");
 $("#more").onclick = () => openPair(joining === "more" ? false : "more");
 $("#pair").onchange = e => { if (e.target.dataset.k === "duo") flipDuo(e.target.checked); };
-$("#pair").oninput = e => { if (e.target.name === "code") typed = e.target.value; };
-$("#pair").onsubmit = e => { e.preventDefault(); refused2 = ""; Promise.resolve(src.pair({ code: typed })).then(() => { typed = ""; joined = ""; }).catch(x => { refused2 = /^code/.test(x.message) ? t("p_bad") : x.message; }).then(paint); };
-$("#pair").onclick = e => { const b = e.target.closest("button"), k = b && b.dataset.k; if (k === "shut") openPair(false); else if (k === "pair") openPair("pair"); else if (k === "forget") Promise.resolve(src.pair({ forget: true })).catch(x => { refused2 = x.message; paint(); }); };
+$("#pair").onclick = e => { const b = e.target.closest("button"), k = b && b.dataset.k; if (k === "shut") openPair(false); else if (k === "pair") openPair("pair"); else if (k === "again" || k === "net") Promise.resolve(src.pair(k === "net" ? { network: true } : { forget: true })).catch(x => { refused2 = x.message; paint(); }); };
 $("#pair").onkeydown = e => { if (e.key === "Escape") openPair(false); };
 let filled2 = 0;
 function drawOther(now, dt, lit) {                   // its arena, seen from further: rings of blocks that stand up as it fills, and the beam that joins the two

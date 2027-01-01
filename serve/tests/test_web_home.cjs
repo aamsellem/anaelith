@@ -18,7 +18,7 @@ for (const [l, w] of Object.entries(words)) {
   assert.deepEqual(Object.keys(w).sort(), Object.keys(words.en).sort(), l);
   for (const k of Object.keys(w)) { assert.ok(w[k], `${l}.${k}`); assert.equal(fields(w[k]), fields(words.en[k]), `${l}.${k}`); }
 }
-const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("o_light", "o_fast", "o_large", "o_duo", ...["absent", "found", "away", "code", "old", "clock", "refused", "rest", "need"].map(k => `s_${k}`), "f_card", "f_mem", "f_disk", "f_ms", "turn", "vid", "img", "take", "goOn", "send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd", "next", "learnt", ...["context", "effort", "temperature", "kv", "slots", "cache_mib", "pictures"].flatMap(k => ["", "_is", "_less", "_more"].map(x => `l_${k}${x}`))));
+const used = new Set([...js.matchAll(/\bt\("(\w+)"/g), ...html.matchAll(/data-t="(\w+)"/g)].map(m => m[1]).concat("o_light", "o_fast", "o_large", "o_duo", ...["absent", "found", "away", "taken", "forgotten", "old", "clock", "refused", "rest", "need"].map(k => `s_${k}`), "f_card", "f_mem", "f_disk", "f_ms", "turn", "vid", "img", "take", "goOn", "send", "stop", "try1", "try2", "try3", "name", "no_half", "no_family", "no_big", "applying", "off", ...["fast", "usual", "long"].flatMap(k => [`kit_${k}`, `kit_${k}_is`]), ...["none", "low", "medium", "high", "xhigh", "max"].map(e => `e_${e}`), "kvFine", "kvEven", "kvTight", "setKv", "setEffort", "setTemp", "setSlots", "setCache", "setNote", "liveNote", "setKeep", "setApply", "ssd", "next", "learnt", ...["context", "effort", "temperature", "kv", "slots", "cache_mib", "pictures"].flatMap(k => ["", "_is", "_less", "_more"].map(x => `l_${k}${x}`))));
 assert.deepEqual([...used].sort(), Object.keys(words.en).sort(), "every word is used, every word used exists");
 
 // the page
@@ -60,14 +60,19 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
     await f.state({ models: [nano], live, second: { on: false, state: "off" } }); assert.ok(!$("#more").hidden && $("#other").hidden && $("#pair").hidden); assert.doesNotMatch(f.html(), /Flash|two Olares/);
     $("#more").onclick(); assert.ok(!$("#pair").hidden); assert.match($("#pair").innerHTML, /Advanced settings[\s\S]*Two Olares Ones[\s\S]*data-k="duo">/); assert.doesNotMatch($("#pair").innerHTML, /data-k="pair"/);
     $("#pair").onchange({ target: { dataset: { k: "duo" }, checked: true } }); await tick(); assert.deepEqual(f.calls.filter(c => c.url === "api/second").map(c => JSON.parse(c.body)), [{ on: true }]);
-    assert.ok(!$("#other").hidden); assert.match($("#pair").innerHTML, /name="code"/, "turned on, what to do next is there"); $("#pair").onclick(click({ k: "shut" })); f.calls.length = 0;
+    assert.ok(!$("#other").hidden); assert.match($("#pair").innerHTML, /It connects by itself/, "turned on, what to do next is there"); $("#pair").onclick(click({ k: "shut" })); f.calls.length = 0;
     const on = { on: true, address: "10.0.0.2", paired: true, state: "ok", ms: .8, model: "flash", gpu: { used: 1024, total: 24576, temp: 40 } }, posts = () => f.calls.filter(c => c.url === "api/second").map(c => JSON.parse(c.body));
     await f.state({ models: [nano], live, shelf: offer(false, 172), second: { on: true, address: "10.0.0.2", state: "absent", paired: false } });
     assert.match(f.html(), /on two Olares Ones/); assert.match(f.html(), /data-join="1">Connect the second Olares</); assert.doesNotMatch(f.html(), /data-get/); assert.ok(!$("#other").hidden && $("#pair").hidden);
     $("#models").onclick(click({ join: "1" })); assert.ok(!$("#pair").hidden); assert.match($("#pair").innerHTML, /Nothing answers at 10\.0\.0\.2 yet/); assert.match($("#pair").innerHTML, /docs\/thunderbolt\.md/);
-    $("#pair").oninput({ target: { name: "code", value: "abcd-ef23" } }); $("#pair").onsubmit({ preventDefault() {} }); await tick(); assert.deepEqual(posts(), [{ code: "abcd-ef23" }]);
+    await f.state({ models: [nano], live, shelf: offer(false, 172), second: { on: true, address: "10.0.0.2", state: "absent", paired: false, near: "192.168.1.34" } }); assert.match($("#pair").innerHTML, /Found on the network at 192\.168\.1\.34, but not through the cable[\s\S]*data-k="net">Use the network/);
+    $("#pair").onclick(click({ k: "net" })); await tick(); assert.deepEqual(posts(), [{ network: true }]);
     await f.state({ models: [nano], live, shelf: offer(false, 172), second: { ...on, packs: { flash: { state: "off" } }, engine: { phase: "off" } } });
-    assert.match(f.html(), /data-get="NemoChonk-Flash">Download, 172 GB/); assert.doesNotMatch($("#pair").innerHTML, /<form/); assert.match($("#pair").innerHTML, /1\.0 of 24 GB in use, 40 °C/);
+    assert.match(f.html(), /data-get="NemoChonk-Flash">Download, 172 GB/); assert.doesNotMatch($("#pair").innerHTML, /<ol>/); assert.match($("#pair").innerHTML, /1\.0 of 24 GB in use, 40 °C/);
+    assert.ok($("#bolt").hidden, "no cable is named that is not there");
+    await f.state({ models: [nano], live, second: { ...on, thunderbolt: 80 } }); assert.ok(!$("#bolt").hidden); assert.equal($("#bolt small").textContent, "Thunderbolt 5");
+    await f.state({ models: [nano], live, second: { ...on, thunderbolt: 40 } }); assert.equal($("#bolt small").textContent, "Thunderbolt");
+    await f.state({ models: [nano], live, second: { ...on, state: "away", thunderbolt: 80 } }); assert.ok($("#bolt").hidden);
     await f.state({ models: [nano], live, coming: { "NemoChonk-Flash": "downloading, 38 % of 172 GiB" }, shelf: offer(true, 107), second: { ...on, packs: { flash: { state: "coming", done: 40e9, total: 100e9, rate: 50e6 } }, engine: { phase: "off" } } });
     assert.match(f.html(), /Downloading, 38 %/); assert.match($("#pair").innerHTML, /Downloading its half, 40 %/); assert.match($("#pair").innerHTML, /50 MB\/s, about 20 min left/);
     const shelf = { "NemoChonk-Flash": { duo: true, gib: 78 } }, packs = { flash: { state: "ready" } };
@@ -77,7 +82,8 @@ const click = d => ({ target: { closest: () => ({ dataset: d }) } });
     await f.state({ models: [nano, flash()], live, shelf, second: { ...on, packs, engine: { phase: "failed", error: "no <room>" } } }); assert.match($("#pair").innerHTML, /no &lt;room&gt;/);
     await f.state({ models: [nano, flash()], live, shelf, second: { ...on, packs, engine: { phase: "off" } } }); $("#models").onclick(click({ go: "NemoChonk-Flash" })); assert.equal(f.calls.filter(c => c.url === "v1/load").length, 1);
     await f.state({ models: [nano, flash({ status: { value: "loading" } })], live: { ...live, load: { percent: 62 } }, shelf, second: { ...on, packs, engine: { phase: "loading", percent: 47 } } }); assert.equal($("#fact").textContent, "This one 62 %, the second 47 %");
-    $("#pair").onclick(click({ k: "forget" })); await tick(); assert.deepEqual(posts().at(-1), { forget: true });
+    await f.state({ models: [nano, flash()], live, shelf, second: { ...on, state: "forgotten" } }); assert.match($("#pair").innerHTML, /It has forgotten this Olares[\s\S]*data-k="again">Connect again/);
+    $("#pair").onclick(click({ k: "again" })); await tick(); assert.deepEqual(posts().at(-1), { forget: true });
     $("#pair").onclick(click({ k: "shut" })); $("#more").onclick(); assert.match($("#pair").innerHTML, /data-k="duo" checked>[\s\S]*data-k="pair">Second Olares<[\s\S]*leaves the list/);
     $("#pair").onchange({ target: { dataset: { k: "duo" }, checked: false } }); await tick(); assert.deepEqual(posts().at(-1), { on: false }); assert.ok($("#other").hidden && !$("#pair").hidden); }
 
