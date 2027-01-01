@@ -11,21 +11,11 @@ import os
 import threading
 import time
 
+from serve.service_sleep import available_ram_mib
+
 BLOCK = 4 << 20
 THREADS = 12                # what fills an NVMe disk with buffered reads
-LEAVE_MIB = 6144            # free RAM below which nothing more is read: what the cache would push out is worth more
-
-
-def free_mib() -> int | None:
-    """RAM that holds nothing at all, in MiB; None where it cannot be read."""
-    try:
-        with open("/proc/meminfo", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("MemFree:"):
-                    return int(line.split()[1]) >> 10
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+LEAVE_MIB = 8192            # available RAM below which nothing more is read
 
 
 class ReadAhead:
@@ -37,6 +27,7 @@ class ReadAhead:
         self.ended = threading.Event()
         self.at = (0, 0)                            # (file, offset) of the next block
         self.read = 0
+        self.began, self.until = time.monotonic(), None
         self.sizes = [os.path.getsize(p) for p in paths]
         self.files = [os.open(p, os.O_RDONLY) for p in paths]
         self.threads = [threading.Thread(target=self._read, daemon=True, name="read-ahead") for _ in range(THREADS)]
@@ -67,10 +58,11 @@ class ReadAhead:
     def _watch(self) -> None:
         """Ends the reads, and closes the files once no thread holds them."""
         while any(t.is_alive() for t in self.threads):
-            free = free_mib()
+            free = available_ram_mib()             # the cache counts as available: what it holds of older files gives way first
             if self.busy() or (free is not None and free < LEAVE_MIB):
                 self.ended.set()
             self.ended.wait(.05) if not self.ended.is_set() else time.sleep(.01)
+        self.until = time.monotonic()
         for fd in self.files:
             os.close(fd)
 
@@ -79,6 +71,9 @@ class ReadAhead:
         self.ended.set()
         self.watch.join(timeout=5)
         return self.read
+
+    def note(self) -> str:
+        return f"{self.read / 2**30:.1f} GiB read ahead in {(self.until or time.monotonic()) - self.began:.1f} s"
 
 
 def start(services) -> ReadAhead | None:

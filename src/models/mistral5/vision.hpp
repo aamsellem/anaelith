@@ -108,6 +108,9 @@ public:
     /// The encoder's rows of a planar picture at a plan's size ([rows * cols][text width], cells in raster order).
     bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err);
 
+    /// Waits for the bytes stage() left to its threads; false when one could not be read.
+    bool landed(std::string& err);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

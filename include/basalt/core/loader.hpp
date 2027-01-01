@@ -153,7 +153,7 @@ class Loader {
 public:
     static constexpr uint64_t kChunk = 16ull << 20;   ///< what a thread reads at once
 
-    explicit Loader(int threads = 8);
+    explicit Loader(int threads = 12);
     ~Loader();
     /// Makes its copy streams on `devices` now, which it keeps until it is destroyed: a start prepares its loader before
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling
@@ -161,6 +161,8 @@ public:
     bool prepare(const std::vector<int>& devices, std::string& err);
     /// Pre-allocates the default pinned file-read staging buffers before model planning consumes pinned-memory headroom.
     bool preallocate_staging(std::string& err);
+    /// A pass beside or after the start's own (a table read behind it): the start's progress lines say nothing of it.
+    void set_quiet(bool quiet);
     Loader(const Loader&) = delete;
     Loader& operator=(const Loader&) = delete;
 

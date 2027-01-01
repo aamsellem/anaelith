@@ -16,7 +16,7 @@ class TestReadAhead(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         mock.patch.object(R, "BLOCK", 65536).start()
-        mock.patch.object(R, "free_mib", lambda: 1 << 20).start()
+        mock.patch.object(R, "available_ram_mib", lambda: 1 << 20).start()
         self.addCleanup(mock.patch.stopall)
 
     def file(self, name, size):
@@ -48,7 +48,7 @@ class TestReadAhead(unittest.TestCase):
     def test_it_stops_when_ram_runs_out_and_when_told(self):
         slow = os.preadv
         with mock.patch.object(R.os, "preadv", lambda *a: (time.sleep(.01), slow(*a))[1]):
-            with mock.patch.object(R, "free_mib", lambda: R.LEAVE_MIB - 1):
+            with mock.patch.object(R, "available_ram_mib", lambda: R.LEAVE_MIB - 1):
                 ahead = R.start([self.service(self.file("a", 64 << 20))])
                 ahead.watch.join(10)
                 self.assertLess(ahead.stop(), 64 << 20)

@@ -422,7 +422,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = nullptr;
         core::LoadPlan own;
         if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr, file)) {
+                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr, file,
+                             io.behind && io.reads != nullptr)) {
             close();
             return false;
         }
@@ -519,6 +520,8 @@ bool PleTable::await_ready(std::string& err) {
     return true;
 }
 
+void PleTable::read_behind() { impl_->ram.read_behind(); }
+
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr; }
@@ -531,7 +534,7 @@ const char* PleTable::format() const {
 PleIo PleTable::mode() const { return impl_->mode; }
 
 bool PleTable::host_view(PleHostView& v) const {
-    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
+    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr || !impl_->ram.whole()) return false;
     if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
     static const Mul1BySum cb;
     v.data = impl_->data;
@@ -566,6 +569,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) impl_->hd * sizeof(float));
         return;
     }
+    if (!impl_->ram.need(&row, 1, impl_->rb)) basalt::log::error("basalt", "PleTable: row %u cannot be read", row);
     impl_->decode(row, impl_->data + (size_t) row * impl_->rb, out160);
     impl_->bytes_read += impl_->rb;
 }
@@ -604,6 +608,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
+    if (!impl_->ram.need(impl_->rows, PLE_N_HEADS, impl_->rb)) { err = "the n-gram table's rows cannot be read"; return false; }
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->hd);
     return true;
 }
@@ -715,6 +720,7 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
+    if (!impl_->ram.need(rows, n, impl_->rb)) { err = "the n-gram table's rows cannot be read"; return false; }
     if ((impl_->locked || impl_->ram.data() != nullptr) && impl_->data != nullptr && n >= 1024) {
         struct Ctx { const Impl* im; const uint32_t* rows; float* out; size_t n; } ctx{impl_, rows, out, n};
         constexpr size_t kChunk = 128;

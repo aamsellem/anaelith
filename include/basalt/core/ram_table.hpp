@@ -28,8 +28,8 @@ public:
     /// The part of a start's total an n-gram table is (load_progress.hpp: `share`, `into`).
     static constexpr const char* kNgramPart = "n-gram table";
 
-    RamTable() = default;
-    ~RamTable() { close(); }
+    RamTable();
+    ~RamTable();
     RamTable(const RamTable&) = delete;
     RamTable& operator=(const RamTable&) = delete;
 
@@ -41,12 +41,22 @@ public:
     /// fallback) instead of blocking here until the owner publishes. Only for callers that await before
     /// reading (the Qwen4 PLE table); other callers keep the synchronous attach.
     bool open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan, std::string& err,
-              bool defer_attach = false, std::shared_ptr<const platform::OpenedFile> file = {});
+              bool defer_attach = false, std::shared_ptr<const platform::OpenedFile> file = {}, bool behind = false);
+
+    /// Opened with `behind` (a private table only; `behind()` says whether it took): its bytes are in no plan.  read_behind() reads
+    /// them on threads of its own, and until whole() a reader first calls need() for the rows it is about to read: those not there yet
+    /// are read from the file, one by one, into their place.  A start then answers without waiting for a table of which a token reads
+    /// sixteen rows.
+    bool behind() const { return behind_ != nullptr; }
+    void read_behind();
+    bool whole() const;
+    /// Rows `rows[0..n)` of `row_bytes` each are in place (a row past the table is none).  False when one cannot be read.
+    bool need(const uint32_t* rows, size_t n, uint32_t row_bytes);
 
     /// Same as open(), using `share_group` directly instead of reading BASALT_RAM_TABLE_SHARE (empty: private RAM).
     bool open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
                      const std::string& share_group, std::string& err, bool defer_attach = false,
-                     std::shared_ptr<const platform::OpenedFile> file = {});
+                     std::shared_ptr<const platform::OpenedFile> file = {}, bool behind = false);
 
     /// Attacher only: wait for the shared owner to publish its bytes, falling back to a private copy
     /// (read synchronously here) if the owner failed or timed out. Call before reading data() through
@@ -73,6 +83,8 @@ private:
     bool held_ = false;
     bool attached_ = false;
     SharedRamRegion shared_;
+    struct Behind;
+    std::unique_ptr<Behind> behind_;
     bool pending_attach_ = false;
     std::string pending_path_;
     std::string pending_part_;

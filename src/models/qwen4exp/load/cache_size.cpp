@@ -29,6 +29,8 @@ void chain_b_off(Context& context, int dev) {
 }
 
 int cache_size(Context& context) {
+    if (context.vis_staged.valid())
+        if (const std::string why = context.vis_staged.get(); !why.empty()) return fatal_start_error(why);
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;

@@ -23,9 +23,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <mutex>
+#include <string>
 #include <tuple>
+#include <utility>
 #include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -444,7 +447,38 @@ detail::PleWarmGate& ple_warm_gate() {
 
 }  // namespace
 
+namespace {
+std::future<std::pair<bool, std::string>> g_ahead;
+int g_ahead_dev = -1;
+bool prepare_handle_here(std::string& err);
+}  // namespace
+
+void Gemm::prepare_handle_ahead() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || g_ahead.valid()) return;
+    g_ahead_dev = dev;
+    g_ahead = std::async(std::launch::async, [dev] {
+        std::string err;
+        bool ok = cudaSetDevice(dev) == cudaSuccess;
+        if (!ok) err = "prefill gemm: the device cannot be made current";
+        ok = ok && prepare_handle_here(err);
+        return std::make_pair(ok, err);
+    });
+}
+
 bool Gemm::prepare_handle(std::string& err) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (g_ahead.valid() && dev == g_ahead_dev) {
+        const auto [ok, why] = g_ahead.get();
+        if (!ok) err = why;
+        return ok;
+    }
+    return prepare_handle_here(err);
+}
+
+namespace {
+bool prepare_handle_here(std::string& err) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16 || g_prepared[dev] != nullptr) return true;
@@ -508,6 +542,7 @@ bool Gemm::prepare_handle(std::string& err) {
     (void) cudaGetLastError();
     return true;
 }
+}  // namespace
 
 void Gemm::warm_ple_products(int64_t rows) {
     int dev = 0;

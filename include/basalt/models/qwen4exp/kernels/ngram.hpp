@@ -149,6 +149,9 @@ struct PleIoOptions {
     /// With `lock`: the start's plan, whose one pass then reads the table's bytes as a part of its total (rows read
     /// as zeros until it has run). None: open() reads them with a pass of its own.
     core::LoadPlan* reads = nullptr;
+    /// With `lock` and `reads`: the table's bytes are not in that plan but read behind the start, from read_behind() on; rows asked for
+    /// before they are there are read from the file (core::RamTable::need). The same values either way.
+    bool behind = false;
     /// Direct mode: keep the SSD awake while rows are asked for - one page of the table
     /// after this long without a read (0 = off), until `keepalive_window_s` after the last request for rows
     /// (see PleReader::set_keepalive).
@@ -239,6 +242,8 @@ public:
     /// inside), deferred from open() so this engine's own load work overlaps the owner's. Call late in
     /// the load, before anything reads the table. No-op in Direct mode and for owners/private tables.
     bool await_ready(std::string& err);
+    /// Starts reading a table opened with `behind`, once the start's own reads are done. No-op otherwise.
+    void read_behind();
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).

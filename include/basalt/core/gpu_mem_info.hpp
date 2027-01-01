@@ -68,6 +68,19 @@ void carveout_integrated_memory(size_t runtime_free, size_t runtime_total, size_
 /// carve-out remains usable without exceeding physical RAM or commit headroom.
 cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes);
 
+/// Device memory a step beside the start holds for a moment and gives back before anything is sized to the last byte: while one
+/// lives, `gpu_mem_info` counts its bytes as free.
+class PassingDeviceBytes {
+public:
+    explicit PassingDeviceBytes(size_t bytes);
+    ~PassingDeviceBytes();
+    PassingDeviceBytes(const PassingDeviceBytes&) = delete;
+    PassingDeviceBytes& operator=(const PassingDeviceBytes&) = delete;
+
+private:
+    size_t bytes_;
+};
+
 /// Minimum WDDM per-process runtime headroom kept free when subtracting a caller's reserve from NVML's physical free
 /// memory (matches the paged-driver stall floor in serve/state.hpp).
 inline constexpr size_t kPagedRuntimeFloor = size_t(256) << 20;

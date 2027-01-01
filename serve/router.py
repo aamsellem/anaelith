@@ -781,6 +781,7 @@ class Router(RouterQueue, RouterStatus):
         finally:
             if ahead is not None:
                 ahead.stop()
+                print(f"[server] disk: {ahead.note()}, beside the switch", flush=True)
             for replica in replicas:
                 replica.loading = False
         for replica in replicas:

@@ -837,6 +837,8 @@ private:
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err, bool permute = true);
+    bool sparse_down_fits() const;
+    bool permuted_at_land_ = false;         ///< load_ram's reads turn each expert's W_down as it lands
     uint64_t backing_epoch_ = 0;
     bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);

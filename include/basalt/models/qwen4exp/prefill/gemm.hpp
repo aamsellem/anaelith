@@ -31,6 +31,9 @@ public:
     /// server calls this before sizing the expert cache so the handle's device memory is already out of the free
     /// figure the cache is sized from.
     static bool prepare_handle(std::string& err);
+    /// The same on a thread of its own, for the current device, while the start does what comes before the cache is sized: loading the
+    /// libraries and the kernels takes most of a second. `prepare_handle` then waits for it and gives its answer.
+    static void prepare_handle_ahead();
 
     /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once over zeroed memory
     /// on the calling thread when the device has headroom for the temporary buffers: cuBLAS loads the kernel it picks

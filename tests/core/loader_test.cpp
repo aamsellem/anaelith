@@ -243,6 +243,26 @@ void ram_table(const TestFile& f) {
     LoadPlan none;
     check(table.open(f.path, off, 0, RamTable::kNgramPart, none, err) && table.data() == nullptr && none.empty(),
           "ram table: no bytes, no memory and nothing queued");
+    // read behind the start: nothing of it is in the plan, the rows asked for come from the file, then the whole
+    {
+        constexpr uint32_t kRow = 90;
+        LoadPlan start;
+        check(table.open(f.path, off + 5, bytes, RamTable::kNgramPart, start, err, false, {}, /*behind=*/true), "table behind: open");
+        check(table.behind() && !table.whole() && start.empty(), "table behind: its bytes are in no plan");
+        const uint32_t last = (uint32_t) (bytes / kRow) - 1;
+        const uint32_t rows[] = {7, 46, last, 7, 0xffffffffu};
+        check(table.need(rows, 5, kRow), "table behind: rows are read before the table is");
+        const auto same = [&](uint32_t r) { return std::memcmp(table.data() + (uint64_t) r * kRow, f.bytes.data() + off + 5 + (uint64_t) r * kRow, kRow) == 0; };
+        check(same(7) && same(46) && same(last), "table behind: those rows are the file's");
+        check(table.data()[1000 * kRow] == 0 && table.data()[1001 * kRow + 3] == 0, "table behind: the others are not there yet");
+        table.read_behind();
+        std::vector<uint32_t> all(40000);
+        for (size_t i = 0; i < all.size(); ++i) all[i] = (uint32_t) i;
+        check(table.need(all.data(), all.size(), kRow), "table behind: many rows wait for the table");
+        check(table.whole() && std::memcmp(table.data(), f.bytes.data() + off + 5, (size_t) bytes) == 0, "table behind: whole, the file's bytes");
+        table.close();
+        check(!table.behind() && table.whole(), "table behind: closed");
+    }
     check(!table.open(f.path, f.bytes.size() - 10, 11, RamTable::kNgramPart, none, err) && !err.empty(),
           "ram table: a range past the end of the file is refused");
 }

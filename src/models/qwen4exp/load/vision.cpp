@@ -2,9 +2,63 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include <future>
 #include "pin_plan.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+// The image encoder's weights in page-locked RAM, its kernels loaded by one picture in an arena of its own, which is given back: what it
+// then takes of the card is there when the expert cache is sized. A request borrows cache slots or, in tensor mode, allocates its own
+// arena on the second card. The reason of a failure, or empty.
+std::string stage_vision(Context& context, bool tp_on) {
+    const Options& o = *context.o;
+    auto& vis_enc = *context.vis_enc;
+    const int vis_max_tokens = vision_geometry().max_tokens;
+    const auto t0 = Clock::now();
+    const basalt::core::OnDevice on_vis(tp_on ? context.tp->dev : 0);
+    std::string verr;
+    basalt::vision::Mmproj mp;
+    if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
+    if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, tp_on) || !vis_enc.create(verr))
+        return "the image encoder: " + verr;
+    mp.release();
+    void* tmp = nullptr;
+    const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
+    // a plan that reads the card's free memory meanwhile counts the arena as free: it is, before anything is sized to the last byte
+    const basalt::core::PassingDeviceBytes passing(tp_on ? 0 : tmp_bytes);
+    if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
+        if (tmp != nullptr) cudaFree(tmp);
+        return "the image encoder warm-up: " + (verr.empty() ? std::string("out of device memory") : verr);
+    }
+    const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
+    const basalt::vision::Geometry geo = vision_geometry();
+    const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
+    std::vector<float> planar, patches, out;
+    basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
+    basalt::vision::patchify(planar, sz, geo, patches);
+    const bool warm = vis_enc.encode(patches, sz, out);
+    vis_enc.detach();
+    cudaFree(tmp);
+    if (!warm) return "the image encoder warm-up failed: " + vis_enc.last_error();
+    const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
+    const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
+    const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+    if (tp_on)
+        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
+                          "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
+                          weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
+    else
+        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
+                          "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
+                          weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
+    return {};
+}
+
+void stage_vision_ahead(Context& context) {
+    const Options& o = *context.o;
+    if (o.vision_in_engine && o.serve && !*context.multi_gpu && !(context.tp != nullptr && context.tp->active) && o.peer_device < 1)
+        context.vis_staged = std::async(std::launch::async, [&context] { return stage_vision(context, false); });
+}
 
 int vision(Context& context) {
     auto& o = *context.o;
@@ -64,6 +118,10 @@ int vision(Context& context) {
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
+        // a server answers before the table is whole in RAM; BASALT_TABLE_BEHIND=0 reads it in the start's pass. (The device gather reads
+        // any row of it from the first graph on.)
+        const char* behind = std::getenv("BASALT_TABLE_BEHIND");
+        pio.behind = o.serve && !o.reproducible && !o.diag_batch_check && basalt::core::exp_flag("ple_dev", 0) == 0 && !(behind != nullptr && *behind == '0');
         pio.consts = ple_consts;
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
@@ -208,53 +266,15 @@ int vision(Context& context) {
         }
     }
 
-    // Warm the encoder in a temporary arena before sizing the expert cache. A request borrows cache slots
-    // or, in tensor mode, allocates its own arena on the second card.
-    basalt::vision::CudaEncoder vis_enc;
+    // The encoder: staged on a thread of its own since the start began (stage_vision_ahead), or here.
+    auto& vis_enc = *context.vis_enc;
     std::unique_ptr<basalt::vision::CudaEncoder> aux_vis_enc;
-    const int vis_max_tokens = vision_geometry().max_tokens;
     const bool tp_on = context.tp != nullptr && context.tp->active;
     if (o.vision_in_engine && o.serve) {
-        const auto t0 = Clock::now();
-        const basalt::core::OnDevice on_vis(tp_on ? context.tp->dev : 0);
-        std::string verr;
-        basalt::vision::Mmproj mp;
-        if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, tp_on) || !vis_enc.create(verr)) {
-            basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
-            return 1;
+        if (!context.vis_staged.valid()) {
+            const std::string verr = stage_vision(context, tp_on);
+            if (!verr.empty()) { basalt::log::error("basalt generate", "%s", verr.c_str()); return 1; }
         }
-        mp.release();
-        void* tmp = nullptr;
-        const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
-            basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
-            return 1;
-        }
-        const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
-        const basalt::vision::Geometry geo = vision_geometry();
-        const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
-        basalt::vision::patchify(planar, sz, geo, patches);
-        const bool warm = vis_enc.encode(patches, sz, out);
-        vis_enc.detach();
-        cudaFree(tmp);
-        if (!warm) {
-            basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
-            return 1;
-        }
-        const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
-        const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
-        const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-        if (tp_on)
-            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
-                              "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
-        else
-            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
-                              "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
 
         // A TP request normally encodes on the second card. The independent CUDA0 tower borrows the primary tower's
         // immutable staged host image; it creates no CUDA objects until a request has passed pair admission.
@@ -281,7 +301,6 @@ int vision(Context& context) {
     basalt::core::Verifier::set_commit_async(!multi_gpu && !o.node_on());   // see Verifier::set_commit_async
 
     context.ple_table = &ple_table;
-    context.vis_enc = &vis_enc;
     context.d_parts = &d_parts;
     return sessions(context);
 }

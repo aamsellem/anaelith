@@ -16,9 +16,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <future>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace basalt::models::mistral5 {
 
@@ -155,8 +161,14 @@ struct ImageEncoder::Impl {
     // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
     // region, which a full card cannot give while a picture is read.
     cublasHandle_t blas = nullptr;
+    // the staged bytes of the file: read on threads of their own from stage() on
+    struct Read { std::string name; uint64_t off, bytes; uint8_t* dst; };
+    std::future<std::string> landing;
+    std::string why;   ///< of a read that failed
+    std::string land(const std::vector<Read>& reads) const;
 
     ~Impl() {
+        if (landing.valid()) landing.wait();
         if (blas) cublasDestroy(blas);
         if (host) (void) free_staged_weights(host, weights_pinned);
     }
@@ -284,6 +296,44 @@ int free_staged_weights(uint8_t*& ptr, bool& pinned) {
     return (int) status;
 }
 
+std::string ImageEncoder::Impl::land(const std::vector<Read>& reads) const {
+    constexpr uint64_t kPiece = 8ull << 20;
+    struct Piece { const Read* r; uint64_t at; };
+    std::vector<Piece> pieces;
+    for (const Read& r : reads)
+        for (uint64_t at = 0; at < r.bytes; at += kPiece) pieces.push_back({&r, at});
+    std::atomic<size_t> next{0}, bad{0};
+    const auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < pieces.size();) {
+            const Read& r = *pieces[i].r;
+            const uint64_t at = pieces[i].at;
+            if (!platform::pread_all(fd, r.dst + at, std::min(kPiece, r.bytes - at), r.off + at)) bad.store(1 + (size_t) (&r - reads.data()));
+        }
+    };
+    std::vector<std::thread> others;
+    for (int t = 1; t < 8; ++t) others.emplace_back(work);
+    work();
+    for (std::thread& t : others) t.join();
+    if (bad.load() > 0) return "reading " + reads[bad.load() - 1].name + " failed";
+    for (const Read& r : reads)
+        if (r.name == "v.patch_embd") {   // widen in place, from the end
+            const uint16_t* s = (const uint16_t*) r.dst;
+            float* d = (float*) r.dst;
+            for (uint64_t i = r.bytes / 2; i-- > 0;) {
+                const uint32_t u = (uint32_t) s[i] << 16;
+                std::memcpy(d + i, &u, 4);
+            }
+        }
+    return {};
+}
+
+bool ImageEncoder::landed(std::string& err) {
+    if (impl_->landing.valid()) impl_->why = impl_->landing.get();
+    if (impl_->why.empty()) return true;
+    err = impl_->why;
+    return false;
+}
+
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
@@ -347,31 +397,18 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
                                   fail_pinned_weights_ ? (int) cudaErrorMemoryAllocation : 0))
             return false;
     }
+    std::vector<Impl::Read> reads;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
         const TensorRef* t = pack.find(name);
         if (!t || t->type != type || t->bytes != bytes) {
             err = name + ": missing or not of the encoder's shape";
             return false;
         }
-        if (!platform::pread_all(fd, dst, bytes, t->offset)) {
-            err = "reading " + name + " failed";
-            return false;
-        }
+        reads.push_back({name, t->offset, bytes, dst});
         return true;
     };
-    for (const Want& w : globals) {
-        uint8_t* dst = m->host + *w.at;
-        if (!read(w.name, w.type, w.bytes, dst)) return false;
-        if (w.name == "v.patch_embd") {   // widen in place, from the end
-            const uint64_t n = w.bytes / 2;
-            const uint16_t* s = (const uint16_t*) dst;
-            float* d = (float*) dst;
-            for (uint64_t i = n; i-- > 0;) {
-                const uint32_t u = (uint32_t) s[i] << 16;
-                std::memcpy(d + i, &u, 4);
-            }
-        }
-    }
+    for (const Want& w : globals)
+        if (!read(w.name, w.type, w.bytes, m->host + *w.at)) return false;
     if (m->pinned_all) {
         for (int l = 0; l < m->layers; ++l) {
             uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
@@ -409,6 +446,8 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
     }
     if (!blas_ok(cublasCreate(&m->blas), "cublasCreate", err)) return false;
     cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
+    // the bytes come beside the start: gigabytes of an encoder that the first questions seldom need. A picture waits for them (landed).
+    m->landing = std::async(std::launch::async, [im = m.get(), reads = std::move(reads)] { return im->land(reads); });
     impl_ = std::move(m);
     return true;
 }
@@ -452,6 +491,7 @@ bool ImageEncoder::encode(const Picture& pic, const float* brk, const float* end
 }
 
 bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
+    if (!landed(err)) return false;
     const Impl& m = *impl_;
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;

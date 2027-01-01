@@ -3,8 +3,11 @@
 
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,7 +22,17 @@ bool host_plan(size_t bytes) {
     if (bytes == 0) return true;
     void* p = platform::alloc_aligned(bytes, 4096);
     if (p == nullptr) return false;
-    std::memset(p, 0, bytes);
+    // written, so the pages are taken: by a few threads, as one takes half a second for what a 1M context plans
+    constexpr size_t kShare = 64u << 20;
+    const int threads = (int) std::clamp<size_t>(std::min<size_t>(bytes / kShare, std::thread::hardware_concurrency() / 2), 1, 12);
+    std::vector<std::thread> others;
+    const auto fill = [&](int t) {
+        const size_t lo = bytes / (size_t) threads * (size_t) t, hi = t + 1 == threads ? bytes : bytes / (size_t) threads * (size_t) (t + 1);
+        std::memset(static_cast<uint8_t*>(p) + lo, 0, hi - lo);
+    };
+    for (int t = 1; t < threads; ++t) others.emplace_back(fill, t);
+    fill(0);
+    for (std::thread& t : others) t.join();
     const std::lock_guard<std::mutex> lk(g_mu);
     g_held.emplace_back(p, bytes);
     return true;

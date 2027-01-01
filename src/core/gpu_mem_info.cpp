@@ -1,6 +1,8 @@
 // src/core/gpu_mem_info.cpp - a card's free and total memory (gpu_mem_info.hpp).
 #include "basalt/core/gpu_mem_info.hpp"
 
+#include <atomic>
+
 namespace basalt::core {
 
 bool current_device_integrated() {
@@ -71,6 +73,11 @@ void carveout_integrated_memory(size_t runtime_free, size_t runtime_total, size_
     out_free = (size_t) bound;
 }
 
+namespace { std::atomic<size_t> g_passing{0}; }
+
+PassingDeviceBytes::PassingDeviceBytes(size_t bytes) : bytes_(bytes) { g_passing.fetch_add(bytes_); }
+PassingDeviceBytes::~PassingDeviceBytes() { g_passing.fetch_sub(bytes_); }
+
 cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
@@ -83,6 +90,7 @@ cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
                 *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
             }
         }
+        *free_bytes = std::min(*free_bytes + g_passing.load(), *total_bytes);
         return e;
     }
     size_t own_free = 0, own_total = 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <future>
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -74,6 +75,7 @@ struct Context {
     basalt::core::Doorbell* db = nullptr;
     basalt::kernels::PleTable* ple_table = nullptr;
     basalt::vision::CudaEncoder* vis_enc = nullptr;
+    std::future<std::string> vis_staged;   ///< its staging beside the start (stage_vision_ahead): joined before the cache is sized
     basalt::vision::CudaEncoder* aux_vis_enc = nullptr;
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
@@ -176,6 +178,9 @@ int model(Context& context);
 int layer_plan(Context& context);
 int weights(Context& context);
 int vision(Context& context);
+/// The image encoder staged and warmed: here, or from the start's beginning on beside it. The reason of a failure, or empty.
+std::string stage_vision(Context& context, bool tp_on);
+void stage_vision_ahead(Context& context);
 int sessions(Context& context);
 int sources(Context& context);
 int cache_size(Context& context);

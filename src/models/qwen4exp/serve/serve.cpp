@@ -249,13 +249,17 @@ void Engine::warm_prompt_path(Session& s) {
     int64_t small = basalt::model::flag_default::short_read + 2;
     const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
                               o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
-    const bool a = pass(n1);
-    const bool b = pass(n2);
+    // A start that a request waits for (serve/router.py says so) leaves the long prompts' kernels to the first long prompt: loading them
+    // takes that prompt the second it would take every waiting one here.
+    const char* waited = std::getenv("BASALT_START_WAITED");
+    const bool later = waited != nullptr && *waited == '1';
+    const bool a = !later && pass(n1);
+    const bool b = !later && pass(n2);
     drive.d.usage = usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
     basalt::log::info("basalt serve", "prompt path warmup: %lld and %lld tokens (%s), short warmup %lld tokens in %.1f s",
-                      (long long) n1, (long long) n2, a && b ? "both read" : "one or both skipped",
+                      (long long) n1, (long long) n2, later ? "left to the first long one" : a && b ? "both read" : "one or both skipped",
                       (long long) (warmed_small ? small : 0),
                       std::chrono::duration<double>(Clock::now() - t0).count());
 }

@@ -304,6 +304,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // completed layer while the other workers are already reading the following layers.
     const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
+    permuted_at_land_ = homes_.main == 0 && cover_ == n_expert_ && !shared_held_ && sparse_down_fits();   // (sectors need homes on the card)
     for (int l = 0; l < n_layers_; ++l) {
         core::LoadItem::Completion ready;
         if (pipeline) {
@@ -316,6 +317,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     (void) cudaGetLastError();   // retry on the owning thread at land_ram
             });
         }
+        // each expert is turned by the thread that read it, and the layer's last one pins the layer
+        const auto left = permuted_at_land_ ? std::make_shared<std::atomic<int>>(0) : nullptr;
+        if (left)
+            for (int e = 0; e < n_expert_; ++e) *left += ram_idx_[(size_t) l * n_expert_ + (size_t) e] >= 0;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
@@ -326,6 +331,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 it.host = ram_ptr(l, e);
                 it.span = layers[(size_t) l].span;
                 it.ready = ready;
+                if (left)
+                    it.ready = std::make_shared<std::function<void()>>([this, l, e, left, pinned = ready] {
+                        kernels::cpu::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
+                        if (left->fetch_sub(1, std::memory_order_acq_rel) == 1 && pinned) (*pinned)();
+                    });
                 plan.add(it);
                 it.ready.reset();
                 it.host = nullptr;
@@ -439,19 +449,26 @@ bool ExpertTier::attach(std::string& err) {
 
 // Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
 // so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
-bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
+bool ExpertTier::sparse_down_fits() const {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
-    if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
-    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
+    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return false;
+    if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return false;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return false;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
         if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
             f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
             s_.layers[(size_t) l].blob_bytes != f.bytes)
-            return true;
+            return false;
     }
+    return true;
+}
+
+bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
+    namespace kc = kernels::cpu;
+    if (!sparse_down_fits()) return true;
+    const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     const auto t0 = std::chrono::steady_clock::now();
     if (permute && homes_.main > 0) {
         std::vector<uint8_t*> dev_downs;
@@ -500,7 +517,7 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
             }
         }
     }
-    if (permute && cover_ > 0) {
+    if (permute && cover_ > 0 && !permuted_at_land_) {
         const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
         std::atomic<int> next{0};
         std::vector<std::thread> workers;
@@ -519,6 +536,8 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     if (!permute)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts already permuted in the shared region",
                           n_layers_, n_expert_);
+    else if (permuted_at_land_)
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted as they were read", n_layers_, n_expert_);
     else if (homes_.main > 0)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
                           n_layers_, homes_.main, cover_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

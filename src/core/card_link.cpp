@@ -1,11 +1,14 @@
 // src/core/card_link.cpp - see include/basalt/core/card_link.hpp.
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <fstream>
+#include <cctype>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -354,13 +357,38 @@ void reject_peer_pair_for_test(int a, int b) {
 }
 }  // namespace detail
 
+namespace {
+// What the current device's slot carries at its top speed, in GB/s after the line code, from the system's own table of the slot; 0 where
+// that cannot be read (not Linux, a virtual slot).
+double link_top_gbps() {
+#if defined(__linux__)
+    int dev = 0;
+    std::string bus;
+    if (cudaGetDevice(&dev) != cudaSuccess || !device_pci_bus_id(dev, bus)) return 0.0;
+    for (char& c : bus) c = (char) std::tolower((unsigned char) c);
+    if (bus.size() > 12) bus = bus.substr(bus.size() - 12);   // 00000000:02:00.0 -> 0000:02:00.0
+    const auto number = [&](const char* name) {
+        std::ifstream f("/sys/bus/pci/devices/" + bus + "/" + name);
+        double v = 0.0;
+        return f >> v ? v : 0.0;
+    };
+    const double gt = number("max_link_speed"), lanes = number("max_link_width");   // "32.0 GT/s PCIe", "16"
+    if (gt < 8.0 || lanes < 1.0 || lanes > 32.0) return 0.0;
+    return gt * lanes / 8.0 * (gt >= 64.0 ? 242.0 / 256.0 : 128.0 / 130.0);
+#else
+    return 0.0;
+#endif
+}
+}  // namespace
+
 // A single timed burst can read a link that is still in a low-power state, or sharing DMA, far too low.  Such a disturbance
 // only ever slows a copy: nothing makes a correctly timed copy faster than the link carries.  So 1 GiB is copied as four
 // bursts of 256 MiB, timed one by one, and the fastest is the link's figure.  One round is not enough on a link that is
 // still stepping up from a low-power state: at the low speed a whole round is over before the link reaches its top speed,
 // and the low figure then sizes the whole session.  Rounds repeat while a round's
 // best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy). A plateau counts
-// only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
+// only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost. A round near
+// what the card's slot can carry at its top speed (link_top_gbps) needs no second one: no slower link reads so high.
 double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) {
     constexpr size_t kBytes = kLinkProbeBytes;
     constexpr int kBursts = 4;
@@ -384,6 +412,7 @@ double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) 
     if (samples != nullptr) samples->clear();
     const auto probe_t0 = std::chrono::steady_clock::now();
     bool last = false;
+    const double top = link_top_gbps();
     for (int round = 0; round < kMaxRounds && ok; ++round) {
         if (quiet && (last || round == kMaxRounds - 1)) quiet();
         if (round == 0) {
@@ -421,6 +450,11 @@ double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) 
         bw = std::max(bw, round_best);
         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_t0).count();
         if (last) break;
+        if (top > 0.0 && round_best >= 0.8 * top) {
+            if (!quiet) break;
+            last = true;
+            continue;
+        }
         if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 1.0) {
             if (!quiet) break;
             last = true;

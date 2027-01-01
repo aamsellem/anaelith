@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -53,6 +54,9 @@ int model(Context& context) {
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
     }
+    // beside everything before the cache is sized, which waits for it
+    if (o.serve && o.prefill_chunk > 0 && o.expert_cache < 0 && !*context.multi_gpu && !(context.tp != nullptr && context.tp->active))
+        basalt::prefill::Gemm::prepare_handle_ahead();
     basalt::adapter::Bank adapters;
     if (const int code = read_adapters(o, *context.split_same, context.tp != nullptr && context.tp->active, *context.multi_gpu, g, adapters)) return code;
     if (g.adapters != nullptr) context.adapters = &adapters;
@@ -72,6 +76,10 @@ int model(Context& context) {
     context.reads = &reads;
     context.after = &after;
     context.loader = &loader;
+    basalt::vision::CudaEncoder vis_enc;
+    context.vis_enc = &vis_enc;
+    stage_vision_ahead(context);
+    struct VisionDone { Context& c; ~VisionDone() { if (c.vis_staged.valid()) c.vis_staged.wait(); } } vision_done{context};   // it writes into vis_enc
     basalt::core::NativeEmbed native_embed;
     {
         if ((o.spec < 2 && !no_spec) || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {

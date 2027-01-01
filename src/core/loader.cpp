@@ -354,6 +354,7 @@ struct Loader::Impl {
     bool pinned = false;
     bool pinned_unavailable = false;
     bool fail_pinned = false;
+    bool quiet = false;   // set_quiet
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
@@ -539,6 +540,7 @@ void Loader::release_staging() {
     impl_->free_staging();
     impl_->pinned_unavailable = false;
 }
+void Loader::set_quiet(bool quiet) { impl_->quiet = quiet; }
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
@@ -652,7 +654,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     }
     bool allow_direct = true;
     uint64_t avail_bytes = 0;
-    if (should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
+    if (!m.quiet && should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
         allow_direct = false;
         basalt::log::info("basalt loader",
                           "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
@@ -694,11 +696,21 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
     const auto card_rank = [&](int d) { return d == main_card ? -1 : d; };
     std::stable_sort(rounds[0].begin(), rounds[0].end(), [&](const Task& a, const Task& b) {
-        return card_rank(items[a.item].device) < card_rank(items[b.item].device);
+        const LoadItem &x = items[a.item], &y = items[b.item];
+        if (card_rank(x.device) != card_rank(y.device)) return card_rank(x.device) < card_rank(y.device);
+        // within a card, as the file lies: a cache's experts are planned hottest first, and read in that order a drive gives
+        // three quarters of what it gives read from end to end
+        return x.file != y.file ? x.file < y.file : x.off + a.off < y.off + b.off;
     });
     const size_t device_tasks = rounds[0].size();
     rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
-    const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));
+    // a drive wants so many bytes asked of it at once: short pieces (a model of many tensors, experts of a megabyte) take more workers
+    uint64_t round_bytes = 0;
+    for (const Task& t : rounds[0]) round_bytes += t.len;
+    const uint64_t mean = rounds[0].empty() ? kChunk : round_bytes / rounds[0].size();
+    const int wanted = m.threads < 8 || mean >= (2u << 20) ? m.threads : std::max(m.threads, 32);
+    if (m.streams.size() < (size_t) wanted) m.streams.resize((size_t) wanted);
+    const int n_workers = (int) std::min<size_t>((size_t) wanted, std::max(rounds[0].size(), rounds[1].size()));
     if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;
 
     int prev_device = 0;
@@ -728,7 +740,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         std::lock_guard<std::mutex> lk(card_mu);
         if (ti < host_labelled) return;
         host_labelled = ti;
-        LoadProgress::into(part_of(items[rounds[0][ti].item]));
+        if (!m.quiet) LoadProgress::into(part_of(items[rounds[0][ti].item]));
     };
     auto device_done = [&]() {
         if (device_tasks == rounds[0].size()) return;   // no RAM reads follow
@@ -770,7 +782,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             const std::string part = part_of(items[rounds[0][ti].item]);
             if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
         }
-        LoadProgress::stages(stages);
+        if (!m.quiet) LoadProgress::stages(stages);
     }
     if (device_tasks > 0) {
         std::lock_guard<std::mutex> lk(card_mu);
@@ -897,8 +909,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     LoadProgress::placed(t.len, share_of[copy.item]);
                 }
             }
-            LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
-                                 share_of[t.item]);
+            if (!m.quiet)
+                LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
+                                     share_of[t.item]);
             if (&tasks == &rounds[0] && ti < device_tasks) {
                 card_placed(it.device);
                 if (device_left.fetch_sub(1) == 1) device_done();

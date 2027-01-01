@@ -29,9 +29,13 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
+#include <vector>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -47,15 +51,24 @@ const RopeScaling& rope_scaling() { return g_rope_scaling; }
 
 void build_rope_table(int n_rot, double theta, int max_pos, float* cos_tab, float* sin_tab) {
     const int half = n_rot / 2;
-    for (int p = 0; p < max_pos; ++p) {
-        for (int i = 0; i < half; ++i) {
-            // float64 throughout, in the reference's order: inv, then ang, then cos/sin
-            const double inv = std::pow(theta, -2.0 * (double) i / (double) n_rot);
-            const double ang = (double) p * inv;
-            cos_tab[(size_t) p * half + i] = (float) std::cos(ang);
-            sin_tab[(size_t) p * half + i] = (float) std::sin(ang);
-        }
-    }
+    // float64 throughout, in the reference's order: inv, then ang, then cos/sin. A million positions take a core 0.7 s: each of a few
+    // threads fills its own range of them, the same values.
+    std::vector<double> inv((size_t) std::max(half, 0));
+    for (int i = 0; i < half; ++i) inv[(size_t) i] = std::pow(theta, -2.0 * (double) i / (double) n_rot);
+    const auto fill = [&](int lo, int hi) {
+        for (int p = lo; p < hi; ++p)
+            for (int i = 0; i < half; ++i) {
+                const double ang = (double) p * inv[(size_t) i];
+                cos_tab[(size_t) p * half + i] = (float) std::cos(ang);
+                sin_tab[(size_t) p * half + i] = (float) std::sin(ang);
+            }
+    };
+    const int threads = max_pos < 65536 ? 1 : std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
+    std::vector<std::thread> others;
+    for (int t = 1; t < threads; ++t)
+        others.emplace_back(fill, (int) ((int64_t) max_pos * t / threads), (int) ((int64_t) max_pos * (t + 1) / threads));
+    fill(0, (int) ((int64_t) max_pos / threads));
+    for (std::thread& t : others) t.join();
 }
 
 void build_rope_table(int n_rot, const RopeScaling& sc, int max_pos, float* cos_tab, float* sin_tab) {
