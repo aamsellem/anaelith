@@ -681,13 +681,15 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
     const int LT = g_.n_latent, k = g_.n_used;
     if (MtpExperts* mx = m_.mtp_experts(); mx && mw.layer == g_.n_moe) count_picks(ids, rows * k, mx->hist(), stream_);   // the drafter's picks
+    TierExperts* ex = m_.experts();
+    uint32_t* tally = ex ? ex->tally(mw.layer) : nullptr;
     bk::NativeExpertLayout L = m_.expert_layout(mw.layer);   // its types: MXFP4, a GGUF's or EXL3 (anaelith)
     const bool mx4 = L.gu_type == 39 && L.d_type == 39, exl3 = bk::cpu::exl3_supported(L.gu_type);
     if (mx4 && rows <= kSoloRows && moe_plan_q8_fits(rows, k, g_.n_expert, LT)) {
-        moe_plan_q8(ids, rows, LT, m_.expert_tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        moe_plan_q8(ids, rows, LT, m_.expert_tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_, tally);
     } else {
         if (!exl3) bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-        bk::moe_plan(ids, rows, k, g_.n_expert, m_.expert_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        bk::moe_plan(ids, rows, k, g_.n_expert, m_.expert_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_, tally);
     }
     if (mx4 && m_.tier() && mw.layer < m_.tier()->layers()) {   // (a drafter whose experts are kept apart from the tier has no layer in it)
         L.colmajor_down = m_.tier()->fmt(mw.layer).sparse_down;

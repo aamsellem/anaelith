@@ -55,7 +55,8 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
 template <int LT>
 __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, const unsigned long long* tab,
                                                      const float* lat, Q81* q8, unsigned long long* ptr,
-                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
+                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok,
+                                                     uint32_t* tally) {
     static_assert(LT % 64 == 0, "the quantizing blocks cover a row in whole blocks");
     bk::pdl_launch_dependents();
     bk::pdl_wait();
@@ -111,6 +112,7 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
         }
         dst[first + rank] = t;
         tok[first + rank] = t / 10;
+        if (tally) atomicAdd(&tally[id], 1u);
     }
 }
 
@@ -119,7 +121,7 @@ template <int W, int LT>
 __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs,
                                                               const unsigned long long* tab, const float* lat, Q81* q8,
                                                               unsigned long long* ptr, int32_t* start, int32_t* ng,
-                                                              int32_t* dst, int32_t* tok) {
+                                                              int32_t* dst, int32_t* tok, uint32_t* tally) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -182,6 +184,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
         }
         dst[first + rank] = t;
         tok[first + rank] = t / 10;
+        if (tally) atomicAdd(&tally[id], 1u);
     }
 }
 
@@ -282,13 +285,14 @@ bool moe_plan_q8_fits(int rows, int k, int n_expert, int latent) {
 }
 
 void moe_plan_q8(const int32_t* ids, int rows, int latent, const unsigned long long* tab, const float* lat, void* q8,
-                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream,
+                 uint32_t* tally) {
     if (rows <= 0) return;
     if (!moe_plan_q8_fits(rows, 10, 512, latent)) basalt::throw_runtime("mistral5 moe_plan_q8: rows or latent width");
     const auto launch = [&](auto kernel, int warps) {
         const int blocks = 1 + (rows * (latent / 32) + warps - 1) / warps;
         bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
-                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
+                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok, tally);
     };
     const auto go = [&]<int LT>() {
         if (rows <= 6) launch(plan_q8_kernel<LT>, 2);

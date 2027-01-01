@@ -73,14 +73,16 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   and merges them, so a row's result does not depend on the rows beside it.
 - **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
-  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 pack (`--gpu-mode split`) use
-  chunks and a grid of 2,048. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 or STQ pack (`--gpu-mode split`) use
+  chunks and a grid of 2,048; STQ overlaps its plain reads, while chunks that take drafter taps do not start the next
+  chunk early. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores; a global layer sums 32 channels of a score and one tile of values in fp16 before it adds them in
   fp32, a window layer sums in fp32 throughout. The chunk does not run the head.
-- **Chunk of a `--kv-resident auto` start:** 4,096 positions, or 2,048 where only the smaller chunk's buffers and rings
-  leave room for every global layer in VRAM. The start log says when it takes the smaller one.
+- **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
+  largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
+  rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -94,7 +96,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers. On a two-card
+  split, INT8 prompt reads stage the cache to fp16 as the NVFP4 pack does, and a longer read unpacks weight strips on a
+  side stream into two scratch banks, overlapping the next strip's unpack with the current MXFP8 product.
 
 ## Memory
 
@@ -164,7 +168,7 @@ so greedy output is the target's token for token. With the NVFP4 pack, a greedy 
 single card, also with `--max-running` above 1 while no other slot is active (a round of several slots keeps the
 16-row window a slot), and with one slot on a two-card split when both cards have room for the wider windows at the
 same layer cut.
-An STQ pack on one card with one slot checks up to 32 rows of either.
+An STQ pack on one card with one slot checks up to 32 rows of either; on a two-card split it checks the same widths as the NVFP4 pack.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
 Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.

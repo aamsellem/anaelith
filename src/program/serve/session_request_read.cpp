@@ -368,6 +368,7 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_imgs = runtime_.req_imgs;
         sl.partial_owner = held_handle;
         sl.idle_busy = runtime_.busy_now();
+        sl.idle_decode_busy = runtime_.decode_busy_s;
         sl.idle_wall = Clock::now();
         sl.adapter = runtime_.adapter_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
@@ -427,6 +428,7 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
+        pr.total_tokens = (int) (n - 1 - at);
         if (coalesce_mixed) {
             std::vector<basalt::model::PrefillImageSpan> spans;
             int64_t last_img_end = at;
@@ -455,7 +457,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             pr.images = spans.data();
@@ -543,7 +544,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
@@ -865,6 +865,7 @@ bool SessionRequest::yield_admission() {
     sb.checks = share_chain(runtime_.checks);
     sb.stale = runtime_.live_stale;
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_decode_busy = runtime_.decode_busy_s;
     sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;

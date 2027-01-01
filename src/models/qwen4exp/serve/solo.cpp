@@ -18,7 +18,7 @@ using basalt::model::Result;
 using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
-    if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid())) return false;   // (a peer's share of a solo window has no adapter)
+    if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid() && peer_adapted_)) return false;   // (a peer's share of a solo window has no adapter)
     std::string e;
     if (o.node_master()) node_.set_slot(b);   // the worker's windows run on its own session of this slot
     if (solo_bound_ != nullptr && solo_b_ == b && solo_bound_->adapter == adapter_of(b) && ver.fold_current(b)) return true;

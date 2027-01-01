@@ -3,6 +3,7 @@
 #include "models/mistral5/decode_copies.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/doorbell_nap.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -50,6 +51,8 @@ struct TierExperts::Impl {
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card (visit_reads: unused)
     bool tables = false;
+    uint32_t* d_tally = nullptr;           // [layer * n_expert + e] fully resident windows' pairs, ever growing (wraps)
+    ResidentRoutes routes;
     DecodeCopies copies;
     int64_t copy_hits = 0;
     uint64_t seen_copies_epoch = 0;
@@ -134,6 +137,7 @@ struct TierExperts::Impl {
             if (g.done) cudaEventDestroy(g.done);
             if (g.h) cudaFreeHost(g.h);
         }
+        if (d_tally) cudaFree(d_tally);
         if (d_log) cudaFree(d_log);
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab})
             if (p) cudaFreeHost(p);
@@ -502,6 +506,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
+    p.routes.reset(tab_n);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
@@ -518,6 +523,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.logs[0].done, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.logs[1].done, cudaEventDisableTiming) != cudaSuccess ||
+        cudaMalloc(&p.d_tally, tab_n * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(p.d_tally, 0, tab_n * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&p.d_log, p.n_layers * p.log_stride(rows_cap) * sizeof(int32_t)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.logs[0].h, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.logs[1].h, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
@@ -610,6 +617,22 @@ bool TierExperts::draft_ram_step0() const {
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 const int32_t* TierExperts::held(int l) const { return impl_->d_held + (size_t) l * impl_->n_expert; }
 void TierExperts::report_layers() { impl_->report_layers(); }
+
+uint32_t* TierExperts::tally(int l) const {
+    const Impl& p = *impl_;
+    return p.off || l >= p.learn_layers ? nullptr : p.d_tally + (size_t) l * p.n_expert;
+}
+
+void TierExperts::note_routes() {
+    Impl& p = *impl_;
+    if (!p.routes.sample([&](uint32_t* dst, size_t n) {
+            return core::device_copy(dst, p.d_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+        })) {
+        cudaGetLastError();   // the map goes without this second's counts; the next read has them
+        return;
+    }
+    p.tier->note_resident_routes(p.routes.delta);
+}
 
 int32_t* TierExperts::choices(int l, int rows) const {
     // Keep the drafter beyond the entire verification log, regardless of the preceding window's width.

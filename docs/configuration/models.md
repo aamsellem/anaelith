@@ -86,6 +86,11 @@ later ones are a 404 until the card says something else. That is for Olares Rout
 nothing else while it gets one. `GET /api/progress` answers `{"phase": "ready"}`: Router shows "Model service starting" for an app that does
 not say.
 
+When a loaded engine reports less elastic KV capacity than one context, its model row also shows `elastic_kv_ceiling`
+in tokens. This is the pool shared by all sessions, not the space left for one request. For that model `/health`
+adds `context_limited: true` without changing readiness. Neither field appears for replica pools or an unknown ceiling.
+The ceiling can change while the engine runs. `context_length` and `max_context` keep their configured values.
+
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.
