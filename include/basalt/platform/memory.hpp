@@ -289,6 +289,23 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
                            const std::string& cgroup_root, const std::string& arcstats);
 
+/// RAM that a step beside the start fills ahead of the plan that will ask for it: until the plan takes it over (or it is given back),
+/// `host_available_memory` and `available_memory` count it as available, so a plan sizes what it would have sized without it.
+class PassingHostBytes {
+public:
+    PassingHostBytes() = default;
+    ~PassingHostBytes() { clear(); }
+    PassingHostBytes(const PassingHostBytes&) = delete;
+    PassingHostBytes& operator=(const PassingHostBytes&) = delete;
+    void add(uint64_t bytes);   ///< nothing once cleared
+    void clear();
+
+private:
+    std::mutex mu_;
+    uint64_t bytes_ = 0;
+    bool cleared_ = false;
+};
+
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();

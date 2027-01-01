@@ -1,5 +1,6 @@
 // src/core/expert_source_complement.cpp - the file-backed source: planning, pinning and releasing the RAM complement.
 #include "basalt/core/expert_source.hpp"
+#include "expert_source_ahead.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -31,6 +32,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
@@ -475,6 +478,22 @@ bool FileExpertSource::plan_cache_complement(
                               (unsigned long long) bytes, key.c_str());
         }
     }
+    // every expert is in RAM already, or on its way there, in this very layout
+    const std::shared_ptr<Ahead> ahead = std::exchange(ahead_, nullptr);
+    const bool taken = ahead && arena == nullptr && pin && bytes > 0 && offsets == ahead->offsets && bytes <= ahead->arena.bytes();
+    if (taken) {
+        allocation = std::move(ahead->arena);
+        allocation.shorten(bytes);
+        arena = allocation.data();
+        host = (const uint8_t*) arena;
+        register_arena = true;
+        ahead->passing.clear();
+        basalt::log::info("basalt", "FileExpertSource: the RAM copy (%.2f GiB) is the one read beside the plan", (double) bytes / 1073741824.0);
+    } else if (ahead) {
+        basalt::log::info("basalt", "FileExpertSource: the experts read beside the plan are not laid out as it is: read again");
+        ahead->stop.store(true);
+        ahead->arena_drop();
+    }
     if (bytes > 0 && arena == nullptr) {
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
@@ -529,7 +548,25 @@ bool FileExpertSource::plan_cache_complement(
     // Every placed expert counts its bytes — the copy lands beside the card's own copy of the same range; experts left
     // on the file are not placed at all.
     uint64_t read_bytes = 0;
-    if (!attached_shared) {
+    if (taken) {   // the card's slots are filled from the copy once it is whole and page-locked
+        const int load_file = load_plan.file(path_, file_);
+        std::unordered_map<uint64_t, std::pair<uint64_t, const uint8_t*>> place;   // file offset -> bytes, address
+        place.reserve(offsets.size());
+        for (int64_t layer = 0; layer < n_layers_; ++layer)
+            for (int64_t expert = 0; expert < n_expert_; ++expert)
+                place[file_off_ + blob_off_at(layer, expert)] = {blob_bytes_at(layer, expert), host + offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert]};
+        load_plan.take_from(load_file, [&](uint64_t off, uint64_t n) -> const uint8_t* {
+            const auto it = place.find(off);
+            return it != place.end() && it->second.first == n ? it->second.second : nullptr;
+        });
+        load_plan.after_reads([ahead](std::string& e) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (const std::string& why = ahead->wait(); !why.empty()) { e = "reading the experts: " + why; return false; }
+            basalt::log::info("basalt", "FileExpertSource: every expert read beside the plan in %.1f s, waited for %.1f s", ahead->seconds,
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            return true;
+        });
+    } else if (!attached_shared) {
         const int load_file = load_plan.file(path_, file_);
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {

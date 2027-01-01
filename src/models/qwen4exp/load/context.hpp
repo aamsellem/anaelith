@@ -108,6 +108,7 @@ struct Context {
     basalt::core::NativeHead* native_head = nullptr;
     basalt::core::NativeHead* mtp_head = nullptr;
     float ** d_logits = nullptr;
+    std::shared_ptr<basalt::core::FileExpertSource::Ahead> experts_ahead;   ///< every expert read beside the plan (model.cpp)
     basalt::core::FileExpertSource* src = nullptr;
     basalt::core::ArenaExpertSource* arena_src = nullptr;
     basalt::core::ExpertSource ** srcp = nullptr;

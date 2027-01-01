@@ -60,6 +60,8 @@ public:
     bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true,
                   const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0, uint8_t* at = nullptr);
     void reset();
+    /// Gives up the end of an ordinary span that nothing has written yet: what is registered, and counted, ends at `bytes`.
+    void shorten(uint64_t bytes);
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }

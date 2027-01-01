@@ -192,6 +192,12 @@ void LoadPlan::add(LoadItem it) {
     items_.push_back(it);
 }
 
+void LoadPlan::take_from(int file, const std::function<const uint8_t*(uint64_t off, uint64_t bytes)>& at) {
+    for (LoadItem& it : items_)
+        if (it.from == nullptr && it.from_device < 0 && it.dev != nullptr && it.file == file && it.conv == Conv::Copy)
+            if (const uint8_t* p = at(it.off, it.bytes)) it.from = p;
+}
+
 void LoadPlan::after_reads(std::function<bool(std::string&)> step) { steps_.push_back(std::move(step)); }
 
 void LoadPlan::append(const LoadPlan& other) {

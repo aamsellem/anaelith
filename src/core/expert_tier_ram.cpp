@@ -307,7 +307,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
     permuted_at_land_ = homes_.main == 0 && cover_ == n_expert_ && !shared_held_ && sparse_down_fits();   // (sectors need homes on the card)
     if (s_.early && pipeline && homes_.main == 0 && homes_.file == 0 && homes_.peer == 0 && peers_.empty() && cover_ == n_expert_ && !shared_held_ &&
-        !split_stage() && !rank_.empty() && !visit_reads_ && (permuted_at_land_ || !sparse_down_fits())) {
+        !split_stage() && !visit_reads_ && (permuted_at_land_ || !sparse_down_fits())) {
         early_ = std::make_shared<Early>();
         early_->state = std::make_unique<std::atomic<uint8_t>[]>((size_t) n_layers_ * n_expert_);
         std::vector<uint8_t> first((size_t) n_layers_ * n_expert_, 0);   // the copies' experts (seed_copies)

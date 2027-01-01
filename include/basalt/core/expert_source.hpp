@@ -380,6 +380,13 @@ public:
     // place joins the free ones (`spare_release`) once it is resident on the GPU: no host copy, no exchange buffer.
     // Call between verify windows (the pool reads the offsets during one).
     void set_spares(int64_t n) { spares_want_ = n; }
+    // ---- the experts read before the plan that places them. A start plans for seconds while the drive waits; where the RAM copy will
+    // hold every expert (a card that holds them all lends slots to its prompts, and the copy gives them back), its layout is known from
+    // the first second. read_ahead() fills such a copy beside the plan; plan_cache_complement takes it as its own when its layout is the
+    // one it comes to, and the card's slots are then filled from it. Any other plan leaves it, and reads as ever.
+    struct Ahead;
+    static std::shared_ptr<Ahead> read_ahead(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err);
+    void set_ahead(std::shared_ptr<Ahead> ahead) { ahead_ = std::move(ahead); }
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
     bool complement_shared() const { return complement_shared_.valid(); }
     bool complement_shared_attached() const { return complement_shared_.valid() && !complement_shared_.is_owner(); }
@@ -479,6 +486,7 @@ private:
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
     /// v8: [layer * n_expert + expert] exact bytes and offsets inside the layer; empty for a uniform model.
     std::vector<uint64_t> expert_bytes_, expert_off_;
+    std::shared_ptr<Ahead> ahead_;
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;

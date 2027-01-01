@@ -125,6 +125,9 @@ public:
     /// Every device item whose destination lies in [dev_base, dev_base + bytes) lands at the same offset of `host`
     /// instead: a host image of that device region, laid out as the region would be.
     void to_host(const void* dev_base, uint64_t bytes, uint8_t* host);
+    /// Every device item read from `file` whose whole range `at` has in memory (its address, or null) is copied from there instead,
+    /// after the plan's steps: another reader has those bytes, or will have them when a step has waited for it.
+    void take_from(int file, const std::function<const uint8_t*(uint64_t off, uint64_t bytes)>& at);
     /// Runs `step` once every file read of the plan has landed, before its copies from memory; a false fails the run.
     void after_reads(std::function<bool(std::string&)> step);
     const std::vector<File>& files() const { return files_; }

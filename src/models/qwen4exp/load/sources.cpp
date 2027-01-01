@@ -61,6 +61,7 @@ int sources(Context& context) {
         }
         basalt::log::info("basalt generate", "experts via mmap%s",
                           o.resident_cpu_experts ? " (resident mode)" : " (--mmap-experts)");
+        src.set_ahead(std::move(context.experts_ahead));
         srcp = &src;
     } else {
         if (!arena_src.open(expert_files, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena)) {
@@ -75,6 +76,7 @@ int sources(Context& context) {
                          arena_src.load_gib_per_second());
         srcp = &arena_src;
     }
+    context.experts_ahead.reset();   // a source that does not take it
     // the pool is built once the start-up picks are known (below, with the resident RAM plan)
     std::optional<basalt::kernels::cpu::ExpertPool> pool_store;
     uint64_t auto_resident_bytes = 0;   // the start-up pick for the RAM copy (used when no budget is given)

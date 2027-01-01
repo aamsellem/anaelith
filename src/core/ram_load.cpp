@@ -717,6 +717,12 @@ void RamAllocation::reset() {
     vmm_device_ = -1;
 }
 
+void RamAllocation::shorten(uint64_t bytes) {
+    if (allocation_pinned_ || bytes > bytes_) return;
+    bytes_ = bytes;
+    capacity_ = ram_padded(bytes);
+}
+
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device) {
     if (device) *device = nullptr;

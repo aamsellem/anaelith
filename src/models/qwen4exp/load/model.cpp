@@ -7,6 +7,23 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+// A server on one card reads the experts into the RAM copy from here on, beside seconds of planning (FileExpertSource::read_ahead), where
+// the RAM holds them all with room to spare. BASALT_EXPERTS_AHEAD=0 leaves them to the start's pass.
+static void read_experts_ahead(Context& context) {
+    const Options& o = *context.o;
+    const char* off = std::getenv("BASALT_EXPERTS_AHEAD");
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!o.serve || o.reproducible || o.node_on() || o.peer_device >= 1 || *context.multi_gpu || (context.tp != nullptr && context.tp->active) ||
+        o.resident_budget > 0 || lay.total == 0 || (off != nullptr && *off == '0'))
+        return;
+    const uint64_t table = o.ple_io == "ram" ? basalt::kernels::PleTable::table_bytes(o.model) : 0;
+    basalt::platform::HostMemory hm;
+    if (!basalt::platform::host_available_memory(hm) || hm.available < lay.total + table + basalt::platform::ram_reserve() + (12ull << 30)) return;
+    std::string why;
+    context.experts_ahead = basalt::core::FileExpertSource::read_ahead(context.expert_files->experts, lay.n_layers, lay.n_expert, why);
+    if (!context.experts_ahead) basalt::log::info("basalt generate", "the experts are not read beside the plan: %s", why.c_str());
+}
+
 int model(Context& context) {
     auto& o = *context.o;
     auto& pack_files = *context.pack_files;
@@ -79,6 +96,7 @@ int model(Context& context) {
     basalt::vision::CudaEncoder vis_enc;
     context.vis_enc = &vis_enc;
     stage_vision_ahead(context);
+    read_experts_ahead(context);
     struct VisionDone { Context& c; ~VisionDone() { if (c.vis_staged.valid()) c.vis_staged.wait(); } } vision_done{context};   // it writes into vis_enc
     basalt::core::NativeEmbed native_embed;
     {

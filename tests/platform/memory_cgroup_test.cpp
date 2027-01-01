@@ -88,6 +88,15 @@ int cgroup_reserve_cases() {
         HostMemory m;
         check("ARC: added to MemAvailable", host_available_memory(m, mi, self, dir.string(), at) && m.available == gib(114) &&
                                                 m.host_available == gib(114) && m.pinnable == gib(114));
+        {
+            PassingHostBytes passing;
+            passing.add(gib(3));
+            check("passing: what a step beside the start filled is still available",
+                  host_available_memory(m, mi, self, dir.string(), at) && m.available == gib(117) && m.pinnable == gib(117));
+            passing.clear();
+            passing.add(gib(5));   // once a plan has taken it, no more
+            check("passing: taken over, it counts as used", host_available_memory(m, mi, self, dir.string(), at) && m.available == gib(114));
+        }
         check("ARC: a given meminfo does not read this machine's",
               host_available_memory(m, mi, self, dir.string()) && m.available == gib(100));
         const auto box = dir / "box";

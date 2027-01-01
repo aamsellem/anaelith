@@ -356,16 +356,38 @@ HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
 }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_passing{0};   // PassingHostBytes
+bool with_passing(bool read, HostMemory& m) {
+    const uint64_t more = g_passing.load();
+    if (!read || more == 0) return read;
+    for (uint64_t* p : {&m.available, &m.pinnable, &m.host_available, &m.host_pinnable, &m.cgroup_free, &m.cgroup_available, &m.ancestor_available})
+        if (*p <= ~uint64_t{0} - more) *p += more;
+    return read;
+}
+}  // namespace
+
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, "");
+    return with_passing(read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, ""), m);
 }
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg, const std::string& arcstats_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, arcstats_arg);
+    return with_passing(read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, arcstats_arg), m);
 }
 
-uint64_t available_memory() { return sample_memory().available; }
+uint64_t available_memory() { return sample_memory().available + g_passing.load(); }
+
+void PassingHostBytes::add(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!cleared_) bytes_ += bytes, g_passing.fetch_add(bytes);
+}
+void PassingHostBytes::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    g_passing.fetch_sub(bytes_);
+    bytes_ = 0;
+    cleared_ = true;
+}
 
 uint64_t pinnable_memory() {
     HostMemory m;

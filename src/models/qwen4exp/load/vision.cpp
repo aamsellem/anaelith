@@ -26,7 +26,9 @@ std::string stage_vision(Context& context, bool tp_on) {
     const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
     // a plan that reads the card's free memory meanwhile counts the arena as free: it is, before anything is sized to the last byte
     const basalt::core::PassingDeviceBytes passing(tp_on ? 0 : tmp_bytes);
-    if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
+    const cudaError_t got = cudaMalloc(&tmp, tmp_bytes);
+    if (got != cudaSuccess) verr = std::string(cudaGetErrorString(got)) + " (" + std::to_string(tmp_bytes >> 20) + " MiB)";
+    if (got != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
         if (tmp != nullptr) cudaFree(tmp);
         return "the image encoder warm-up: " + (verr.empty() ? std::string("out of device memory") : verr);
     }

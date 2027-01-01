@@ -219,6 +219,25 @@ void shares_by_target() {
     check(named.counted_by_target(0) == parts, "parts: a named part is a share of its own, after the cards, as queued");
 }
 
+// A device item whose bytes another reader has in memory is copied from there; a range that memory does not hold whole is read as before.
+void taken_from_memory() {
+    static uint8_t there[4096];
+    static char fake_dev[3];
+    LoadPlan plan;
+    const int f = plan.file("unused.bin"), other = plan.file("other.bin");
+    const auto item = [&](int file, uint64_t off, uint64_t bytes, void* dev) {
+        LoadItem it;
+        it.file = file, it.off = off, it.bytes = bytes, it.dev = dev;
+        plan.add(it);
+    };
+    item(f, 1000, 96, &fake_dev[0]);
+    item(f, 5000, 96, &fake_dev[1]);
+    item(other, 1000, 96, &fake_dev[2]);
+    plan.take_from(f, [&](uint64_t off, uint64_t n) -> const uint8_t* { return off >= 1000 && off + n <= 2000 ? there + (off - 1000) : nullptr; });
+    check(plan.items()[0].from == there && plan.items()[0].off == 1000, "taken: the item has its source in memory");
+    check(plan.items()[1].from == nullptr && plan.items()[2].from == nullptr, "taken: another range and another file are read");
+}
+
 // A table kept whole in RAM: its memory is taken at open and reads as zeros, its bytes come with the plan's run.
 void ram_table(const TestFile& f) {
     const uint64_t off = 4096 * 3, bytes = ((uint64_t) 5 << 20) + 1234;
@@ -819,6 +838,7 @@ void page_cache_policy() {
 using namespace loader_test;
 
 int main() {
+    taken_from_memory();
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // FAIL lines survive a crash with stdout on a pipe
     TestFile f((size_t) 40 << 20 | 777);
     host_ranges(f, 1);
