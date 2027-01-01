@@ -38,7 +38,8 @@ class ChatRoutes:
     def _prepare_chat(self, req, messages, tools, kw, max_new, force):
         """(ids, thinking, max_new) of the prompt, or of the first read of a long text in it (serve/first_read.py)."""
         access = self._image_access()
-        return self.svc.first_read.offer(req, messages, tools, kw, max_new, force, access) or self.svc.prepare(
+        first = getattr(self.svc, "first_read", None)
+        return (first and first.offer(req, messages, tools, kw, max_new, force, access)) or self.svc.prepare(
             messages, tools, kw, max_new, force=force, image_access=access)
 
     def _openai(self, req):
